@@ -1,5 +1,16 @@
 # PacketYeeter Changelog
 
+## 2026-12-04 - ONNX Runtime 1.31 for `-ml-model`
+
+- `github.com/yalue/onnxruntime_go` v1.25.0 → v1.38.0, which needs ONNX
+  Runtime 1.31 or newer. Upgrade the library on every analyzer that runs
+  `-ml-model` before deploying; `deploy.sh` now installs 1.31.0 when the
+  pinned version is missing and links `/usr/lib/onnxruntime.so`. Analyzers
+  without `-ml-model` and the container images are not affected.
+- A failed ONNX Runtime initialization now fails the model load with the
+  library's error instead of a later "InitializeRuntime() has either not yet
+  been called" message.
+
 ## 2026-10-15 - yeetctl analyzer commands; analyzer answers Health
 
 - `yeetctl health`, `yeetctl rules push`, `yeetctl rules diff` and

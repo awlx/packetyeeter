@@ -35,20 +35,21 @@ python3 scripts/train_model.py \
 
 ### 2. Install ONNX Runtime (Optional but Recommended)
 
-The analyzer uses `github.com/yalue/onnxruntime_go` v1.25.0, which requests
-ONNX Runtime C API version 23: it needs **ONNX Runtime 1.23 or newer** (1.23.2
-is the version the bindings are built against). With an older library,
-loading the `-ml-model` fails.
+The analyzer uses `github.com/yalue/onnxruntime_go` v1.38.0, which requests
+ONNX Runtime C API version 31: it needs **ONNX Runtime 1.31 or newer** (1.31.0
+is the version the bindings are built against). With an older library the
+analyzer refuses to load the `-ml-model` ("Error setting ORT API base"); ONNX
+Runtime itself prints the requested and supported API versions to stderr.
 
-The bindings are held at v1.25.0 (Dependabot ignores `>=1.26.0` in
-`.github/dependabot.yml`): v1.36.0 and later request C API 29 and need ONNX
-Runtime 1.29 or newer, so lift the hold only after upgrading the library on
-every analyzer that runs `-ml-model`.
+Each onnxruntime_go release can raise the required C API version (`ORT_API_VERSION`
+in its `onnxruntime_c_api.h`). When Dependabot bumps the bindings, upgrade the
+library on every analyzer that runs `-ml-model` first and raise `ORT_VERSION`
+in `deploy.sh` and below.
 
 #### Linux (Ubuntu/Debian)
 ```bash
 # Download ONNX Runtime (use the aarch64 archive on arm64 hosts)
-ORT=1.23.2
+ORT=1.31.0
 wget https://github.com/microsoft/onnxruntime/releases/download/v$ORT/onnxruntime-linux-x64-$ORT.tgz
 tar xzf onnxruntime-linux-x64-$ORT.tgz
 sudo mv onnxruntime-linux-x64-$ORT /opt/onnxruntime
@@ -59,12 +60,12 @@ sudo mv onnxruntime-linux-x64-$ORT /opt/onnxruntime
 sudo ln -sf /opt/onnxruntime/lib/libonnxruntime.so.$ORT /usr/lib/onnxruntime.so
 ```
 
-The Go bindings are already pinned in `go.mod`; do not `go get` them, which
-would move past the hold.
+The Go bindings are pinned in `go.mod`; `deploy.sh` installs the matching
+library.
 
 #### macOS
 ```bash
-brew install onnxruntime   # 1.23 or newer
+brew install onnxruntime   # 1.31 or newer
 # Same bare-name lookup; /usr/local/lib is on the default dlopen fallback path
 sudo ln -sf "$(brew --prefix onnxruntime)/lib/libonnxruntime.dylib" /usr/local/lib/onnxruntime.so
 ```

@@ -7,11 +7,6 @@ updates:
     groups:
       go-minor-patch:
         update-types: [minor, patch]
-    ignore:
-      # Newer releases need ONNX Runtime >= 1.29 on analyzers using
-      # -ml-model; hold until deployed hosts are checked.
-      - dependency-name: github.com/yalue/onnxruntime_go
-        versions: [">=1.26.0"]
   - package-ecosystem: github-actions
     directory: /
     schedule:
