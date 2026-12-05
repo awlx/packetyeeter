@@ -6,7 +6,7 @@ require (
 	github.com/cilium/ebpf v0.22.0
 	github.com/dropmorepackets/haproxy-go v0.1.1
 	github.com/gdamore/tcell/v2 v2.13.10
-	github.com/negasus/haproxy-spoe-go v1.0.8
+	github.com/negasus/haproxy-spoe-go v1.0.9
 	github.com/oschwald/geoip2-golang v1.13.0
 	github.com/prometheus/client_golang v1.25.0
 	github.com/rivo/tview v0.42.0
