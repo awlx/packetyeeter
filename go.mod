@@ -4,7 +4,7 @@ go 1.27.4
 
 require (
 	github.com/cilium/ebpf v0.22.0
-	github.com/dropmorepackets/haproxy-go v0.1.1
+	github.com/dropmorepackets/haproxy-go v0.2.0
 	github.com/gdamore/tcell/v2 v2.13.10
 	github.com/negasus/haproxy-spoe-go v1.0.9
 	github.com/oschwald/geoip2-golang v1.13.0
