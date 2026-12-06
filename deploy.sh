@@ -144,24 +144,32 @@ if [ "$INSTALL_DEPS" = true ]; then
     "
 fi
 
-# Always install/update ONNX Runtime for ML support
-echo "Installing/Updating ONNX Runtime..."
+# Install or update ONNX Runtime for ML support; must match the onnxruntime_go
+# bindings in go.mod (see docs/onnx_integration.md).
+ORT_VERSION=1.31.0
+echo "Installing/Updating ONNX Runtime $ORT_VERSION..."
 ssh "$HOST" "
-    if [ ! -d /opt/onnxruntime ]; then
-        echo 'Installing ONNX Runtime 1.23.2 for ML support...'
+    set -e
+    if [ ! -f /opt/onnxruntime/lib/libonnxruntime.so.$ORT_VERSION ]; then
+        echo 'Installing ONNX Runtime $ORT_VERSION for ML support...'
         cd /tmp
-        wget -q https://github.com/microsoft/onnxruntime/releases/download/v1.23.2/onnxruntime-linux-x64-1.23.2.tgz
-        tar xzf onnxruntime-linux-x64-1.23.2.tgz
-        sudo mv onnxruntime-linux-x64-1.23.2 /opt/onnxruntime
-        rm -f onnxruntime-linux-x64-1.23.2.tgz
-        
+        wget -q https://github.com/microsoft/onnxruntime/releases/download/v$ORT_VERSION/onnxruntime-linux-x64-$ORT_VERSION.tgz
+        tar xzf onnxruntime-linux-x64-$ORT_VERSION.tgz
+        sudo rm -rf /opt/onnxruntime.old
+        if [ -d /opt/onnxruntime ]; then sudo mv /opt/onnxruntime /opt/onnxruntime.old; fi
+        sudo mv onnxruntime-linux-x64-$ORT_VERSION /opt/onnxruntime
+        sudo rm -rf /opt/onnxruntime.old
+        rm -f onnxruntime-linux-x64-$ORT_VERSION.tgz
+
         echo '/opt/onnxruntime/lib' | sudo tee /etc/ld.so.conf.d/onnxruntime.conf
         sudo ldconfig
-        
-        echo '✓ ONNX Runtime installed to /opt/onnxruntime'
+
+        echo '✓ ONNX Runtime $ORT_VERSION installed to /opt/onnxruntime'
     else
-        echo '✓ ONNX Runtime already installed'
+        echo '✓ ONNX Runtime $ORT_VERSION already installed'
     fi
+    # The bindings dlopen \"onnxruntime.so\" by bare name, which ldconfig does not index.
+    sudo ln -sf /opt/onnxruntime/lib/libonnxruntime.so.$ORT_VERSION /usr/lib/onnxruntime.so
 "
 
 # Optionally regenerate protobuf files

@@ -525,6 +525,9 @@ func (m *ONNXModel) Reload(modelPath string) error {
 	return nil
 }
 
+// ortInitMu serializes the one-time ONNX Runtime environment setup.
+var ortInitMu sync.Mutex
+
 // loadONNXModelInternal is the internal version without mutex (called during Reload)
 func loadONNXModelInternal(modelPath string, threshold float64) (*ONNXModel, error) {
 	// Check if file exists
@@ -532,10 +535,13 @@ func loadONNXModelInternal(modelPath string, threshold float64) (*ONNXModel, err
 		return nil, fmt.Errorf("model file not found: %s", modelPath)
 	}
 
-	// Initialize ONNX Runtime library (safe to call multiple times)
-	if err := onnxruntime.InitializeEnvironment(); err != nil {
-		// Ignore if already initialized
-		logrus.WithError(err).Debug("ONNX Runtime environment already initialized")
+	// A failure here is usually a library older than the Go bindings need.
+	ortInitMu.Lock()
+	defer ortInitMu.Unlock()
+	if !onnxruntime.IsInitialized() {
+		if err := onnxruntime.InitializeEnvironment(); err != nil {
+			return nil, fmt.Errorf("initialize ONNX Runtime (see docs/onnx_integration.md for the required version): %w", err)
+		}
 	}
 
 	logrus.WithField("model_path", modelPath).Info("Loading ONNX model with onnxruntime")
