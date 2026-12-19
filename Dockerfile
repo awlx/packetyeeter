@@ -1,4 +1,4 @@
-FROM golang:1.27.5-bookworm AS builder
+FROM golang:1.27.5-trixie AS builder
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     clang \
@@ -21,7 +21,7 @@ RUN rm -f pkg/collector/ebpf/c/protector.bpf.o \
     && make proto bpf analyzer collector
 
 # analyzer: userspace-only "brain" image, no eBPF/root capabilities needed.
-FROM debian:bookworm-slim AS analyzer
+FROM debian:trixie-slim AS analyzer
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
@@ -37,7 +37,7 @@ ENTRYPOINT ["packetyeeter-analyzer"]
 # (or with NET_ADMIN/BPF/PERFMON caps) on the protected host's network
 # namespace -- see docs/operations.md for the recommended systemd/capability
 # setup instead of running this image unprivileged.
-FROM debian:bookworm-slim AS collector
+FROM debian:trixie-slim AS collector
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
