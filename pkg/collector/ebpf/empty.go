@@ -48,6 +48,8 @@ func (m *Maps) setEmptyLocked(bits uint32) error {
 
 // MarkEmptyTables lets xdp_scrub skip the lookups of the tables that hold no
 // entries right now. The next insert into one of them turns its lookup back on.
+// Called again, it also turns on the lookups of tables that something other
+// than this process filled, such as bpftool.
 func (m *Maps) MarkEmptyTables() error {
 	m.emptyMu.Lock()
 	defer m.emptyMu.Unlock()
@@ -65,16 +67,17 @@ func (m *Maps) MarkEmptyTables() error {
 		{emptyBlockedV4, m.BlockedIPs},
 		{emptyBlockedV6, m.BlockedIPsV6},
 	} {
-		if t.m == nil || bits&t.bit != 0 {
+		if t.m == nil {
 			continue
 		}
 		empty, err := mapEmpty(t.m)
 		if err != nil {
 			errs = append(errs, err)
-			continue
 		}
-		if empty {
+		if err == nil && empty {
 			bits |= t.bit
+		} else {
+			bits &^= t.bit
 		}
 	}
 	// The rule tries sit behind a map-in-map; SwapRuleTrie knows their size.

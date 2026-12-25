@@ -258,11 +258,11 @@ func (l *Loader) configureScrubSpec(spec *ebpf.CollectionSpec) error {
 	}
 	var seed [4]byte
 	if _, err := rand.Read(seed[:]); err != nil {
-		return fmt.Errorf("handshake sampling seed: %w", err)
+		return fmt.Errorf("scrub hash seed: %w", err)
 	}
 	for name, value := range map[string]uint32{
 		"scrub_hs_sample_mask": hsMask,
-		"scrub_hs_sample_seed": binary.NativeEndian.Uint32(seed[:]),
+		"scrub_hash_seed":      binary.NativeEndian.Uint32(seed[:]),
 		"scrub_fp_sample_mask": fpMask,
 	} {
 		v, ok := spec.Variables[name]
