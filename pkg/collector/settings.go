@@ -44,6 +44,9 @@ type settingsEngine struct {
 	// synCookies: xdp_scrub was loaded with SYN cookie support.
 	synCookies bool
 	startup    *apiv1.ScrubSettings
+	// analyzer is where the settings come from, once known. It must stay
+	// reachable, or nobody could undo them.
+	analyzer netip.Addr
 
 	mu        sync.Mutex
 	effective *apiv1.ScrubSettings // what the kernel holds
@@ -123,6 +126,10 @@ func (e *settingsEngine) Apply(u *apiv1.ScrubSettingsUpdate) (changed bool, errs
 	if err := e.applySynCookies(want); err != nil {
 		fail("syn_cookies", err)
 	}
+	if e.cutsOffAnalyzer(want) {
+		fail("allowlist and policy", fmt.Errorf("not changed: together they would block the analyzer at %s", e.analyzer))
+		return !proto.Equal(before, cur), e.errs
+	}
 	if err := e.applyAllowlist(want.GetAllowlist().GetCidrs()); err != nil {
 		fail("allowlist", err)
 	}
@@ -130,6 +137,24 @@ func (e *settingsEngine) Apply(u *apiv1.ScrubSettingsUpdate) (changed bool, errs
 		fail("policy", err)
 	}
 	return !proto.Equal(before, cur), e.errs
+}
+
+// cutsOffAnalyzer reports whether want would drop the analyzer's packets,
+// which the startup flags do not. Loopback traffic never meets the filters.
+func (e *settingsEngine) cutsOffAnalyzer(want *apiv1.ScrubSettings) bool {
+	return e.analyzer.IsValid() && !e.analyzer.IsLoopback() &&
+		scrubrules.BlocksSource(want, e.analyzer) && !scrubrules.BlocksSource(e.startup, e.analyzer)
+}
+
+// setAnalyzer records the analyzer's address from its connection.
+func (e *settingsEngine) setAnalyzer(a net.Addr) {
+	tcp, ok := a.(*net.TCPAddr)
+	if !ok {
+		return
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.analyzer = tcp.AddrPort().Addr().Unmap().WithZone("")
 }
 
 func (e *settingsEngine) applySynCookies(want *apiv1.ScrubSettings) error {

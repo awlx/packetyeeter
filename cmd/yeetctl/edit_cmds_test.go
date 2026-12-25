@@ -141,6 +141,7 @@ func TestSettingsGet(t *testing.T) {
 				Node: "n1", Startup: startup, Effective: effective, DryRun: true, ActiveRulesIpv4: 3, SettingErrors: []string{"boom"},
 			}},
 			{Id: "c2"},
+			{Id: "c3", Status: &apiv1.ScrubStatus{Effective: &apiv1.ScrubSettings{Allowlist: &apiv1.CidrList{Cidrs: []string{"\x1b[2J"}}}}},
 		},
 	}}
 	serve(t, f)
@@ -149,6 +150,9 @@ func TestSettingsGet(t *testing.T) {
 		t.Fatalf("exit %d, stderr %q", code, errOut)
 	}
 	contains(t, out, `Collector c1 (node "n1"`, "500 (startup: 2500)", "auto\n", "none\n", "3 IPv4, 0 IPv6", "dry-run", `error: "boom"`, "Collector c2: no status")
+	if strings.Contains(out, "\x1b") {
+		t.Errorf("escape sequence reached the terminal: %q", out)
+	}
 	if strings.Contains(out, "not enforcing") {
 		t.Errorf("unexpected warning:\n%s", out)
 	}

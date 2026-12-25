@@ -5,6 +5,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"strconv"
 	"strings"
 	"time"
 
@@ -19,7 +20,7 @@ import (
 
 // Every scrub collector's settings come in one message, which can pass gRPC's
 // 4 MiB default with many collectors and long allowlists.
-const maxSettingsBytes = 64 << 20
+const maxSettingsBytes = 1 << 30
 
 func settingsCmd(args []string, stdout, stderr io.Writer) int {
 	if len(args) > 0 {
@@ -125,12 +126,16 @@ func eachSetting(s *apiv1.ScrubSettings, f func(name, value string)) {
 func settingValue(s *apiv1.ScrubSettings, fd protoreflect.FieldDescriptor, v protoreflect.Value) string {
 	switch fd.Name() {
 	case "allowlist":
-		return listOrNone(s.GetAllowlist().GetCidrs())
+		var out []string
+		for _, c := range s.GetAllowlist().GetCidrs() {
+			out = append(out, printable(c))
+		}
+		return listOrNone(out)
 	case "policy":
 		var out []string
 		for _, e := range s.GetPolicy().GetEntries() {
 			action := strings.ToLower(strings.TrimPrefix(e.GetAction().String(), "POLICY_ACTION_"))
-			out = append(out, e.GetCidr()+"="+action)
+			out = append(out, printable(e.GetCidr())+"="+action)
 		}
 		return listOrNone(out)
 	}
@@ -141,6 +146,15 @@ func settingValue(s *apiv1.ScrubSettings, fd protoreflect.FieldDescriptor, v pro
 		}
 	}
 	return v.String()
+}
+
+// printable quotes s if it holds anything but printable characters. Settings
+// come from collectors, which must not control the operator's terminal.
+func printable(s string) string {
+	if q := strconv.Quote(s); q != `"`+s+`"` {
+		return q
+	}
+	return s
 }
 
 func listOrNone(l []string) string {

@@ -211,6 +211,10 @@ func dropStricter(startup, o *apiv1.ScrubSettings) {
 	if o.GetSynCookieMode() > startup.GetSynCookieMode() { // off < auto < on
 		o.SynCookieMode = nil
 	}
+	// Reset fails each unverified client's first connection; oos only delays it.
+	if o.GetSynCookieStyle() == apiv1.SynCookieStyle_SYN_COOKIE_STYLE_RESET {
+		o.SynCookieStyle = nil
+	}
 	if o.Allowlist != nil {
 		o.Allowlist = &apiv1.CidrList{Cidrs: unionStrings(startup.GetAllowlist().GetCidrs(), o.Allowlist.GetCidrs())}
 	}
@@ -253,4 +257,21 @@ func PolicyMap(l *apiv1.PolicyList) map[string]apiv1.PolicyAction {
 		out[e.GetCidr()] = e.GetAction()
 	}
 	return out
+}
+
+// BlocksSource reports whether the policy of s drops addr: the longest
+// matching entry blocks it and the allowlist does not exempt it.
+func BlocksSource(s *apiv1.ScrubSettings, addr netip.Addr) bool {
+	for _, c := range s.GetAllowlist().GetCidrs() {
+		if p, err := netip.ParsePrefix(c); err == nil && p.Contains(addr) {
+			return false
+		}
+	}
+	bits, blocked := -1, false
+	for _, e := range s.GetPolicy().GetEntries() {
+		if p, err := netip.ParsePrefix(e.GetCidr()); err == nil && p.Contains(addr) && p.Bits() > bits {
+			bits, blocked = p.Bits(), e.GetAction() == apiv1.PolicyAction_POLICY_ACTION_BLOCK
+		}
+	}
+	return blocked
 }

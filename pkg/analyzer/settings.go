@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/netip"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -30,6 +31,8 @@ const (
 	// The analyzer keeps one per collector stream, which may be
 	// unauthenticated, so larger ones are dropped.
 	maxScrubStatusBytes = 512 << 10
+	// One error per setting; leaves room for new ones.
+	maxScrubStatusErrors = 32
 )
 
 // settingsStore holds the overrides of the scrub collectors' built-in
@@ -75,6 +78,10 @@ func (a *Analyzer) handleScrubStatus(collectorID string, cs *collectorStream, si
 		logrus.WithFields(logrus.Fields{"collector": collectorID, "bytes": size}).Warn("Dropping oversized scrub status")
 		return
 	}
+	if err := checkScrubStatus(st); err != nil {
+		logrus.WithFields(logrus.Fields{"collector": collectorID, "error": err}).Warn("Dropping invalid scrub status")
+		return
+	}
 	prev := cs.status.Swap(&scrubStatusReport{status: st, at: time.Now()})
 	log := logrus.WithFields(logrus.Fields{"collector": collectorID, "node": st.GetNode()})
 	// Once per change: collectors report at least every minute.
@@ -84,6 +91,31 @@ func (a *Analyzer) handleScrubStatus(collectorID string, cs *collectorStream, si
 	if e := st.GetRuleError(); e != "" && (prev == nil || prev.status.GetRuleError() != e) {
 		log.WithField("error", e).Warn("Scrub collector rejected the rule set")
 	}
+}
+
+// checkScrubStatus bounds the number of entries, since many tiny ones take far
+// more memory than their encoding, and requires every prefix to be one.
+func checkScrubStatus(st *apiv1.ScrubStatus) error {
+	if n := len(st.GetSettingErrors()); n > maxScrubStatusErrors {
+		return fmt.Errorf("%d setting errors", n)
+	}
+	for _, s := range []*apiv1.ScrubSettings{st.GetStartup(), st.GetEffective()} {
+		allow, policy := s.GetAllowlist().GetCidrs(), s.GetPolicy().GetEntries()
+		if max(len(allow), len(policy)) > 2*scrubrules.MaxPrefixes {
+			return fmt.Errorf("%d allowlist and %d policy entries", len(allow), len(policy))
+		}
+		for _, c := range allow {
+			if _, err := netip.ParsePrefix(c); err != nil {
+				return err
+			}
+		}
+		for _, e := range policy {
+			if _, err := netip.ParsePrefix(e.GetCidr()); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 // GetScrubSettings returns the overrides and what each scrub collector runs.
