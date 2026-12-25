@@ -4,7 +4,9 @@ package ebpf
 
 import (
 	"bytes"
+	"crypto/rand"
 	"embed"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"net"
@@ -34,6 +36,11 @@ type LoaderConfig struct {
 	Fingerprints bool         // scrub mode only
 	SynCookies   bool         // scrub mode only
 	HandshakeLRU HandshakeLRU // scrub mode only; zero value is auto
+
+	// Scrub mode only: track one in this many handshakes and count one in
+	// this many packets in the fingerprints. Powers of two; 0 and 1 are all.
+	HandshakeSample   uint32
+	FingerprintSample uint32
 }
 
 type Loader struct {
@@ -151,6 +158,14 @@ func (l *Loader) Load() error {
 		}
 	}
 
+	if l.cfg.Mode == ModeScrub {
+		if err := l.configureScrubSpec(spec); err != nil {
+			return err
+		}
+	} else if m, ok := spec.Maps["rate_gate"]; ok {
+		m.MaxEntries = 1 // only xdp_scrub uses it
+	}
+
 	// Disabled, the verifier prunes the cookie code and these maps stay
 	// unused; the verified-source LRUs alone preallocate tens of MiB.
 	if l.cfg.Mode == ModeScrub && l.cfg.SynCookies {
@@ -217,6 +232,47 @@ func (l *Loader) Load() error {
 		RulesTrieSpecV6:     innerSpec(spec, "rules_v6"),
 	}
 
+	return nil
+}
+
+// scrubRateEntries sizes the per-source rate maps in scrub mode, where
+// rate_gate keeps one-packet sources out of them: enough for a million sources
+// over an eighth of their limit at once, with a third of host mode's memory.
+const scrubRateEntries = 1 << 20
+
+func (l *Loader) configureScrubSpec(spec *ebpf.CollectionSpec) error {
+	for _, name := range []string{"udp_rates", "udp_rates_v6", "icmp_rates", "icmp_rates_v6"} {
+		m, ok := spec.Maps[name]
+		if !ok {
+			return fmt.Errorf("BPF object has no %s map", name)
+		}
+		m.MaxEntries = scrubRateEntries
+	}
+	hsMask, err := sampleMask(l.cfg.HandshakeSample)
+	if err != nil {
+		return fmt.Errorf("handshake sampling: %w", err)
+	}
+	fpMask, err := sampleMask(l.cfg.FingerprintSample)
+	if err != nil {
+		return fmt.Errorf("fingerprint sampling: %w", err)
+	}
+	var seed [4]byte
+	if _, err := rand.Read(seed[:]); err != nil {
+		return fmt.Errorf("handshake sampling seed: %w", err)
+	}
+	for name, value := range map[string]uint32{
+		"scrub_hs_sample_mask": hsMask,
+		"scrub_hs_sample_seed": binary.NativeEndian.Uint32(seed[:]),
+		"scrub_fp_sample_mask": fpMask,
+	} {
+		v, ok := spec.Variables[name]
+		if !ok {
+			return fmt.Errorf("BPF object has no %s variable", name)
+		}
+		if err := v.Set(value); err != nil {
+			return fmt.Errorf("set %s: %w", name, err)
+		}
+	}
 	return nil
 }
 

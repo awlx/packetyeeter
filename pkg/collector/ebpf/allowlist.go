@@ -70,7 +70,7 @@ func (m *Maps) AddAllowlistEntry(ipNet *net.IPNet) error {
 		if m.AllowListV4 == nil {
 			return nil
 		}
-		if err := m.AllowListV4.Put(v4, allowlistValue(1)); err != nil {
+		if err := m.insertInto(emptyAllowlistV4, func() error { return m.AllowListV4.Put(v4, allowlistValue(1)) }); err != nil {
 			return fmt.Errorf("failed to add %s to kernel IPv4 allowlist: %w", ipNet, err)
 		}
 		return nil
@@ -79,7 +79,7 @@ func (m *Maps) AddAllowlistEntry(ipNet *net.IPNet) error {
 	if m.AllowListV6 == nil {
 		return nil
 	}
-	if err := m.AllowListV6.Put(v6, allowlistValue(1)); err != nil {
+	if err := m.insertInto(emptyAllowlistV6, func() error { return m.AllowListV6.Put(v6, allowlistValue(1)) }); err != nil {
 		return fmt.Errorf("failed to add %s to kernel IPv6 allowlist: %w", ipNet, err)
 	}
 	return nil

@@ -2,6 +2,7 @@ package ebpf
 
 import (
 	"net"
+	"sync"
 
 	"github.com/cilium/ebpf"
 )
@@ -46,4 +47,10 @@ type Maps struct {
 	RulesTrieSpecV6     *ebpf.MapSpec
 	AllowedNets         []*net.IPNet // Userspace check
 	DryRun              bool
+
+	emptyMu        sync.Mutex // held across every insert into a table with an empty bit
+	emptyTables    uint32     // bits last written to config_map
+	rulesInstalled [2]bool    // IPv4, IPv6: the live trie has entries
+
+	ruleSummaries [RuleSlots]ruleSummary // of the bodies in ScrubRules
 }

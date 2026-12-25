@@ -663,6 +663,14 @@ UDP/ICMP rate limit through until the analyzer blocks it, and a flood signal
 is only sent above 1000 pps per node, so a source below that on every node is
 never reported.
 
+In scrub mode a source enters the UDP/ICMP rate maps only once it sends more
+than an eighth of the limit within about a second (at most 256 packets, so 12
+ICMP and 256 UDP packets with the default limits). Until then it is counted in
+a fixed 8 MiB table, which keeps floods from random sources out of the LRU
+maps. The limit itself counts from there, so a new source may get that many
+packets more through in its first second; it is never limited earlier than
+before. The maps hold 1M sources each in scrub mode instead of 3M.
+
 Labs on veth pairs: the veth receiving redirected frames needs GRO enabled
 (`ethtool -K <peer> gro on`) on its peer, and locally generated test traffic
 needs tx checksum offload disabled on the sender. `make e2e-scrub-test` sets
@@ -800,6 +808,29 @@ decisions, and the gRPC listener is unauthenticated unless mTLS
 and [control-plane authorization](#control-plane-authorization)), or enable it
 only when `-listen-addr` is reachable from trusted networks alone.
 
+### Sampling
+
+Under a flood from random sources, most of the time `xdp_scrub` spends goes
+into recording packets it will never see a second one of. Two flags, both off
+by default (`1`), record only a sample and scale the reports up. Values are
+powers of two up to 1024. Neither changes what the node itself drops.
+
+- `-scrub-handshake-sample N` tracks one in N TCP handshakes, picked by a keyed
+  hash of addresses and ports, so a SYN and its ACK always agree. The reported
+  counts are multiplied by N once a source has at least 4 sampled handshakes
+  expiring in one `-poll-interval` (default `1s`); fewer are reported as they
+  are, so that one lost ACK does not read as N. Sources leaving fewer than
+  about 4N handshakes open per second are therefore under-reported. The
+  analyzer's default `-ddos-min-incomplete 400` (per 10 s) means 40 per second,
+  which N = 8 still sees; a higher N is cheaper but misses the slower sources
+  above that threshold.
+- `-fingerprint-sample N` counts one in N packets, picked at random. Buckets of
+  a few packets disappear or show up as N; totals and busy buckets stay close
+  (about 1% off at 10,000 sampled packets).
+
+Start with `-dry-run` and 8, and compare the incomplete-handshake signals and
+fingerprints with an unsampled node before raising it.
+
 ### Fingerprints
 
 Scrub collectors summarise what they see per destination so a controller can
@@ -824,7 +855,8 @@ skipped while the analyzer is disconnected. `-fingerprint-interval 0` turns
 fingerprinting off, including the per-packet work in XDP. Both flags only
 apply in scrub mode.
 
-Cost: one hash lookup per packet (an insert for a new bucket). The two maps
+Cost: one hash lookup per packet (an insert for a new bucket), less with
+`-fingerprint-sample`. The two maps
 hold 65,536 buckets each and preallocate their per-CPU counters, about 2 MiB
 per CPU in total (nothing with `-fingerprint-interval 0`).
 

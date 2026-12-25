@@ -1,5 +1,37 @@
 # PacketYeeter Changelog
 
+## 2026-12-25 - Faster scrub mode under floods
+
+`xdp_scrub` spends less time per packet. Program time against the previous
+version, IPv4, 4 vCPU cloud VM without a NIC (`scripts/scrub_regress.sh`):
+
+| Traffic | before | after |
+| --- | --- | --- |
+| UDP flood, random sources | 1140 ns | 499 ns |
+| SYN flood, random sources | 1169 ns | 962 ns |
+| SYN flood, `-scrub-handshake-sample 16` | – | about 410 ns |
+| SYN flood, also `-fingerprint-sample 16` | – | about 240 ns |
+| Clean UDP / TCP | 342 / 362 ns | 272 / 231 ns |
+| 32 rules, port does not match | 462 ns | 252 ns |
+| 32 rules, only the source does not match | 672 ns | 742 ns |
+| Blocked source, 32 rules | 632 ns | 72 ns |
+
+- A source enters the UDP/ICMP rate maps only once it sends over an eighth of
+  the limit (at most 256 packets) in about a second. A new source may get that
+  many packets more through in its first second; nothing is limited earlier
+  than before. In scrub mode these maps hold 1M sources each instead of 3M.
+- New `-scrub-handshake-sample` and `-fingerprint-sample` record one in N
+  handshakes and packets and scale the reports up. Off by default. See
+  [docs/operations.md](docs/operations.md#sampling).
+- With more than 4 rules on a destination, the block list and `-policy` are
+  checked before the rules. `pass` rules still override both, but a packet from
+  a blocked source that also matches a `drop` or `rate_limit` rule now counts as
+  blocked, not as a rule match.
+- Lookups in empty tables (allowlist, policy, block list, rules) are skipped.
+- `make scrub-regress` compares the verdicts and speed of `xdp_scrub` with a
+  base commit; CI runs it on pull requests.
+- Host mode is unchanged.
+
 ## 2026-12-19 - Go 1.27.5 and module refresh
 
 - Build with Go 1.27.5 (go.mod, Dockerfile, `deploy.sh` with a pinned

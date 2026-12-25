@@ -75,6 +75,11 @@ BLOCK_DURATION=300s
 # docs/operations.md#scrub-mode.
 # EXTRA_ARGS=-mode scrub -inside-if eth1 -scrub-handshake-lru auto
 #
+# Scrub mode, sampling: track one in N handshakes and count one in N packets in
+# the fingerprints (powers of two, 1 = all). Cheaper under floods, less precise
+# for slow sources. See docs/operations.md#sampling.
+# EXTRA_ARGS=-mode scrub -inside-if eth1 -scrub-handshake-sample 8 -fingerprint-sample 16
+#
 # Fragmented UDP / IPv6 Fragment policy. Default is rate (no hard-drop solely
 # for fragmentation). Use drop only if you intentionally want the legacy
 # unconditional drop behavior.

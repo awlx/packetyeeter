@@ -172,3 +172,24 @@ func (m *Maps) SetScrubSlowPathPPS(total uint32) error {
 	}
 	return m.ConfigMap.Put(configKeyScrubSlowPPS, scrubSlowPathPerCPU(total, cpus))
 }
+
+// MaxSample bounds the scrub sampling rates: beyond it a source or bucket
+// needs hundreds of thousands of packets to show up at all.
+const MaxSample = 1024
+
+// sampleMask turns "one in n" into the mask XDP tests a random number with.
+func sampleMask(n uint32) (uint32, error) {
+	if n == 0 {
+		return 0, nil
+	}
+	if n&(n-1) != 0 || n > MaxSample {
+		return 0, fmt.Errorf("sampling rate must be a power of two from 1 to %d, got %d", MaxSample, n)
+	}
+	return n - 1, nil
+}
+
+// ValidateSample checks a "one in n" sampling rate; 0 means every packet.
+func ValidateSample(n uint32) error {
+	_, err := sampleMask(n)
+	return err
+}

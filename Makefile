@@ -26,7 +26,7 @@ LDFLAGS := -s -w \
 	-X PacketYeeter/pkg/buildinfo.Commit=$(COMMIT) \
 	-X PacketYeeter/pkg/buildinfo.BuildDate=$(BUILD_DATE)
 
-.PHONY: all proto proto-lint proto-breaking bpf collector analyzer yeetctl clean install-buf install-nfpm deps lint test portable-test e2e-test e2e-ebpf-test e2e-scrub-test bench-scrub-veth linux install-services run-collector run-analyzer dist-binaries packages
+.PHONY: all proto proto-lint proto-breaking bpf collector analyzer yeetctl clean install-buf install-nfpm deps lint test portable-test e2e-test e2e-ebpf-test e2e-scrub-test bench-scrub-veth scrub-regress linux install-services run-collector run-analyzer dist-binaries packages
 
 # Default target
 all: proto collector analyzer
@@ -121,6 +121,12 @@ e2e-scrub-test: proto bpf
 # Requires the e2e-scrub-test dependencies plus tc and trafgen (netsniff-ng).
 bench-scrub-veth: proto bpf
 	sudo -E ./scripts/xdp_scrub_bench.sh
+
+# Compare xdp_scrub with SCRUB_REGRESS_BASE: same verdicts, not much slower.
+# Requires root, Linux 6.0+ and iproute2; see docs/scrub-throughput.md.
+SCRUB_REGRESS_BASE ?= origin/main
+scrub-regress: proto
+	sudo -E env "PATH=$$PATH" ./scripts/scrub_regress.sh all "$(SCRUB_REGRESS_BASE)"
 
 # Run linter
 lint:
