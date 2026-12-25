@@ -391,7 +391,7 @@ type collectorStream struct {
 	// for one more send that covers them all.
 	syncMu      sync.Mutex
 	syncing     bool
-	syncWaiters []chan<- error
+	syncWaiters []chan<- ruleSyncResult
 }
 
 // errCommandSendStalled ends a collector stream whose Send did not return in

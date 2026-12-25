@@ -456,6 +456,7 @@ message ScrubFingerprint {
   uint64 bytes = 11;
   // A *_UNESTABLISHED rule matched: the packets belong to no known connection.
   // With dropped = false they were only counted.
+  // They are counted per destination: src_net is empty and dst_port 0.
   bool unestablished = 12;
 }
 

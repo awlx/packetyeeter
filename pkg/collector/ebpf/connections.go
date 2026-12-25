@@ -13,10 +13,11 @@ const (
 	// seenBucketCells is SEEN_CELLS: packets per scrub_seen element.
 	seenBucketCells = 8
 	seenBucketBytes = seenBucketCells * 8
-	// seenPerConnection sizes scrub_seen. A flood overwrites a remembered
-	// packet after about cells/pps seconds, and a connection that was open
-	// before is only admitted if its retransmission, 200 ms or more later,
-	// still finds the first packet.
+	// seenPerConnection sizes scrub_seen, together with the largest flood to
+	// withstand. A flood overwrites a remembered packet after about cells/pps
+	// seconds, and a connection that was open before is only admitted if its
+	// retransmission, a round trip plus 200 ms or more later, still finds the
+	// first packet. So there is at least one cell per packet of one second.
 	seenPerConnection = 16
 
 	// Approximate preallocated bytes per LRU entry, bucket heads included.
@@ -25,6 +26,9 @@ const (
 
 	MinScrubConnections = 1024
 	MaxScrubConnections = 16 << 20
+
+	DefaultConnectionFloodPPS = 4_000_000
+	MaxConnectionFloodPPS     = 256 << 20 // 2 GiB of remembered packets
 )
 
 // ConnectionSizing is the layout of the connection maps chosen at load time;
@@ -34,11 +38,13 @@ type ConnectionSizing struct {
 	SeenBuckets uint32 // a power of two
 }
 
-func SizeConnections(connections uint32) ConnectionSizing {
+// SizeConnections sizes the maps for this many connections per family, and for
+// floods of up to floodPPS packets per second.
+func SizeConnections(connections, floodPPS uint32) ConnectionSizing {
 	if connections == 0 {
 		return ConnectionSizing{}
 	}
-	cells := uint64(connections) * seenPerConnection
+	cells := max(uint64(connections)*seenPerConnection, uint64(floodPPS))
 	return ConnectionSizing{
 		Connections: connections,
 		SeenBuckets: 1 << bits.Len64((cells-1)/seenBucketCells),

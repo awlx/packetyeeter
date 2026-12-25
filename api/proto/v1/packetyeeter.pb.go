@@ -2549,6 +2549,7 @@ type ScrubFingerprint struct {
 	Bytes           uint64                 `protobuf:"varint,11,opt,name=bytes,proto3" json:"bytes,omitempty"`
 	// A *_UNESTABLISHED rule matched: the packets belong to no known connection.
 	// With dropped = false they were only counted.
+	// They are counted per destination: src_net is empty and dst_port 0.
 	Unestablished bool `protobuf:"varint,12,opt,name=unestablished,proto3" json:"unestablished,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache

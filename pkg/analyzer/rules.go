@@ -174,22 +174,19 @@ func (a *Analyzer) PushRules(ctx context.Context, rs *apiv1.RuleSet) (*apiv1.Pus
 }
 
 // syncScrubCollectors brings every scrub collector up to date and returns how
-// many were, and how many of the scrub collectors track connections, waiting at
-// most the rule sync timeout or until ctx ends.
+// many were, and how many of those track connections, waiting at most the rule
+// sync timeout or until ctx ends.
 func (a *Analyzer) syncScrubCollectors(ctx context.Context) (synced, connections int) {
 	a.collectorsMu.RLock()
 	var scrub []*collectorStream
 	for _, cs := range a.collectors {
 		if cs.isScrub() {
 			scrub = append(scrub, cs)
-			if cs.connections.Load() {
-				connections++
-			}
 		}
 	}
 	a.collectorsMu.RUnlock()
 
-	results := make(chan error, len(scrub))
+	results := make(chan ruleSyncResult, len(scrub))
 	for _, cs := range scrub {
 		a.requestRuleSync(cs, results)
 	}
@@ -201,11 +198,14 @@ func (a *Analyzer) syncScrubCollectors(ctx context.Context) (synced, connections
 	defer timeout.Stop()
 	for range scrub {
 		select {
-		case err := <-results:
-			if err != nil {
-				logrus.WithError(err).Warn("Failed to send rules to scrub collector")
-			} else {
-				synced++
+		case res := <-results:
+			if res.err != nil {
+				logrus.WithError(res.err).Warn("Failed to send rules to scrub collector")
+				continue
+			}
+			synced++
+			if res.connections {
+				connections++
 			}
 		case <-timeout.C:
 			logrus.Warn("Timed out sending rules to scrub collectors; the rest are still being sent")
@@ -217,6 +217,12 @@ func (a *Analyzer) syncScrubCollectors(ctx context.Context) (synced, connections
 	return synced, connections
 }
 
+// ruleSyncResult is the outcome of sending one collector its rule set.
+type ruleSyncResult struct {
+	err         error
+	connections bool // the set included the UNESTABLISHED rules
+}
+
 // requestRuleSync makes sure the collector is sent its complete rule set,
 // built after this call, and sends the result to res once; res must have room.
 // Collectors do not acknowledge rule changes, so a change that was rejected
@@ -224,7 +230,7 @@ func (a *Analyzer) syncScrubCollectors(ctx context.Context) (synced, connections
 // the periodic resync do that. Requests made while a send is running are
 // coalesced into one more send, so a collector that stopped reading costs one
 // blocked goroutine, not one per request.
-func (a *Analyzer) requestRuleSync(cs *collectorStream, res chan<- error) {
+func (a *Analyzer) requestRuleSync(cs *collectorStream, res chan<- ruleSyncResult) {
 	cs.syncMu.Lock()
 	cs.syncWaiters = append(cs.syncWaiters, res)
 	start := !cs.syncing
@@ -236,7 +242,7 @@ func (a *Analyzer) requestRuleSync(cs *collectorStream, res chan<- error) {
 		cs.syncWaiters, cs.syncing = nil, false
 		cs.syncMu.Unlock()
 		for _, w := range waiters {
-			w <- errors.New("analyzer shutting down")
+			w <- ruleSyncResult{err: errors.New("analyzer shutting down")}
 		}
 	}
 }
@@ -253,12 +259,13 @@ func (a *Analyzer) runRuleSyncs(cs *collectorStream) {
 		}
 		cs.syncMu.Unlock()
 
-		err := a.sendLocked(cs, a.ruleSetCommand(cs.connections.Load()))
+		connections := cs.connections.Load()
+		err := a.sendLocked(cs, a.ruleSetCommand(connections))
 		if err == nil {
 			metrics.RuleDeltasSent.Inc()
 		}
 		for _, w := range waiters {
-			w <- err
+			w <- ruleSyncResult{err: err, connections: connections}
 		}
 	}
 }
@@ -320,11 +327,11 @@ func (a *Analyzer) handleRoleSignal(collectorID string, cs *collectorStream, sig
 	// Only on becoming scrub: repeated announcements must not pile up
 	// goroutines behind a send that blocks.
 	if role == "scrub" && prev != "scrub" {
-		res := make(chan error, 1)
+		res := make(chan ruleSyncResult, 1)
 		a.requestRuleSync(cs, res)
 		a.goTracked(func() {
-			if err := <-res; err != nil {
-				logrus.WithError(err).WithField("collector", collectorID).Warn("Failed to send rules to scrub collector")
+			if r := <-res; r.err != nil {
+				logrus.WithError(r.err).WithField("collector", collectorID).Warn("Failed to send rules to scrub collector")
 			}
 		})
 	}

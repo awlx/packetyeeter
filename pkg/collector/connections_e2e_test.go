@@ -149,6 +149,35 @@ func TestScrubConnections(t *testing.T) {
 	}
 }
 
+// A SYN that an earlier rule decides still opens its connection.
+func TestScrubConnectionsAfterAnotherRule(t *testing.T) {
+	for _, f := range connFamilies {
+		t.Run(f.name, func(t *testing.T) {
+			m, prog := loadConnScrub(t, false, f.prefix, dropUnest)
+			e := newRuleEngine(m)
+			e.conns = true
+			exp := timestamppb.New(time.Now().Add(time.Hour))
+			if _, err := e.Apply(&apiv1.RuleSetDelta{Upsert: []*apiv1.Rule{
+				{Id: "syn", Priority: 1, DstPrefix: f.prefix, Protocols: []uint32{6}, TcpFlagsMask: tcpSYN | tcpACK, TcpFlagsValue: tcpSYN,
+					Action: apiv1.RuleAction_RULE_ACTION_RATE_LIMIT, RatePps: 1000000, ExpiresAt: exp},
+				{Id: "acks", Priority: 2, DstPrefix: f.prefix, Protocols: []uint32{6}, Action: dropUnest, ExpiresAt: exp},
+			}}, time.Now()); err != nil {
+				t.Fatal(err)
+			}
+			seg := tcpSeg{src: f.src, dst: f.dst, sport: 7000, dport: 443, flags: tcpSYN, seq: 42}
+			run(t, prog, seg.frame())
+			seg.flags, seg.seq, seg.ack = tcpACK, 43, 9
+			if v, _ := run(t, prog, seg.frame()); v == xdpDrop {
+				t.Error("handshake ACK dropped")
+			}
+			seg.sport++
+			if v, _ := run(t, prog, seg.frame()); v != xdpDrop {
+				t.Errorf("ACK of no connection: verdict %d, want drop", v)
+			}
+		})
+	}
+}
+
 func TestScrubConnectionsCountOnly(t *testing.T) {
 	for _, f := range connFamilies {
 		t.Run(f.name, func(t *testing.T) {
@@ -157,7 +186,10 @@ func TestScrubConnectionsCountOnly(t *testing.T) {
 				t.Fatal(err)
 			}
 			for i := range 10 {
-				s := tcpSeg{src: f.src, dst: f.dst, sport: uint16(5000 + i), dport: 443, flags: tcpACK, seq: 1, ack: 1}
+				a := f.src.AsSlice()
+				a[1] = byte(i)
+				src, _ := netip.AddrFromSlice(a)
+				s := tcpSeg{src: src, dst: f.dst, sport: 5000, dport: uint16(5000 + i), flags: tcpACK, seq: 1, ack: 1}
 				if v, _ := run(t, prog, s.frame()); v == xdpDrop {
 					t.Fatalf("packet %d dropped by a counting rule", i)
 				}
@@ -168,6 +200,14 @@ func TestScrubConnectionsCountOnly(t *testing.T) {
 			}
 			if st[f.idx] != [3]uint64{0, 0, 10} {
 				t.Errorf("events %v, want 10 unestablished", st[f.idx])
+			}
+			// Random sources and ports make one bucket, not ten.
+			fps, err := m.DrainFingerprints(1)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(fps) != 1 || fps[0].Packets != 10 || fps[0].Key.Unestablished != 1 {
+				t.Errorf("fingerprints %+v, want one with 10 unestablished packets", fps)
 			}
 		})
 	}

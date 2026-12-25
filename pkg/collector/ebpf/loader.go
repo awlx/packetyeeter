@@ -37,6 +37,8 @@ type LoaderConfig struct {
 	SynCookies   bool         // scrub mode only
 	HandshakeLRU HandshakeLRU // scrub mode only; zero value is auto
 	Connections  uint32       // scrub mode only; connections tracked per family, 0 is off
+
+	ConnectionFloodPPS uint32 // the largest flood the connection maps are sized for
 }
 
 type Loader struct {
@@ -184,7 +186,7 @@ func (l *Loader) Load() error {
 		if _, err := rand.Read(seed[:]); err != nil {
 			return fmt.Errorf("seed connection tracking: %w", err)
 		}
-		l.conns = SizeConnections(l.cfg.Connections)
+		l.conns = SizeConnections(l.cfg.Connections, l.cfg.ConnectionFloodPPS)
 		if err := configureConnections(spec, l.conns, binary.NativeEndian.Uint64(seed[:])); err != nil {
 			return err
 		}

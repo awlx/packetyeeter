@@ -103,6 +103,10 @@ type Config struct {
 	// ScrubConnections is how many TCP connections per family the node keeps,
 	// so that rules can drop packets of no known connection (0 = off).
 	ScrubConnections uint32
+
+	// ScrubConnectionFloodPPS is the largest flood, in packets per second,
+	// during which connections that were already open are still learned.
+	ScrubConnectionFloodPPS uint32
 }
 
 // Collector is a thin relay layer that:
@@ -312,6 +316,8 @@ func (c *Collector) Start(ctx context.Context) error {
 		SynCookies:   c.synCookiesEnabled(),
 		HandshakeLRU: c.Config.ScrubHandshakeLRU,
 		Connections:  c.Config.ScrubConnections,
+
+		ConnectionFloodPPS: c.Config.ScrubConnectionFloodPPS,
 	})
 	if err := c.Loader.Load(); err != nil {
 		return fmt.Errorf("failed to load eBPF: %w", err)

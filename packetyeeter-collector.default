@@ -71,7 +71,8 @@ BLOCK_DURATION=300s
 #
 # Scrub mode, connection tracking: remember this many TCP connections per
 # address family (about 82 MiB for 262144), so that DROP_UNESTABLISHED rules
-# from a controller can drop ACK floods. Does nothing without such a rule. See
+# from a controller can drop ACK floods. Does nothing without such a rule. Add
+# -scrub-connection-flood-pps for floods over 4 Mpps on this node. See
 # docs/operations.md#connection-tracking.
 # EXTRA_ARGS=-mode scrub -inside-if eth1 -scrub-connections 262144
 #

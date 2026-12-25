@@ -114,6 +114,9 @@ func validateScrubConfig(cfg Config) error {
 		(cfg.ScrubConnections < ebpf.MinScrubConnections || cfg.ScrubConnections > ebpf.MaxScrubConnections):
 		return fmt.Errorf("-scrub-connections must be 0 (off) or between %d and %d, got %d",
 			ebpf.MinScrubConnections, ebpf.MaxScrubConnections, cfg.ScrubConnections)
+	case cfg.ScrubConnections != 0 && cfg.ScrubConnectionFloodPPS > ebpf.MaxConnectionFloodPPS:
+		return fmt.Errorf("-scrub-connection-flood-pps must be at most %d, got %d",
+			ebpf.MaxConnectionFloodPPS, cfg.ScrubConnectionFloodPPS)
 	case cfg.SynCookies == ebpf.SynCookiesAuto && cfg.SynCookieSynPPS == 0:
 		return errors.New("-scrub-syn-cookies auto needs -scrub-syn-cookie-syn-pps above 0")
 	case cfg.SynCookies != "" && cfg.SynCookies != ebpf.SynCookiesOff &&

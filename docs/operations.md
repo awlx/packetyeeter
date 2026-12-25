@@ -775,7 +775,8 @@ make a connection known. Random numbers do that by chance about once in
 makes a connection known. What that means for real clients:
 
 - A connection opened while the rule is in force loses nothing: its SYN is
-  the first packet, its ACK the second.
+  the first packet, its ACK the second. That holds also when an earlier rule
+  decides about the SYN, such as a rate limit.
 - A connection that was already open loses its next packet and gets through
   with the retransmission. In the veth lab the request it happened to took
   about 0.2 s once (Linux's minimum retransmission timeout), more on paths
@@ -786,28 +787,37 @@ makes a connection known. What that means for real clients:
 - For a connection that the protected host opens itself, the answering
   SYN-ACK is the first packet and passes when it is repeated, after about 1 s.
 
-Memory is allocated at start: per address family 16 remembered packets for
-each of the `N` connections and an LRU map of `N` known ones. With 262,144
-that is about 82 MiB together. `N` should be above the number of connections
-to the destinations under attack at one time; an evicted connection is learned
-again like one that was already open. A flood overwrites the oldest remembered
-packets, never known connections: a first packet is remembered for about
-`16 N / pps` seconds, 4 s at 1 Mpps with 262,144, and must be followed by its
-retransmission or the next packet within that time.
+Memory is allocated at start: an LRU map of `N` known connections per address
+family, and one table of single packets. With 262,144 that is about 82 MiB
+together. `N` should be above the number of connections to the destinations
+under attack at one time; an evicted connection is learned again like one that
+was already open.
+
+A flood never evicts known connections, but it overwrites the oldest single
+packets. If the flood is so large that a first packet is gone before its
+retransmission arrives (a round trip plus 0.2 s or more later), connections
+that were already open and new ones with long round trips are cut off for as
+long as it lasts. `-scrub-connection-flood-pps` (default `4000000`) is the
+largest flood in packets per second on one node to be ready for: the table
+holds at least one second of it, at 8 bytes per packet rounded up to a power
+of two, and never fewer than `16 N` packets. For 20 Mpps that is 256 MiB. The
+collector logs the size as `seen_packets`.
 
 Cost: with the flag on, about 0.17 µs more per packet of a known connection,
 and only for destinations with such a rule; dropping a flood packet costs less
-than forwarding it. Verified on kernel 6.12 with veth pairs, not yet on a
-hardware NIC or older kernels.
+than forwarding it. Measured on kernel 6.12 with veth pairs, not yet on a
+hardware NIC. Its e2e tests also pass on 5.15 and, without SYN cookies, on 6.1.
 
 Rollout: push `COUNT_UNESTABLISHED`, compare
 `packetyeeter_scrub_connection_packets_total{event="unestablished"}` or the
-fingerprints with `unestablished` set (they are per destination) with the
-size of the attack, then replace the rule with `DROP_UNESTABLISHED`.
+fingerprints with `unestablished` set with the size of the attack, then
+replace the rule with `DROP_UNESTABLISHED`. These fingerprints are counted per
+destination, without source network and port, which are random in such a flood.
 
 Collectors announce that they track connections. The analyzer sends these
 rules to no others, because older collectors reject a set with an action they
-do not know; `PushRulesAck.connection_collectors` says how many get them.
+do not know; `PushRulesAck.connection_collectors` says how many were sent
+them, and `yeetctl rules push` warns if that is not all.
 Update the analyzer before pushing such rules: an older one refuses them.
 
 Limits: an attacker that sends two matching packets for each forged

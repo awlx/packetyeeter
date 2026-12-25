@@ -315,6 +315,7 @@ sudo ./packetyeeter-collector -i eth0 -analyzer-addr 127.0.0.1:9090
 | `-scrub-syn-cookie-max-pps` | `0` | Scrub mode: max challenges sent per second across all CPUs; unverified SYNs over it are dropped unanswered and counted as `suppressed`. `0` = unlimited. |
 | `-scrub-syn-cookie-ttl` | `10m` | Scrub mode: how long a source that answered a challenge stays verified. |
 | `-scrub-connections` | `0` | Scrub mode: TCP connections remembered per address family, so that `DROP_UNESTABLISHED` rules can drop packets of no known connection (ACK floods), e.g. `262144` (about 82 MiB). `0` = off. See [connection tracking](docs/operations.md#connection-tracking). |
+| `-scrub-connection-flood-pps` | `4000000` | Scrub mode, with `-scrub-connections`: the largest flood in packets/s during which connections that were already open are still learned (8 bytes per packet, rounded up to a power of two). |
 | `-scrub-handshake-lru` | `auto` | Scrub mode: LRU lists of the handshake maps. `auto` uses per-CPU lists sized for the online CPUs, or one common list when that would need over 1M entries per family; `percpu` or `common` force one. See [scrub handshakes](docs/operations.md#scrub-mode). |
 | `-analyzer-addr` | `127.0.0.1:9090` | Analyzer gRPC address to connect to. |
 | `-analyzer-tls-ca` | `""` | PEM CA bundle that verifies the analyzer's certificate. Enables TLS to the analyzer; unset = plaintext. See [TLS and mTLS](docs/operations.md#tls-and-mtls). |

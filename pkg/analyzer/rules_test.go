@@ -2,6 +2,7 @@ package analyzer
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"maps"
@@ -318,6 +319,26 @@ func TestUnestablishedRulesOnlyForTrackingCollectors(t *testing.T) {
 	assertIDs(t, "plain", upsertIDs(rulesDelta(t, plain.waitForCommand(t))), []string{"ctl/pass"})
 	assertIDs(t, "tracking", upsertIDs(rulesDelta(t, tracking.waitForCommand(t))), []string{"ctl/count", "ctl/pass"})
 }
+
+// A tracking collector that was not sent the set must not be counted.
+func TestConnectionCollectorsCountsOnlySent(t *testing.T) {
+	a := newRuleAnalyzer(t)
+	addCollector(t, a, "scrub")
+	broken := &collectorStream{stream: &failingStream{fakeCollectorStream: newFakeCollectorStream()}}
+	broken.setRole("scrub")
+	broken.connections.Store(true)
+	a.registerCollector(context.Background(), broken)
+
+	drop := testRule("drop", "198.51.100.0/24", apiv1.RuleAction_RULE_ACTION_DROP_UNESTABLISHED)
+	drop.Protocols = []uint32{6}
+	if ack := push(t, a, "ctl", drop); ack.GetCollectors() != 1 || ack.GetConnectionCollectors() != 0 {
+		t.Errorf("ack = %v, want 1 collector, 0 tracking connections", ack)
+	}
+}
+
+type failingStream struct{ *fakeCollectorStream }
+
+func (*failingStream) Send(*apiv1.Command) error { return errors.New("stream broken") }
 
 func TestDryRunSendsOnlyPassRules(t *testing.T) {
 	a := newRuleAnalyzer(t)

@@ -182,6 +182,10 @@ func fingerprintSignal(collectorID string, fp ebpf.Fingerprint, interval time.Du
 	if secs == 0 {
 		secs = 1
 	}
+	srcNet := fp.Key.SrcNetIP()
+	if fp.Key.Unestablished != 0 {
+		srcNet = nil // counted per destination only
+	}
 	return &apiv1.Signal{
 		Id:        fmt.Sprintf("fingerprint-%d-%d", now.UnixNano(), seq),
 		Timestamp: timestamppb.New(now),
@@ -196,7 +200,7 @@ func fingerprintSignal(collectorID string, fp ebpf.Fingerprint, interval time.Du
 			DstPort:         uint32(fp.Key.DstPort),
 			SizeBucket:      uint32(fp.Key.SizeBucket),
 			TtlBucket:       uint32(fp.Key.TTLBucket),
-			SrcNet:          fp.Key.SrcNetIP(),
+			SrcNet:          srcNet,
 			Dropped:         fp.Key.Dropped != 0,
 			Packets:         fp.Packets,
 			Bytes:           fp.Bytes,

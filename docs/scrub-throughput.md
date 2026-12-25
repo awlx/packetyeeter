@@ -241,5 +241,16 @@ random ACKs per second to the same address and port
 | 1000, a request every second | count for 10 s, then drop | 0 | median 0.2 ms, longest 6.6 ms | 0 of 15,059 |
 | the same with `-scrub-connections 16384` | count for 10 s, then drop | 0 | median 0.3 ms, longest 23 ms | 0 of 15,069 |
 
+The rows with 16,384 ran before the table of single packets had a size of its
+own (`-scrub-connection-flood-pps`), with 262,144 packets in it. That was too
+small for a larger flood. The same script on another machine (arm64 VM, kernel
+7.3, 1000 connections, a request every second, dropping at once):
+
+| Flood | `-scrub-connections` | Packets remembered | Broken |
+| --- | --- | --- | --- |
+| 1.5 Mpps | 16384 | 262,144 (before) | 345 |
+| 1.4 Mpps | 16384 | 4,194,304 (default now) | 0 |
+| 450 kpps | 262144 | 4,194,304 (default now) | 0 |
+
 The 0.2 s are the first retransmission of Linux. A client farther away waits
 for its own retransmission timeout, usually its round trip plus 0.2 s.

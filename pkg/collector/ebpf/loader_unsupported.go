@@ -19,6 +19,8 @@ type LoaderConfig struct {
 	SynCookies   bool
 	HandshakeLRU HandshakeLRU
 	Connections  uint32
+
+	ConnectionFloodPPS uint32
 }
 
 type Loader struct {

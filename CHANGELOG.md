@@ -10,7 +10,8 @@
   retransmission. See
   [connection tracking](docs/operations.md#connection-tracking).
 - Off by default twice: collectors need the new flag `-scrub-connections N`
-  (memory allocated at start, about 82 MiB for 262144), and nothing is tracked
+  (memory allocated at start, about 82 MiB for 262144; for floods over 4 Mpps
+  per node raise `-scrub-connection-flood-pps`), and nothing is tracked
   for a destination without a rule. Update the analyzer before pushing these
   rules. It leaves them out for collectors that do not track connections;
   `PushRulesAck.connection_collectors` counts those that do.

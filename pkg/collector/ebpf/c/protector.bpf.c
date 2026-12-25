@@ -1621,7 +1621,8 @@ struct scrub_rule {
 };
 
 struct rule_list {
-    __u32 count;
+    __u16 count;
+    __u16 conns; // one of the rules is an UNESTABLISHED one
     __u16 slots[RULES_PER_DST];
 };
 
@@ -1684,8 +1685,8 @@ struct {
 } rules_v6 SEC(".maps");
 
 struct rule_pkt {
-    // src to dport double as the key of scrub_conns_v6, which saves the
-    // scarce stack; ports are in host byte order.
+    // src to dport are laid out like struct tcp_session_key_v6; ports are in
+    // host byte order.
     __u32 src[4];
     __u32 dst[4];
     __u16 sport;
@@ -1700,6 +1701,7 @@ struct rule_pkt {
     __u8  ttl;
     __u8  conn;          // CONN_*, set by the first rule that asks
     __u8  unestablished; // a DROP_ or COUNT_UNESTABLISHED rule matched
+    __u8  learn;         // an opening SYN to a destination with such a rule
     __u32 seq;
     __u32 ack_seq;
 };
@@ -1946,6 +1948,15 @@ struct {
     __type(value, __u64);
 } scrub_conns_v6 SEC(".maps");
 
+// Key for scrub_conns_v6: too large for the stack that nested calls share, and
+// before Linux 6.2 the verifier refuses a key in the caller's memory.
+struct {
+    __uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+    __uint(max_entries, 1);
+    __type(key, __u32);
+    __type(value, struct tcp_session_key_v6);
+} scrub_conn_key SEC(".maps");
+
 // Indexed family * CONN_EVENTS + event.
 struct {
     __uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
@@ -1977,15 +1988,24 @@ static __always_inline __u64 conn_hash(struct rule_pkt *p) {
     return conn_mix(h, scrub_seen_seed);
 }
 
+static __always_inline int conn_opening_syn(__u8 flags) {
+    return (flags & (CONN_SYN | CONN_ACK | CONN_RST | CONN_FIN)) == CONN_SYN;
+}
+
 static __always_inline int seen_near(__u32 a, __u32 b) {
     return ((a - b + SEEN_NEAR) & 0xFFF) <= 2 * SEEN_NEAR;
 }
 
 static __always_inline int conn_lookup(struct rule_pkt *p, __u64 now, int admit) {
     if (p->v6) {
+        __u32 zero = 0;
+        struct tcp_session_key_v6 *k6 = bpf_map_lookup_elem(&scrub_conn_key, &zero);
+        if (!k6)
+            return 0;
+        __builtin_memcpy(k6, p->src, sizeof(*k6));
         if (admit)
-            return bpf_map_update_elem(&scrub_conns_v6, p->src, &now, BPF_ANY) == 0;
-        return bpf_map_lookup_elem(&scrub_conns_v6, p->src) != NULL;
+            return bpf_map_update_elem(&scrub_conns_v6, k6, &now, BPF_ANY) == 0;
+        return bpf_map_lookup_elem(&scrub_conns_v6, k6) != NULL;
     }
     struct tcp_session_key k = {};
     k.saddr = p->src[0];
@@ -2009,7 +2029,7 @@ __attribute__((noinline)) int scrub_conn_state(struct rule_pkt *p) {
 
     __u32 family = p->v6 ? 1 : 0;
     __u8 flags = p->tcp_flags;
-    int syn = (flags & (CONN_SYN | CONN_ACK | CONN_RST | CONN_FIN)) == CONN_SYN;
+    int syn = conn_opening_syn(flags);
     __u64 now = bpf_ktime_get_ns();
     if (!syn && conn_lookup(p, now, 0)) {
         conn_count(family, CONN_EV_KNOWN);
@@ -2078,7 +2098,9 @@ static __always_inline void rule_count_match(__u32 action) {
 
 // Returns ((slot + 1) << 3) | action for the first matching rule, or 0. An
 // UNESTABLISHED rule is also returned while p->conn is still unknown: the
-// caller then finds it out and calls again.
+// caller then finds it out and calls again. p->learn is set for every opening
+// SYN to a destination with such a rule: also when an earlier rule decides about
+// it, it must be remembered, or the connection's next packet would be dropped.
 // Deliberately a global function: the verifier checks it once on its own,
 // whereas inlined, the rule loop is re-explored for every state of xdp_scrub
 // and exceeds the instruction limit.
@@ -2105,6 +2127,8 @@ __attribute__((noinline)) int scrub_match_rules(struct rule_pkt *p) {
     if (!list)
         return 0;
 
+    if (list->conns && p->has_tcp && conn_opening_syn(p->tcp_flags))
+        p->learn = 1;
     for (int i = 0; i < RULES_PER_DST; i++) {
         if (i >= list->count)
             break;
@@ -2238,15 +2262,18 @@ __attribute__((noinline)) int scrub_fingerprint(struct rule_pkt *p, __u32 droppe
 
     struct fp_key k = {};
     __builtin_memcpy(k.dst, p->dst, 16);
-    k.src_net[0] = p->src[0];
-    if (p->v6) {
-        k.src_net[1] = p->src[1] & bpf_htonl(0xFFFF0000);
-        k.family = 1;
-    } else {
-        k.src_net[0] &= bpf_htonl(0xFFFFFF00);
+    k.family = p->v6 != 0;
+    // Packets of no connection are counted per destination only. Their sources
+    // and ports are usually random, and would fill the map with single packets.
+    if (!p->unestablished) {
+        k.src_net[0] = p->src[0];
+        if (p->v6)
+            k.src_net[1] = p->src[1] & bpf_htonl(0xFFFF0000);
+        else
+            k.src_net[0] &= bpf_htonl(0xFFFFFF00);
+        if (p->has_ports)
+            k.dport = p->dport;
     }
-    if (p->has_ports)
-        k.dport = p->dport;
     k.proto = p->proto;
     __u16 len = p->len;
     k.size_bucket = len < 128 ? 0 : len < 256 ? 1 : len < 512 ? 2 : len < 1024 ? 3 : 4;
@@ -2279,6 +2306,8 @@ static __always_inline int scrub_eval_rules(struct xdp_md *ctx, struct rule_pkt 
     if (m > 0 && p->conn == CONN_UNKNOWN && (m & (RULE_ACTIONS - 1)) >= RULE_ACTION_DROP_UNESTABLISHED) {
         p->conn = scrub_conn_state(p) == CONN_UNESTABLISHED ? CONN_UNESTABLISHED : CONN_ESTABLISHED;
         m = scrub_match_rules(p);
+    } else if (p->learn) {
+        scrub_conn_state(p);
     }
     if (m <= 0)
         return RULE_VERDICT_NONE;

@@ -45,6 +45,7 @@ type Maps struct {
 	ScrubConnStats      *ebpf.Map     // Per-CPU connection tracking events by family
 	RulesTrieSpecV4     *ebpf.MapSpec // Template for replacement tries
 	RulesTrieSpecV6     *ebpf.MapSpec
-	AllowedNets         []*net.IPNet // Userspace check
+	connSlots           [RuleSlots]bool // rule slots with an UNESTABLISHED action
+	AllowedNets         []*net.IPNet    // Userspace check
 	DryRun              bool
 }
