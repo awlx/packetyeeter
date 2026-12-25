@@ -138,8 +138,13 @@ func formatDecision(now time.Time, d *apiv1.Decision) string {
 		}
 		kv("size_bucket", f.GetSizeBucket())
 		kv("ttl_bucket", f.GetTtlBucket())
-		kv("src_net", ipString(f.GetSrcNet()))
+		if len(f.GetSrcNet()) > 0 {
+			kv("src_net", ipString(f.GetSrcNet()))
+		}
 		kv("dropped", f.GetDropped())
+		if f.GetUnestablished() {
+			kv("unestablished", true)
+		}
 		kv("packets", f.GetPackets())
 		kv("bytes", f.GetBytes())
 		kv("interval", time.Duration(f.GetIntervalSeconds())*time.Second)

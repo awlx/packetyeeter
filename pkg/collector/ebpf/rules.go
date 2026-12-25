@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
+	"slices"
 
 	"github.com/cilium/ebpf"
 )
@@ -23,12 +24,18 @@ const (
 	RuleActionDrop      = 1
 	RuleActionRateLimit = 2
 	RuleActionPass      = 3
+	// TCP packets of no connection the node knows; needs Connections.
+	RuleActionDropUnestablished  = 4
+	RuleActionCountUnestablished = 5
 )
 
 var RuleActionNames = map[uint8]string{
 	RuleActionDrop:      "drop",
 	RuleActionRateLimit: "rate_limit",
 	RuleActionPass:      "pass",
+
+	RuleActionDropUnestablished:  "drop_unestablished",
+	RuleActionCountUnestablished: "count_unestablished",
 }
 
 const (
@@ -74,7 +81,8 @@ type ScrubRule struct {
 
 // ruleList mirrors struct rule_list.
 type ruleList struct {
-	Count uint32
+	Count uint16
+	Conns uint16 // 1: one of the rules is an UNESTABLISHED one
 	Slots [RulesPerDst]uint16
 }
 
@@ -87,6 +95,9 @@ type ruleBucket struct {
 func (m *Maps) PutRuleBody(slot uint16, rule *ScrubRule) error {
 	if m.ScrubRules == nil {
 		return errors.New("scrub_rules map not loaded")
+	}
+	if int(slot) < len(m.connSlots) {
+		m.connSlots[slot] = rule.Action == RuleActionDropUnestablished || rule.Action == RuleActionCountUnestablished
 	}
 	return m.ScrubRules.Put(uint32(slot), rule)
 }
@@ -121,8 +132,11 @@ func (m *Maps) SwapRuleTrie(v6 bool, entries map[netip.Prefix][]uint16) error {
 			return fmt.Errorf("%s: %d rules, at most %d", prefix, len(slots), RulesPerDst)
 		}
 		var list ruleList
-		list.Count = uint32(len(slots))
+		list.Count = uint16(len(slots))
 		copy(list.Slots[:], slots)
+		if slices.ContainsFunc(slots, func(s uint16) bool { return int(s) < len(m.connSlots) && m.connSlots[s] }) {
+			list.Conns = 1
+		}
 		if err := trie.Put(lpmKey(prefix), list); err != nil {
 			return fmt.Errorf("add %s to rule trie: %w", prefix, err)
 		}

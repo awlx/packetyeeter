@@ -69,6 +69,13 @@ BLOCK_DURATION=300s
 # challenges sent back out (0 = unlimited).
 # EXTRA_ARGS=-mode scrub -inside-if eth1 -scrub-syn-cookies auto -scrub-syn-cookie-style oos -scrub-syn-cookie-syn-pps 10000 -scrub-syn-cookie-ttl 10m -scrub-syn-cookie-max-pps 0
 #
+# Scrub mode, connection tracking: remember this many TCP connections per
+# address family (about 82 MiB for 262144), so that DROP_UNESTABLISHED rules
+# from a controller can drop ACK floods. Does nothing without such a rule. Add
+# -scrub-connection-flood-pps for floods over 4 Mpps on this node. See
+# docs/operations.md#connection-tracking.
+# EXTRA_ARGS=-mode scrub -inside-if eth1 -scrub-connections 262144
+#
 # Scrub mode, handshake map layout: auto (default) sizes per-CPU LRU lists for
 # the online CPUs and falls back to one common list on hosts with far more
 # possible than online CPUs; percpu or common force one. See

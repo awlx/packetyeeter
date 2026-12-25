@@ -279,6 +279,14 @@ enum RuleAction {
   RULE_ACTION_DROP = 1;
   RULE_ACTION_RATE_LIMIT = 2;
   RULE_ACTION_PASS = 3;
+  // Drop TCP packets, other than the opening SYN, that belong to no connection
+  // the collector knows. Packets of known connections go on to the next rule.
+  // Only sent to collectors that track connections (-scrub-connections). Such
+  // rules may only narrow the match by ports and source prefixes.
+  RULE_ACTION_DROP_UNESTABLISHED = 4;
+  // Count what RULE_ACTION_DROP_UNESTABLISHED would drop, and learn the
+  // connections, without changing what happens to any packet.
+  RULE_ACTION_COUNT_UNESTABLISHED = 5;
 }
 
 // RuleSet is the complete desired rule set of one scope; an empty set removes
@@ -290,6 +298,9 @@ message RuleSet {
 
 message PushRulesAck {
   uint32 collectors = 1; // scrub collectors that received the resulting changes
+  // How many scrub collectors track connections, and so apply the
+  // *_UNESTABLISHED actions; the others are not sent such rules.
+  uint32 connection_collectors = 2;
 }
 
 // RuleSetDelta is applied atomically: either every change takes effect or
@@ -443,6 +454,10 @@ message ScrubFingerprint {
   uint64 packets = 9;
   uint32 interval_seconds = 10;
   uint64 bytes = 11;
+  // A *_UNESTABLISHED rule matched: the packets belong to no known connection.
+  // With dropped = false they were only counted.
+  // They are counted per destination: src_net is empty and dst_port 0.
+  bool unestablished = 12;
 }
 
 message WatchRequest {

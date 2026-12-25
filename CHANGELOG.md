@@ -1,5 +1,24 @@
 # PacketYeeter Changelog
 
+## 2026-12-25 - Scrub mode: drop TCP packets of no known connection
+
+- New rule actions `RULE_ACTION_DROP_UNESTABLISHED` and
+  `RULE_ACTION_COUNT_UNESTABLISHED` against ACK floods: for the destinations of
+  such a rule, a scrub collector remembers TCP connections and drops, or only
+  counts, packets that belong to none. Connections opened meanwhile lose
+  nothing; one that was open before loses one packet and continues with its
+  retransmission. See
+  [connection tracking](docs/operations.md#connection-tracking).
+- Off by default twice: collectors need the new flag `-scrub-connections N`
+  (memory allocated at start, about 82 MiB for 262144; for floods over 4 Mpps
+  per node raise `-scrub-connection-flood-pps`), and nothing is tracked
+  for a destination without a rule. Update the analyzer before pushing these
+  rules. It leaves them out for collectors that do not track connections;
+  `PushRulesAck.connection_collectors` counts those that do.
+- New metric `packetyeeter_scrub_connection_packets_total{family,event}`, new
+  `unestablished` field in `ScrubFingerprint` (also in `yeetctl watch`), and
+  bench scenarios `e0` to `e4` and `scripts/xdp_scrub_open_conns.sh`.
+
 ## 2026-12-19 - Go 1.27.5 and module refresh
 
 - Build with Go 1.27.5 (go.mod, Dockerfile, `deploy.sh` with a pinned

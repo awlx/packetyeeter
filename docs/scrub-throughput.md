@@ -200,3 +200,57 @@ Reading them:
   (full at 500k entries within a second, so each insert also evicts). That
   costs about 40% of the forwarding rate on 3 CPUs, and clean traffic sharing
   those CPUs loses the same share.
+
+## Connection tracking
+
+Measured on 2026-12-25 on a Ryzen 7 3800X (Debian, kernel 6.12.122, x86-64),
+veth pairs with native XDP and `-scrub-connections 262144`, while other work
+kept a few of the 16 CPUs busy. Not measured: a hardware NIC, and kernels
+older than 6.12.
+
+Memory: the three maps take 82 MiB (`memlock` in `/proc/PID/fdinfo`: 32 MiB
+for the remembered packets, 22 MiB for IPv4 and 28 MiB for IPv6 connections).
+With the flag at 0 they take next to nothing.
+
+Time of `xdp_scrub` per packet, median of 3 runs of 6 s with 3 sender CPUs:
+
+    sudo BPF_STATS=1 SCENARIOS="e0 e1 e2 e3 e4" \
+      COLLECTOR_ARGS="-scrub-connections 262144" ./scripts/xdp_scrub_bench.sh
+
+| Scenario | ns per packet |
+| --- | --- |
+| e3: packets of a known connection, no rule | 493 |
+| e4: the same with `DROP_UNESTABLISHED`, all forwarded | 658 |
+| e0: random ACK flood, no rule, all forwarded | 751 |
+| e1: the same with `COUNT_UNESTABLISHED` | 1105 |
+| e2: the same with `DROP_UNESTABLISHED`, all dropped | 593 |
+
+Without the flag, the version before this feature and this one took 486 and
+485 ns (a), 492 and 506 ns (c0), and 480 and 494 ns (e3). Runs of `e0`, where
+nearly every packet brings a new fingerprint bucket, scatter from 720 to 925 ns.
+
+Connections that are open when the rule comes, during a flood of 450,000
+random ACKs per second to the same address and port
+(`scripts/xdp_scrub_open_conns.sh`; Linux clients, round trip below 1 ms):
+
+| Connections | First rule | Broken | First request after dropping began | Later requests over 100 ms |
+| --- | --- | --- | --- | --- |
+| 1000, a request every second | drop at once | 0 | median 208 ms, longest 215 ms | 0 of 15,049 |
+| 1000, a request every 10 s | drop at once | 0 | median 208 ms, longest 216 ms | 0 of 3,115 |
+| 100, a request every 10 ms | drop at once | 0 | median 213 ms, longest 216 ms | 0 of 146,259 |
+| 1000, a request every second | count for 10 s, then drop | 0 | median 0.2 ms, longest 6.6 ms | 0 of 15,059 |
+| the same with `-scrub-connections 16384` | count for 10 s, then drop | 0 | median 0.3 ms, longest 23 ms | 0 of 15,069 |
+
+The rows with 16,384 ran before the table of single packets had a size of its
+own (`-scrub-connection-flood-pps`), with 262,144 packets in it. That was too
+small for a larger flood. The same script on another machine (arm64 VM, kernel
+7.3, 1000 connections, a request every second, dropping at once):
+
+| Flood | `-scrub-connections` | Packets remembered | Broken |
+| --- | --- | --- | --- |
+| 1.5 Mpps | 16384 | 262,144 (before) | 345 |
+| 1.4 Mpps | 16384 | 4,194,304 (default now) | 0 |
+| 450 kpps | 262144 | 4,194,304 (default now) | 0 |
+
+The 0.2 s are the first retransmission of Linux. A client farther away waits
+for its own retransmission timeout, usually its round trip plus 0.2 s.

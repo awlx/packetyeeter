@@ -302,6 +302,14 @@ const (
 	RuleAction_RULE_ACTION_DROP        RuleAction = 1
 	RuleAction_RULE_ACTION_RATE_LIMIT  RuleAction = 2
 	RuleAction_RULE_ACTION_PASS        RuleAction = 3
+	// Drop TCP packets, other than the opening SYN, that belong to no connection
+	// the collector knows. Packets of known connections go on to the next rule.
+	// Only sent to collectors that track connections (-scrub-connections). Such
+	// rules may only narrow the match by ports and source prefixes.
+	RuleAction_RULE_ACTION_DROP_UNESTABLISHED RuleAction = 4
+	// Count what RULE_ACTION_DROP_UNESTABLISHED would drop, and learn the
+	// connections, without changing what happens to any packet.
+	RuleAction_RULE_ACTION_COUNT_UNESTABLISHED RuleAction = 5
 )
 
 // Enum value maps for RuleAction.
@@ -311,12 +319,16 @@ var (
 		1: "RULE_ACTION_DROP",
 		2: "RULE_ACTION_RATE_LIMIT",
 		3: "RULE_ACTION_PASS",
+		4: "RULE_ACTION_DROP_UNESTABLISHED",
+		5: "RULE_ACTION_COUNT_UNESTABLISHED",
 	}
 	RuleAction_value = map[string]int32{
-		"RULE_ACTION_UNSPECIFIED": 0,
-		"RULE_ACTION_DROP":        1,
-		"RULE_ACTION_RATE_LIMIT":  2,
-		"RULE_ACTION_PASS":        3,
+		"RULE_ACTION_UNSPECIFIED":         0,
+		"RULE_ACTION_DROP":                1,
+		"RULE_ACTION_RATE_LIMIT":          2,
+		"RULE_ACTION_PASS":                3,
+		"RULE_ACTION_DROP_UNESTABLISHED":  4,
+		"RULE_ACTION_COUNT_UNESTABLISHED": 5,
 	}
 )
 
@@ -1426,10 +1438,13 @@ func (x *RuleSet) GetRules() []*Rule {
 }
 
 type PushRulesAck struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Collectors    uint32                 `protobuf:"varint,1,opt,name=collectors,proto3" json:"collectors,omitempty"` // scrub collectors that received the resulting changes
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	state      protoimpl.MessageState `protogen:"open.v1"`
+	Collectors uint32                 `protobuf:"varint,1,opt,name=collectors,proto3" json:"collectors,omitempty"` // scrub collectors that received the resulting changes
+	// How many scrub collectors track connections, and so apply the
+	// *_UNESTABLISHED actions; the others are not sent such rules.
+	ConnectionCollectors uint32 `protobuf:"varint,2,opt,name=connection_collectors,json=connectionCollectors,proto3" json:"connection_collectors,omitempty"`
+	unknownFields        protoimpl.UnknownFields
+	sizeCache            protoimpl.SizeCache
 }
 
 func (x *PushRulesAck) Reset() {
@@ -1465,6 +1480,13 @@ func (*PushRulesAck) Descriptor() ([]byte, []int) {
 func (x *PushRulesAck) GetCollectors() uint32 {
 	if x != nil {
 		return x.Collectors
+	}
+	return 0
+}
+
+func (x *PushRulesAck) GetConnectionCollectors() uint32 {
+	if x != nil {
+		return x.ConnectionCollectors
 	}
 	return 0
 }
@@ -2525,8 +2547,12 @@ type ScrubFingerprint struct {
 	Packets         uint64                 `protobuf:"varint,9,opt,name=packets,proto3" json:"packets,omitempty"`
 	IntervalSeconds uint32                 `protobuf:"varint,10,opt,name=interval_seconds,json=intervalSeconds,proto3" json:"interval_seconds,omitempty"`
 	Bytes           uint64                 `protobuf:"varint,11,opt,name=bytes,proto3" json:"bytes,omitempty"`
-	unknownFields   protoimpl.UnknownFields
-	sizeCache       protoimpl.SizeCache
+	// A *_UNESTABLISHED rule matched: the packets belong to no known connection.
+	// With dropped = false they were only counted.
+	// They are counted per destination: src_net is empty and dst_port 0.
+	Unestablished bool `protobuf:"varint,12,opt,name=unestablished,proto3" json:"unestablished,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *ScrubFingerprint) Reset() {
@@ -2634,6 +2660,13 @@ func (x *ScrubFingerprint) GetBytes() uint64 {
 		return x.Bytes
 	}
 	return 0
+}
+
+func (x *ScrubFingerprint) GetUnestablished() bool {
+	if x != nil {
+		return x.Unestablished
+	}
+	return false
 }
 
 type WatchRequest struct {
@@ -2976,11 +3009,12 @@ const file_v1_packetyeeter_proto_rawDesc = "" +
 	"\x02to\x18\x02 \x01(\rR\x02to\"L\n" +
 	"\aRuleSet\x12\x14\n" +
 	"\x05scope\x18\x01 \x01(\tR\x05scope\x12+\n" +
-	"\x05rules\x18\x02 \x03(\v2\x15.packetyeeter.v1.RuleR\x05rules\".\n" +
+	"\x05rules\x18\x02 \x03(\v2\x15.packetyeeter.v1.RuleR\x05rules\"c\n" +
 	"\fPushRulesAck\x12\x1e\n" +
 	"\n" +
 	"collectors\x18\x01 \x01(\rR\n" +
-	"collectors\"o\n" +
+	"collectors\x123\n" +
+	"\x15connection_collectors\x18\x02 \x01(\rR\x14connectionCollectors\"o\n" +
 	"\fRuleSetDelta\x12-\n" +
 	"\x06upsert\x18\x01 \x03(\v2\x15.packetyeeter.v1.RuleR\x06upsert\x12\x16\n" +
 	"\x06remove\x18\x02 \x03(\tR\x06remove\x12\x18\n" +
@@ -3072,7 +3106,7 @@ const file_v1_packetyeeter_proto_rawDesc = "" +
 	"components\x1a=\n" +
 	"\x0fComponentsEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
-	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\xd1\x02\n" +
+	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\xf7\x02\n" +
 	"\x10ScrubFingerprint\x12!\n" +
 	"\fcollector_id\x18\x01 \x01(\tR\vcollectorId\x12\x15\n" +
 	"\x06dst_ip\x18\x02 \x01(\fR\x05dstIp\x12\x1a\n" +
@@ -3087,7 +3121,8 @@ const file_v1_packetyeeter_proto_rawDesc = "" +
 	"\apackets\x18\t \x01(\x04R\apackets\x12)\n" +
 	"\x10interval_seconds\x18\n" +
 	" \x01(\rR\x0fintervalSeconds\x12\x14\n" +
-	"\x05bytes\x18\v \x01(\x04R\x05bytes\".\n" +
+	"\x05bytes\x18\v \x01(\x04R\x05bytes\x12$\n" +
+	"\runestablished\x18\f \x01(\bR\runestablished\".\n" +
 	"\fWatchRequest\x12\x1e\n" +
 	"\n" +
 	"subscriber\x18\x01 \x01(\tR\n" +
@@ -3159,13 +3194,15 @@ const file_v1_packetyeeter_proto_rawDesc = "" +
 	"\x14COMMAND_UNBLOCK_CIDR\x10\x04\x12\x18\n" +
 	"\x14COMMAND_ALLOWLIST_IP\x10\x05\x12\x1f\n" +
 	"\x1bCOMMAND_REMOVE_ALLOWLIST_IP\x10\x06\x12\x15\n" +
-	"\x11COMMAND_SET_RULES\x10\a*q\n" +
+	"\x11COMMAND_SET_RULES\x10\a*\xba\x01\n" +
 	"\n" +
 	"RuleAction\x12\x1b\n" +
 	"\x17RULE_ACTION_UNSPECIFIED\x10\x00\x12\x14\n" +
 	"\x10RULE_ACTION_DROP\x10\x01\x12\x1a\n" +
 	"\x16RULE_ACTION_RATE_LIMIT\x10\x02\x12\x14\n" +
-	"\x10RULE_ACTION_PASS\x10\x03*\xd6\x01\n" +
+	"\x10RULE_ACTION_PASS\x10\x03\x12\"\n" +
+	"\x1eRULE_ACTION_DROP_UNESTABLISHED\x10\x04\x12#\n" +
+	"\x1fRULE_ACTION_COUNT_UNESTABLISHED\x10\x05*\xd6\x01\n" +
 	"\vBotCategory\x12\x18\n" +
 	"\x14BOT_CATEGORY_UNKNOWN\x10\x00\x12\x1e\n" +
 	"\x1aBOT_CATEGORY_SEARCH_ENGINE\x10\x01\x12\x1d\n" +

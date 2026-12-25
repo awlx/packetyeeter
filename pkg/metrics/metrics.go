@@ -384,7 +384,7 @@ var (
 		"Slow-path packets over -scrub-slow-path-pps, dropped (or passed in monitor mode)",
 		nil, nil)
 	ScrubRuleMatchesDesc = prometheus.NewDesc("packetyeeter_scrub_rule_matches_total",
-		"Packets that matched a runtime rule, by the rule's action (drop, rate_limit, pass)",
+		"Packets that matched a runtime rule, by the rule's action (drop, rate_limit, pass, drop_unestablished, count_unestablished)",
 		[]string{"action"}, nil)
 	ScrubRulesActiveDesc = prometheus.NewDesc("packetyeeter_scrub_rules_active",
 		"Runtime rules currently installed, by family",
@@ -407,6 +407,10 @@ var (
 	ScrubSynCookieVerifiedDesc = prometheus.NewDesc("packetyeeter_scrub_syncookie_verified_sources",
 		"Sources whose SYN cookie verification has not expired, by family",
 		[]string{"family"}, nil)
+	ScrubConnectionPacketsDesc = prometheus.NewDesc("packetyeeter_scrub_connection_packets_total",
+		"TCP packets checked for a connection by an UNESTABLISHED rule: known (of a remembered connection), "+
+			"admitted (second packet, the connection is remembered now), unestablished (of no known connection; dropped or only counted, as the rule says)",
+		[]string{"family", "event"}, nil)
 	ScrubFingerprintOverflowDesc = prometheus.NewDesc("packetyeeter_scrub_fingerprint_overflow_total",
 		"Packets not fingerprinted because the active fingerprint map was full",
 		nil, nil)

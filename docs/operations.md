@@ -709,7 +709,7 @@ and the analyzer starts without rules. Failures are logged and counted in
 rule API itself: keep the directory writable by the analyzer only.
 
 While the analyzer is not enforcing (`-dry-run`, or the runtime kill switch),
-only `PASS` rules are sent, and pulling the kill switch withdraws the `DROP`
+only `PASS` and `COUNT_UNESTABLISHED` rules are sent, and pulling the kill switch withdraws the `DROP`
 and `RATE_LIMIT` rules collectors already hold.
 
 The gRPC listener is unauthenticated unless mTLS (`-tls-client-ca`) is
@@ -730,7 +730,10 @@ value`), fragment state and up to 8 source prefixes, and then:
 - `RATE_LIMIT` drops what exceeds `rate_pps` (one budget per rule shared by
   all CPUs; 100ms windows, 1s below 100 pps);
 - `PASS` forwards it without the per-source checks (blocked IPs, `-policy`,
-  rate limits, bad TCP flags).
+  rate limits, bad TCP flags);
+- `DROP_UNESTABLISHED` and `COUNT_UNESTABLISHED` drop, or only count, TCP
+  packets of no known connection (see
+  [connection tracking](#connection-tracking)).
 
 Rules run after the allowlist and before the per-source checks; the first
 matching rule by `priority` (lower first, ties by `id`) decides, whatever the
@@ -745,6 +748,83 @@ limit, or contains any invalid rule, is rejected whole and logged; the
 previous rules stay active. `expires_at` is required; expired rules are removed
 within a second. Rules live in memory only: after a collector restart they are
 back once the analyzer resends them.
+
+### Connection tracking
+
+A spoofed ACK flood passes everything else a scrub node does: each source
+sends little, and one ACK looks like any other. Whether it belongs to a
+connection is what tells them apart. With `-scrub-connections N` (default
+`0`, off) a collector can answer that for the destinations of rules with one
+of two actions:
+
+- `COUNT_UNESTABLISHED` learns the connections and counts packets that belong
+  to none, without changing what happens to any packet.
+- `DROP_UNESTABLISHED` does the same and drops those packets.
+
+Without such a rule nothing is tracked and nothing is dropped. A rule must be
+for protocol 6 alone and may narrow the match by ports and source prefixes
+only. The opening SYN is never matched (use [SYN cookies](#syn-cookies)
+against SYN floods). Packets of known connections are not let through by this:
+they go on to the next rule and the per-source checks.
+
+The node sees neither the server's replies nor how a connection began, so it
+goes by the client's packets: two packets with the same addresses and ports
+whose sequence and acknowledgment numbers are both within 16 MiB of each other
+make a connection known. Random numbers do that by chance about once in
+15,000 pairs, and a random flood seldom repeats a 4-tuple at all. A RST never
+makes a connection known. What that means for real clients:
+
+- A connection opened while the rule is in force loses nothing: its SYN is
+  the first packet, its ACK the second. That holds also when an earlier rule
+  decides about the SYN, such as a rate limit.
+- A connection that was already open loses its next packet and gets through
+  with the retransmission. In the veth lab the request it happened to took
+  about 0.2 s once (Linux's minimum retransmission timeout), more on paths
+  with a longer round trip. No connection broke; see
+  [scrub-throughput.md](scrub-throughput.md#connection-tracking).
+- After some seconds of `COUNT_UNESTABLISHED` first, connections that sent
+  two packets meanwhile lose nothing.
+- For a connection that the protected host opens itself, the answering
+  SYN-ACK is the first packet and passes when it is repeated, after about 1 s.
+
+Memory is allocated at start: an LRU map of `N` known connections per address
+family, and one table of single packets. With 262,144 that is about 82 MiB
+together. `N` should be above the number of connections to the destinations
+under attack at one time; an evicted connection is learned again like one that
+was already open.
+
+A flood never evicts known connections, but it overwrites the oldest single
+packets. If the flood is so large that a first packet is gone before its
+retransmission arrives (a round trip plus 0.2 s or more later), connections
+that were already open and new ones with long round trips are cut off for as
+long as it lasts. `-scrub-connection-flood-pps` (default `4000000`) is the
+largest flood in packets per second on one node to be ready for: the table
+holds at least one second of it, at 8 bytes per packet rounded up to a power
+of two, and never fewer than `16 N` packets. For 20 Mpps that is 256 MiB. The
+collector logs the size as `seen_packets`.
+
+Cost: with the flag on, about 0.17 µs more per packet of a known connection,
+and only for destinations with such a rule; dropping a flood packet costs less
+than forwarding it. Measured on kernel 6.12 with veth pairs, not yet on a
+hardware NIC. Its e2e tests also pass on 5.15 and, without SYN cookies, on 6.1.
+
+Rollout: push `COUNT_UNESTABLISHED`, compare
+`packetyeeter_scrub_connection_packets_total{event="unestablished"}` or the
+fingerprints with `unestablished` set with the size of the attack, then
+replace the rule with `DROP_UNESTABLISHED`. These fingerprints are counted per
+destination, without source network and port, which are random in such a flood.
+
+Collectors announce that they track connections. The analyzer sends these
+rules to no others, because older collectors reject a set with an action they
+do not know; `PushRulesAck.connection_collectors` says how many were sent
+them, and `yeetctl rules push` warns if that is not all.
+Update the analyzer before pushing such rules: an older one refuses them.
+
+Limits: an attacker that sends two matching packets for each forged
+connection, or that repeats a fixed set of them, gets through, so this is
+against floods of random or once-used packets. Later fragments carry no TCP
+header and are not matched. Packets of one connection must reach the same
+node; when ECMP moves it, the new node learns it like one already open.
 
 ### Decision stream for controllers
 

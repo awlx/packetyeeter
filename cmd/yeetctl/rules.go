@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -111,6 +112,9 @@ func rulesPushCmd(args []string, stdout, stderr io.Writer) int {
 	}
 	fmt.Fprintf(stdout, "Pushed %s to scope %q; %d scrub collector(s) were sent the set\n",
 		describeRules(rs.GetRules()), rs.GetScope(), ack.GetCollectors())
+	if n := ack.GetConnectionCollectors(); n < ack.GetCollectors() && slices.ContainsFunc(rs.GetRules(), scrubrules.NeedsConnections) {
+		fmt.Fprintf(stderr, "Warning: the UNESTABLISHED rules went to %d of them only; the others run without -scrub-connections\n", n)
+	}
 	return 0
 }
 

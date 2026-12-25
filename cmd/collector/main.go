@@ -37,6 +37,8 @@ func main() {
 		synCookieMax    = flag.Uint("scrub-syn-cookie-max-pps", 0, "Scrub mode: max SYN cookie challenges sent per second across all CPUs; unverified SYNs over it are dropped unanswered (0 = unlimited)")
 		synCookieTTL    = flag.Duration("scrub-syn-cookie-ttl", collector.DefaultSynCookieTTL, "Scrub mode: how long a source that answered a challenge stays verified")
 		handshakeLRU    = flag.String("scrub-handshake-lru", "auto", "Scrub mode: LRU lists of the handshake maps: auto (per-CPU, sized for the online CPUs; common when that needs over 1M entries), percpu or common")
+		connections     = flag.Uint("scrub-connections", 0, "Scrub mode: TCP connections remembered per address family, so that DROP_UNESTABLISHED rules can drop packets of no known connection, e.g. 262144 (about 82 MiB); 0 = off")
+		connFloodPPS    = flag.Uint("scrub-connection-flood-pps", ebpf.DefaultConnectionFloodPPS, "Scrub mode: with -scrub-connections, the largest flood in packets/s during which connections that were already open are still learned; costs 8 bytes per packet, rounded up to a power of two")
 		analyzerAddr    = flag.String("analyzer-addr", "127.0.0.1:9090", "Analyzer gRPC address")
 		analyzerTLSCA   = flag.String("analyzer-tls-ca", "", "PEM CA bundle that verifies the analyzer's certificate; enables TLS. Re-read on change")
 		analyzerTLSCert = flag.String("analyzer-tls-cert", "", "PEM client certificate for mTLS to the analyzer (requires -analyzer-tls-key and -analyzer-tls-ca). Re-read on change")
@@ -141,6 +143,9 @@ func main() {
 		SynCookieMaxPPS: uint32(min(*synCookieMax, math.MaxUint32)),
 
 		ScrubHandshakeLRU: hsLRU,
+		ScrubConnections:  uint32(min(*connections, math.MaxUint32)),
+
+		ScrubConnectionFloodPPS: uint32(min(*connFloodPPS, math.MaxUint32)),
 	}
 
 	coll, err := collector.New(cfg, logger)
