@@ -408,9 +408,11 @@ static __always_inline __u32 hash_v6(__u32 h, struct in6_addr *a) {
 // source over RX queues does not keep it out.
 #define RATE_GATE_BITS  20
 #define RATE_GATE_SLOTS (1 << RATE_GATE_BITS)
-// Upper bound on the packets per window a source may send untracked. Well
-// under the 1000 pps from which userspace reports a flood (rateMinFloodPPS).
-#define RATE_GATE_MAX   256
+// Upper bound on the packets per window a source may send untracked. Userspace
+// does not see them either and reports a flood from 1000 pps (rateMinFloodPPS),
+// so this is how far over that a new source's first second can go unreported.
+// Floods from random sources pass the gate from RATE_GATE_SLOTS * 64 = 67M pps.
+#define RATE_GATE_MAX   64
 
 struct rate_gate_slot {
     __u32 window;
