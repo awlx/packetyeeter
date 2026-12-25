@@ -343,7 +343,7 @@ sudo ./packetyeeter-collector -i eth0 -analyzer-addr 127.0.0.1:9090
 | `-tls-cert` | `""` | PEM certificate for the gRPC listener. Enables TLS; requires `-tls-key`. Unset = plaintext. See [TLS and mTLS](docs/operations.md#tls-and-mtls). |
 | `-tls-key` | `""` | PEM private key for `-tls-cert`. |
 | `-tls-client-ca` | `""` | PEM CA bundle. When set, every gRPC client must present a certificate signed by it (mTLS). Requires `-tls-cert`. |
-| `-control-client-names` | `""` | Comma-separated client certificate DNS SANs or CommonNames allowed to call the control-plane RPCs (`PushRules`, `WatchDecisions`). Requires `-tls-client-ca`. Empty = any authenticated client. |
+| `-control-client-names` | `""` | Comma-separated client certificate DNS SANs or CommonNames allowed to call the control-plane RPCs (`PushRules`, `UpdateRules`, `ListRules`, `UpdateScrubSettings`, `GetScrubSettings`, `WatchDecisions`). Requires `-tls-client-ca`. Empty = any authenticated client. |
 | `-scrub-client-names` | `""` | Comma-separated client certificate DNS SANs or CommonNames of scrub collectors whose blocks are sent to every other listed scrub collector. Requires `-tls-client-ca`. Empty = no cross-node fan-out. Listed scrub collectors get rate-limit and reputation blocks only when evidence from listed scrub collectors alone crosses the threshold, and then all of them get it; their signals are analyzed in full whatever the shared state says. Other collectors feed shared per-source state and are blocked on it themselves, but cannot get a source blocked on, exempted from analysis on, or spared a reputation block on a listed scrub collector through it. AI/`Broadcast` blocks reach every collector unless `-scrub-broadcast-requires-trusted-evidence` is set. See [scrub mode](docs/operations.md#scrub-mode). |
 | `-scrub-broadcast-requires-trusted-evidence` | `false` | Requires `-scrub-client-names`. Send AI and sustained-download (`Broadcast`) blocks to listed scrub collectors only for sources one of them reported in the last 10 minutes. Off by default because scrub collectors report few L7/AI or sustained-download sources, so this keeps most such blocks off the scrub layer. |
 | `-grpc-max-connection-age` | `1h` | Close gRPC connections after this long (±10%), so collectors and controllers re-handshake against the current certificates and CA bundle. `0` = never. |
@@ -364,8 +364,8 @@ sudo ./packetyeeter-collector -i eth0 -analyzer-addr 127.0.0.1:9090
 | `-ai-workers` | `16` | AI detection worker pool size. |
 | `-ai-queue-size` | `10000` | AI detection queue size. |
 | `-max-collectors` | `1024` | Maximum concurrent collector streams. Bounds fan-out and goroutines on the signal plane, which is unauthenticated unless `-tls-client-ca` is set. |
-| `-enable-rule-api` | `false` | Accept `PushRules` and send runtime rules to scrub collectors. The gRPC listener is unauthenticated unless mTLS (`-tls-client-ca`) is configured; restrict `PushRules` with `-control-client-names`, or firewall `-listen-addr` to trusted controllers and collectors. See [runtime rules](docs/operations.md#runtime-rules) and [TLS and mTLS](docs/operations.md#tls-and-mtls). |
-| `-rule-state-dir` | `""` | With `-enable-rule-api`: directory to persist pushed rules in (`scrub-rules.json`), so a restarted analyzer resends them instead of clearing the collectors' rules. Empty disables. |
+| `-enable-rule-api` | `false` | Let clients list and change the scrub collectors' runtime rules and built-in filter settings over gRPC. The gRPC listener is unauthenticated unless mTLS (`-tls-client-ca`) is configured; restrict the API with `-control-client-names`, or firewall `-listen-addr` to trusted controllers and collectors. See [runtime rules](docs/operations.md#runtime-rules), [built-in filter settings](docs/operations.md#built-in-filter-settings) and [TLS and mTLS](docs/operations.md#tls-and-mtls). |
+| `-rule-state-dir` | `""` | With `-enable-rule-api`: directory to persist rules (`scrub-rules.json`) and filter settings (`scrub-settings.json`) in, so a restarted analyzer resends them instead of clearing them on the collectors. Empty disables. |
 | `-ml-model` | `""` | Optional path to an ONNX ML model. When set, reputation-threshold blocks must additionally be confirmed by the model at `-ai-confidence-threshold`. When unset, no ML gate is applied to blocking. A 116 or 126-feature model gives no verdict at this gate (no event history), so the gate vetoes each reputation-threshold block; see `docs/advanced_features.md`. |
 | `-ddos-min-incomplete` | `400` | Min incomplete handshakes for a DDoS categorization. |
 | `-ddos-min-pattern` | `800` | Min pattern matches for a DDoS categorization. |
@@ -483,6 +483,8 @@ For an interactive live view, run `yeetexplorer` (a terminal UI dashboard).
 yeetctl health -analyzer-addr analyzer:9090           # health and enforcement mode
 yeetctl rules push -analyzer-addr analyzer:9090 -dry-run rules.json
 yeetctl rules push -analyzer-addr analyzer:9090 rules.json
+yeetctl rules list -analyzer-addr analyzer:9090       # also: rules upsert, rules remove
+yeetctl settings get -analyzer-addr analyzer:9090     # built-in filters; also: settings update
 sudo yeetctl rules diff rules.json                    # vs the analyzer's -rule-state-dir
 yeetctl watch -analyzer-addr analyzer:9090 -json      # stream decisions (NDJSON)
 ```

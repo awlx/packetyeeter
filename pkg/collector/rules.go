@@ -267,13 +267,23 @@ func slotEntries(entries map[netip.Prefix][]*scrubrules.Rule, slots map[string]u
 	return out
 }
 
-func (c *Collector) applyRules(delta *apiv1.RuleSetDelta) {
+// applyRuleCommand handles COMMAND_SET_RULES, which carries the built-in
+// filter settings along with the rules, and reports the outcome.
+func (c *Collector) applyRuleCommand(cmd *apiv1.Command) {
 	if c.rules == nil {
 		c.Logger.Warn("Ignoring COMMAND_SET_RULES: runtime rules need -mode scrub")
 		return
 	}
+	c.applySettings(cmd.GetSettings())
+	c.applyRules(cmd.GetRules())
+	c.sendScrubStatus()
+}
+
+func (c *Collector) applyRules(delta *apiv1.RuleSetDelta) {
 	res, err := c.rules.Apply(delta, time.Now())
+	c.lastRuleError = ""
 	if err != nil {
+		c.lastRuleError = err.Error()
 		c.Logger.WithError(err).WithFields(logrus.Fields{
 			"upsert": len(delta.GetUpsert()),
 			"remove": len(delta.GetRemove()),

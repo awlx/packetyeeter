@@ -194,16 +194,16 @@ blocking without enabling high-cardinality IP metrics.
 
 ### Runtime rule distribution
 
-Analyzer-side, for `PushRules`:
+Analyzer-side, for the rule API:
 
 - `packetyeeter_rules_desired{scope}` (gauge): rules currently pushed by each
   scope (expired rules drop out).
 - `packetyeeter_rule_state_errors_total{op}` (counter): failures saving
-  (`op="save"`) or restoring (`op="load"`) persisted rules with
-  `-rule-state-dir`. A save failure means the current rules will not survive a
-  restart.
+  (`op="save"`) or restoring (`op="load"`) persisted rules or scrub filter
+  settings with `-rule-state-dir`. A save failure means the current ones will
+  not survive a restart.
 - `packetyeeter_rule_deltas_sent_total` (counter): complete rule sets sent to
-  scrub collectors (on each push, on connect and once a minute). Compare with
+  scrub collectors (on each change, on connect and once a minute). Compare with
   the collectors' `packetyeeter_scrub_rules_active` to confirm they converged.
 - `packetyeeter_scrub_command_fanout_total` (counter): fan-out commands
   successfully sent to scrub collectors other than the originating one, one
@@ -418,6 +418,12 @@ time:
   packets count whether or not they were over the rate. Rule drops (and, in
   monitor mode, would-be drops) are also logged as incidents with reason
   `rule_match`, sampled like all incidents.
+- `packetyeeter_scrub_settings_overridden` (gauge): built-in filter settings
+  that currently differ from the collector's startup flags (see
+  [built-in filter settings](operations.md#built-in-filter-settings)).
+- `packetyeeter_scrub_settings_failed` (gauge): settings from the last analyzer
+  update that could not be applied. Above 0 means the node runs with something
+  else than requested; `yeetctl settings get` shows the reason.
 - `packetyeeter_scrub_rules_active{family}` (gauge): rules installed, `ipv4`
   or `ipv6`.
 - `packetyeeter_scrub_fingerprint_buckets` (gauge): fingerprint buckets read

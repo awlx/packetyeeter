@@ -1,5 +1,27 @@
 # PacketYeeter Changelog
 
+## 2026-12-25 - Read and edit scrub rules and built-in filters over the API
+
+- New analyzer RPCs `ListRules` and `UpdateRules` list the runtime rules and
+  add, replace or remove single ones; `PushRules` still replaces a scope.
+- New RPCs `GetScrubSettings` and `UpdateScrubSettings` read and override the
+  scrub collectors' built-in filters at runtime: UDP/ICMP limits, fragment
+  mode, bad TCP flags, slow path limit, SYN cookies, allowlist and policy.
+  Collectors keep the values of their flags until something is overridden.
+- All four need `-enable-rule-api` (still off by default) and are restricted by
+  `-control-client-names`. **If the rule API is enabled without
+  `-control-client-names`, every client that can push rules today can now also
+  change these filters.**
+- `-rule-state-dir` also keeps the overrides, in `scrub-settings.json`.
+- `yeetctl rules list|upsert|remove` and `yeetctl settings get|update`.
+- Scrub collectors report their settings and rule status to the analyzer. New
+  collector gauges `packetyeeter_scrub_settings_overridden` and
+  `packetyeeter_scrub_settings_failed`.
+- Upgrade analyzer and collectors in any order: older collectors ignore the
+  settings, older analyzers ignore the reports.
+- See [docs/operations.md](docs/operations.md#built-in-filter-settings) for
+  tuning and for what cannot be changed at runtime.
+
 ## 2026-12-19 - Go 1.27.5 and module refresh
 
 - Build with Go 1.27.5 (go.mod, Dockerfile, `deploy.sh` with a pinned

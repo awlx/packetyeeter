@@ -163,6 +163,10 @@ func (a *Analyzer) runClientCAEnforcer(e grpctls.ClientCAEnforcer) {
 // ControlMethods are the control-plane RPCs gated by ControlClientNames.
 var ControlMethods = []string{
 	apiv1.AnalyzerService_PushRules_FullMethodName,
+	apiv1.AnalyzerService_ListRules_FullMethodName,
+	apiv1.AnalyzerService_UpdateRules_FullMethodName,
+	apiv1.AnalyzerService_GetScrubSettings_FullMethodName,
+	apiv1.AnalyzerService_UpdateScrubSettings_FullMethodName,
 	apiv1.AnalyzerService_WatchDecisions_FullMethodName,
 }
 
@@ -328,6 +332,9 @@ type Analyzer struct {
 	// Desired scrub-mode runtime rules, by scope
 	rules         ruleStore
 	rulePersister *ruleStatePersister // nil unless -rule-state-dir is set
+	// Overrides of the scrub collectors' built-in filters
+	settings          settingsStore
+	settingsPersister *settingsPersister // nil unless -rule-state-dir is set
 	// Per instance rather than a package variable: syncs started by
 	// StopEnforcement outlive the call that started them. 0 = default.
 	ruleSyncTimeout time.Duration
@@ -368,6 +375,8 @@ type collectorStream struct {
 	abort context.CancelCauseFunc
 
 	role atomic.Value // string, from the collector's role signal
+	// status is the last SIGNAL_SCRUB_STATUS, nil before the first.
+	status atomic.Pointer[scrubStatusReport]
 
 	// certTrusted is set once at registration: the verified client
 	// certificate matched -scrub-client-names.
@@ -818,6 +827,7 @@ func (a *Analyzer) Start() error {
 	go a.runBaselineCalibrator()
 
 	a.restoreRules()
+	a.restoreSettings()
 	if a.Config.EnableRuleAPI {
 		a.wg.Add(1)
 		go a.runRuleResync()
@@ -1055,6 +1065,11 @@ func (a *Analyzer) recvSignals(ctx context.Context, collectorID string, cs *coll
 
 		if sig.GetType() == apiv1.SignalType_SIGNAL_SCRUB_FINGERPRINT {
 			a.handleFingerprintSignal(collectorID, sig)
+			continue
+		}
+
+		if sig.GetType() == apiv1.SignalType_SIGNAL_SCRUB_STATUS {
+			a.handleScrubStatus(collectorID, cs, sig)
 			continue
 		}
 

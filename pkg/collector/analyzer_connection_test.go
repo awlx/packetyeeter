@@ -68,6 +68,7 @@ func startAnalyzerConnection(t *testing.T, addr string) *Collector {
 		t.Fatalf("New: %v", err)
 	}
 	c.rules = newRuleEngine(newFakeRuleMaps())
+	c.settings = newSettingsEngine(&fakeSettingsMaps{}, c.startupSettings(), false, c.allowNet, c.disallowNet)
 	c.ctx, c.cancel = context.WithCancel(context.Background())
 	c.wg.Add(1)
 	go c.manageAnalyzerConnection()

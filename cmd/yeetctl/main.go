@@ -61,6 +61,10 @@ func main() {
 		fmt.Println("             - Validate and push a RuleSet (JSON) to the analyzer")
 		fmt.Println("  rules diff <file>")
 		fmt.Println("             - Compare a RuleSet with the analyzer's persisted rule state (local)")
+		fmt.Println("  rules list | upsert <file> | remove -scope <scope> <id>...")
+		fmt.Println("             - Show the analyzer's live rules, or change single rules")
+		fmt.Println("  settings get | update [-clear name,...] [file]")
+		fmt.Println("             - Show or override the built-in filters of scrub collectors")
 		fmt.Println("  watch      - Stream analyzer decisions until interrupted")
 		os.Exit(1)
 	}
@@ -72,6 +76,8 @@ func main() {
 		os.Exit(healthCmd(args[1:], os.Stdout, os.Stderr))
 	case "rules":
 		os.Exit(rulesCmd(args[1:], os.Stdout, os.Stderr))
+	case "settings":
+		os.Exit(settingsCmd(args[1:], os.Stdout, os.Stderr))
 	case "watch":
 		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 		code := watchCmd(ctx, args[1:], os.Stdout, os.Stderr)
