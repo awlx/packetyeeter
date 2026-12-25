@@ -89,7 +89,7 @@ func TestScrubRateGate(t *testing.T) {
 		{"icmp6", 0, m.ICMPRatesV6, v6Key(src6), vIPv6(58, src6, dst6, vICMP(true))},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			for _, lim := range []struct{ limit, quiet uint32 }{{1, 0}, {7, 0}, {80, 10}, {100000, 256}} {
+			for _, lim := range []struct{ limit, quiet uint32 }{{1, 0}, {7, 0}, {80, 10}, {100000, 64}} {
 				if err := m.ConfigMap.Put(tc.cfgKey, lim.limit); err != nil {
 					t.Fatal(err)
 				}

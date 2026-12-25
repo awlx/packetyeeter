@@ -664,12 +664,13 @@ is only sent above 1000 pps per node, so a source below that on every node is
 never reported.
 
 In scrub mode a source enters the UDP/ICMP rate maps only once it sends more
-than an eighth of the limit within about a second (at most 256 packets, so 12
-ICMP and 256 UDP packets with the default limits). Until then it is counted in
+than an eighth of the limit within about a second (at most 64 packets, so 12
+ICMP and 64 UDP packets with the default limits). Until then it is counted in
 a fixed 8 MiB table, which keeps floods from random sources out of the LRU
 maps. The limit itself counts from there, so a new source may get that many
-packets more through in its first second; it is never limited earlier than
-before. The maps hold 1M sources each in scrub mode instead of 3M.
+packets more through in its first second, and a flood signal for it misses
+them (a one-second burst must exceed 1000 pps by as much to be reported). It is
+never limited earlier than before. The maps hold 1M sources each in scrub mode instead of 3M.
 
 Labs on veth pairs: the veth receiving redirected frames needs GRO enabled
 (`ethtool -K <peer> gro on`) on its peer, and locally generated test traffic

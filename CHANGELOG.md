@@ -17,7 +17,7 @@ version, IPv4, 4 vCPU cloud VM without a NIC (`scripts/scrub_regress.sh`):
 | Blocked source, 32 rules | 632 ns | 72 ns |
 
 - A source enters the UDP/ICMP rate maps only once it sends over an eighth of
-  the limit (at most 256 packets) in about a second. A new source may get that
+  the limit (at most 64 packets) in about a second. A new source may get that
   many packets more through in its first second; nothing is limited earlier
   than before. In scrub mode these maps hold 1M sources each instead of 3M.
 - New `-scrub-handshake-sample` and `-fingerprint-sample` record one in N
