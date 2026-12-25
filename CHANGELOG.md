@@ -1,5 +1,16 @@
 # PacketYeeter Changelog
 
+## 2026-12-19 - Go 1.27.5 and module refresh
+
+- Build with Go 1.27.5 (go.mod, Dockerfile, `deploy.sh` with a pinned
+  checksum). It fixes standard library vulnerabilities in `net/http`,
+  `net/http/httputil`, `mime/multipart` and `encoding/json` reported by
+  govulncheck against Go 1.27.4.
+- Patch/minor module updates: `google.golang.org/grpc` v1.86.0,
+  `golang.org/x/net` v0.65.0, `golang.org/x/sys` v0.51.0,
+  `golang.org/x/term` v0.49.0, `golang.org/x/text` v0.45.0,
+  `prometheus/common` v0.74.0, `prometheus/procfs` v0.23.0.
+
 ## 2026-12-04 - ONNX Runtime 1.31 for `-ml-model`
 
 - `github.com/yalue/onnxruntime_go` v1.25.0 → v1.38.0, which needs ONNX

@@ -189,7 +189,7 @@ The `AnalyzerService` gRPC contract (`api/proto/v1/packetyeeter.proto`) exposes 
     *   `clang`, `llvm`
     *   `libbpf-dev`
     *   `linux-headers` (matching current kernel)
-*   **Go**: 1.27.2+
+*   **Go**: 1.27.5+
 *   **Proto (optional, only to regenerate)**: `buf`, `protoc-gen-go`, `protoc-gen-go-grpc` (`make install-buf`).
 
 ## Installation

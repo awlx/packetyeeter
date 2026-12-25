@@ -133,13 +133,13 @@ if [ "$INSTALL_DEPS" = true ]; then
         sudo apt-get -o DPkg::Lock::Timeout=60 update && \
         sudo apt-get -o DPkg::Lock::Timeout=60 install -y bpfcc-tools libbpfcc libbpfcc-dev clang llvm libbpf-dev linux-headers-\$(uname -r) wget
 
-        echo 'Installing/Ensuring Go 1.27.2...'
-        if ! /usr/local/go/bin/go version 2>/dev/null | grep -q 'go1.27.2'; then
-            echo 'Downloading Go 1.27.2...'
-            wget -q https://go.dev/dl/go1.27.2.linux-amd64.tar.gz && \
-            echo 'ecbadb99091a3f46e31f5f934b068b1864eafa7995211b39eaddf76996045fe5  go1.27.2.linux-amd64.tar.gz' | sha256sum -c - && \
-            sudo rm -rf /usr/local/go && sudo tar -C /usr/local -xzf go1.27.2.linux-amd64.tar.gz
-            rm -f go1.27.2.linux-amd64.tar.gz
+        echo 'Installing/Ensuring Go 1.27.5...'
+        if ! /usr/local/go/bin/go version 2>/dev/null | grep -q 'go1.27.5'; then
+            echo 'Downloading Go 1.27.5...'
+            wget -q https://go.dev/dl/go1.27.5.linux-amd64.tar.gz && \
+            echo '174b28eaedab04ef98bf14ee72d24122d14f66fcde618c76028b61d9f88fff91  go1.27.5.linux-amd64.tar.gz' | sha256sum -c - && \
+            sudo rm -rf /usr/local/go && sudo tar -C /usr/local -xzf go1.27.5.linux-amd64.tar.gz
+            rm -f go1.27.5.linux-amd64.tar.gz
         fi
     "
 fi
