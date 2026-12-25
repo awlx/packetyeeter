@@ -62,13 +62,13 @@ func (m *Maps) BlockIP(ip net.IP, reason string, meta logrus.Fields) error {
 
 	if ip4 := ip.To4(); ip4 != nil {
 		key := binary.LittleEndian.Uint32(ip4)
-		if err := m.BlockedIPs.Put(key, now); err != nil {
+		if err := m.insertInto(emptyBlockedV4, func() error { return m.BlockedIPs.Put(key, now) }); err != nil {
 			return fmt.Errorf("failed to block IPv4: %w", err)
 		}
 	} else {
 		var key [16]byte
 		copy(key[:], ip.To16())
-		if err := m.BlockedIPsV6.Put(key, now); err != nil {
+		if err := m.insertInto(emptyBlockedV6, func() error { return m.BlockedIPsV6.Put(key, now) }); err != nil {
 			return fmt.Errorf("failed to block IPv6: %w", err)
 		}
 	}

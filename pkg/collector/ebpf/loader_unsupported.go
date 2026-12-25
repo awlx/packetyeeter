@@ -18,6 +18,9 @@ type LoaderConfig struct {
 	Fingerprints bool
 	SynCookies   bool
 	HandshakeLRU HandshakeLRU
+
+	HandshakeSample   uint32
+	FingerprintSample uint32
 }
 
 type Loader struct {
