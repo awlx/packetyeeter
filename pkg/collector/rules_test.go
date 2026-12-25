@@ -129,6 +129,21 @@ func ruleIDs(e *ruleEngine) []string {
 	return slices.Sorted(maps.Keys(e.rules))
 }
 
+func TestUnestablishedRulesNeedConnections(t *testing.T) {
+	r := testRule("r", "203.0.113.1/32", 0, func(r *apiv1.Rule) {
+		r.Action, r.Protocols, r.DstPorts = apiv1.RuleAction_RULE_ACTION_DROP_UNESTABLISHED, []uint32{6}, []*apiv1.PortRange{{From: 443, To: 443}}
+	})
+	e := newRuleEngine(newFakeRuleMaps())
+	if _, err := e.Apply(upsert(r), ruleT0); err == nil {
+		t.Fatal("accepted without -scrub-connections")
+	}
+	e.conns = true
+	mustApply(t, e, upsert(r), ruleT0)
+	if b := e.installed["r"].body; b.Action != ebpf.RuleActionDropUnestablished {
+		t.Fatalf("action %d", b.Action)
+	}
+}
+
 func TestRuleValidation(t *testing.T) {
 	ranges := func(n int) []*apiv1.PortRange {
 		out := make([]*apiv1.PortRange, n)
@@ -172,6 +187,16 @@ func TestRuleValidation(t *testing.T) {
 		{"bad src prefix", func(r *apiv1.Rule) { r.SrcPrefixes = []string{"nope"} }},
 		{"ports without tcp or udp", func(r *apiv1.Rule) { r.Protocols, r.DstPorts = []uint32{1}, ranges(1) }},
 		{"tcp flags without tcp", func(r *apiv1.Rule) { r.Protocols, r.TcpFlagsMask = []uint32{17}, 0x02 }},
+		{"unestablished without protocol", func(r *apiv1.Rule) { r.Action = apiv1.RuleAction_RULE_ACTION_DROP_UNESTABLISHED }},
+		{"unestablished with udp", func(r *apiv1.Rule) {
+			r.Action, r.Protocols = apiv1.RuleAction_RULE_ACTION_DROP_UNESTABLISHED, []uint32{6, 17}
+		}},
+		{"unestablished with tcp flags", func(r *apiv1.Rule) {
+			r.Action, r.Protocols, r.TcpFlagsMask = apiv1.RuleAction_RULE_ACTION_COUNT_UNESTABLISHED, []uint32{6}, 0x10
+		}},
+		{"unestablished with pkt_len", func(r *apiv1.Rule) {
+			r.Action, r.Protocols, r.PktLen = apiv1.RuleAction_RULE_ACTION_DROP_UNESTABLISHED, []uint32{6}, &apiv1.PortRange{To: 60}
+		}},
 		{"rate_pps on drop", func(r *apiv1.Rule) { r.RatePps = 100 }},
 		{"v6 src for v4 dst", func(r *apiv1.Rule) { r.SrcPrefixes = []string{"2001:db8::/32"} }},
 		{"v4 src for v6 dst", func(r *apiv1.Rule) { r.DstPrefix = "2001:db8::/32"; r.SrcPrefixes = []string{"10.0.0.0/8"} }},

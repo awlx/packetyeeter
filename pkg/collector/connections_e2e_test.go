@@ -1,0 +1,198 @@
+//go:build linux && e2e_ebpf
+
+// Runs xdp_scrub through BPF_PROG_TEST_RUN to check which TCP packets the
+// UNESTABLISHED rules drop. Requires root and `make bpf`:
+//
+//	sudo -E go test -tags e2e_ebpf -run TestScrubConnections -v ./pkg/collector/
+package collector
+
+import (
+	"math"
+	"math/rand"
+	"net/netip"
+	"testing"
+	"time"
+
+	cebpf "github.com/cilium/ebpf"
+	"google.golang.org/protobuf/types/known/timestamppb"
+
+	apiv1 "PacketYeeter/api/proto/v1"
+	"PacketYeeter/pkg/collector/ebpf"
+)
+
+func loadConnScrub(t *testing.T, synCookies bool, dst string, actions ...apiv1.RuleAction) (*ebpf.Maps, *cebpf.Program) {
+	t.Helper()
+	requireRoot(t)
+	l := ebpf.NewLoader(ebpf.LoaderConfig{Mode: ebpf.ModeScrub, SynCookies: synCookies, Connections: 65536})
+	if err := l.Load(); err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	t.Cleanup(l.Close)
+	e := newRuleEngine(l.GetMaps())
+	e.conns = true
+	var rules []*apiv1.Rule
+	for _, a := range actions {
+		rules = append(rules, &apiv1.Rule{
+			Id: a.String(), DstPrefix: dst, Protocols: []uint32{6}, Action: a,
+			ExpiresAt: timestamppb.New(time.Now().Add(time.Hour)),
+		})
+	}
+	if _, err := e.Apply(&apiv1.RuleSetDelta{Upsert: rules}, time.Now()); err != nil {
+		t.Fatalf("apply: %v", err)
+	}
+	return l.GetMaps(), l.Program("xdp_scrub")
+}
+
+type connFamily struct {
+	name     string
+	idx      int
+	src, dst netip.Addr
+	prefix   string
+	other    netip.Addr // not covered by the rule
+}
+
+var connFamilies = []connFamily{
+	{"ipv4", 0, netip.MustParseAddr("192.0.2.10"), netip.MustParseAddr("198.51.100.10"), "198.51.100.10/32", netip.MustParseAddr("198.51.100.11")},
+	{"ipv6", 1, netip.MustParseAddr("2001:db8:1::10"), netip.MustParseAddr("2001:db8:5::10"), "2001:db8:5::10/128", netip.MustParseAddr("2001:db8:5::11")},
+}
+
+const (
+	dropUnest  = apiv1.RuleAction_RULE_ACTION_DROP_UNESTABLISHED
+	countUnest = apiv1.RuleAction_RULE_ACTION_COUNT_UNESTABLISHED
+)
+
+func TestScrubConnections(t *testing.T) {
+	for _, f := range connFamilies {
+		t.Run(f.name, func(t *testing.T) {
+			// Both actions at once: judging a packet twice must not take it
+			// for its own retransmission.
+			m, prog := loadConnScrub(t, false, f.prefix, countUnest, dropUnest)
+			seg := func(sport uint16, flags uint8, seq, ack uint32) tcpSeg {
+				return tcpSeg{src: f.src, dst: f.dst, sport: sport, dport: 443, flags: flags, seq: seq, ack: ack}
+			}
+			check := func(what string, s tcpSeg, drop bool) {
+				t.Helper()
+				if v, _ := run(t, prog, s.frame()); (v == xdpDrop) != drop {
+					t.Errorf("%s: verdict %d, want drop=%v", what, v, drop)
+				}
+			}
+
+			// A new connection never loses a packet, also when its first
+			// sequence number wraps.
+			for _, isn := range []uint32{1000, math.MaxUint32} {
+				p := uint16(1000 + isn%7)
+				check("SYN", seg(p, tcpSYN, isn, 0), false)
+				check("handshake ACK", seg(p, tcpACK, isn+1, 77), false)
+				check("data", seg(p, tcpACK|tcpPSH, isn+1, 77), false)
+				check("data far ahead", seg(p, tcpACK, isn+1<<30, 77+1<<30), false)
+				check("FIN", seg(p, tcpACK|tcpFIN, isn+1<<30, 77+1<<30), false)
+				check("RST", seg(p, tcpRST, isn+1<<30, 0), false)
+			}
+
+			// A connection that was open before loses one packet.
+			check("first packet of an open connection", seg(2000, tcpACK, 5<<20-1, 9<<20-1), true)
+			check("its retransmission", seg(2000, tcpACK, 5<<20-1, 9<<20-1), false)
+			check("next packet", seg(2000, tcpACK, 50<<20, 90<<20), false)
+			check("first ACK of a download", seg(2001, tcpACK, 7, 1<<20), true)
+			check("next ACK of a download", seg(2001, tcpACK, 7, 4<<20), false)
+			// The protected host opens a connection; the peer repeats its SYN-ACK.
+			check("SYN-ACK", seg(2002, tcpSYN|tcpACK, 70, 80), true)
+			check("SYN-ACK again", seg(2002, tcpSYN|tcpACK, 70, 80), false)
+			check("data after it", seg(2002, tcpACK, 71, 80), false)
+
+			// Neither a RST nor another sequence number opens a connection.
+			check("unknown RST", seg(3000, tcpRST|tcpACK, 1, 1), true)
+			check("unknown RST again", seg(3000, tcpRST|tcpACK, 1, 1), true)
+			check("same ports", seg(3001, tcpACK, 1<<30, 1<<30), true)
+			check("same ports, other numbers", seg(3001, tcpACK, 1<<31, 1<<31), true)
+
+			other := seg(4000, tcpACK, 1, 1)
+			other.dst = f.other
+			check("target without a rule", other, false)
+
+			// A flood is dropped and does not push out known connections.
+			before, err := m.ReadConnectionStats()
+			if err != nil {
+				t.Fatal(err)
+			}
+			rng := rand.New(rand.NewSource(1))
+			const flood = 50000
+			dropped := 0
+			for range flood {
+				s := seg(uint16(rng.Uint32()), tcpACK, rng.Uint32(), rng.Uint32())
+				a := f.src.AsSlice()
+				rng.Read(a[2:])
+				s.src, _ = netip.AddrFromSlice(a)
+				if v, _ := run(t, prog, s.frame()); v == xdpDrop {
+					dropped++
+				}
+			}
+			if dropped < flood-5 {
+				t.Errorf("%d of %d flood packets dropped", dropped, flood)
+			}
+			check("known connection after the flood", seg(2000, tcpACK, 51<<20, 91<<20), false)
+			after, err := m.ReadConnectionStats()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := after[f.idx][2] - before[f.idx][2]; got != uint64(dropped) {
+				t.Errorf("unestablished counter rose by %d, dropped %d", got, dropped)
+			}
+			matches, err := m.RuleMatches()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if c, d := matches[ebpf.RuleActionCountUnestablished], matches[ebpf.RuleActionDropUnestablished]; c != d || d == 0 {
+				t.Errorf("rule matches: %d counted, %d dropped, want the same", c, d)
+			}
+		})
+	}
+}
+
+func TestScrubConnectionsCountOnly(t *testing.T) {
+	for _, f := range connFamilies {
+		t.Run(f.name, func(t *testing.T) {
+			m, prog := loadConnScrub(t, false, f.prefix, countUnest)
+			if err := m.SetFingerprintGeneration(1); err != nil {
+				t.Fatal(err)
+			}
+			for i := range 10 {
+				s := tcpSeg{src: f.src, dst: f.dst, sport: uint16(5000 + i), dport: 443, flags: tcpACK, seq: 1, ack: 1}
+				if v, _ := run(t, prog, s.frame()); v == xdpDrop {
+					t.Fatalf("packet %d dropped by a counting rule", i)
+				}
+			}
+			st, err := m.ReadConnectionStats()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if st[f.idx] != [3]uint64{0, 0, 10} {
+				t.Errorf("events %v, want 10 unestablished", st[f.idx])
+			}
+		})
+	}
+}
+
+// The OOS answer to a challenge is a RST of a connection nobody knows; the
+// rule must leave it to the cookie check.
+func TestScrubConnectionsWithSynCookies(t *testing.T) {
+	for _, f := range connFamilies {
+		t.Run(f.name, func(t *testing.T) {
+			m, prog := loadConnScrub(t, true, f.prefix, dropUnest)
+			if err := m.SetSynCookies(ebpf.SynCookieConfig{Mode: ebpf.SynCookiesOn, TTL: time.Minute}); err != nil {
+				t.Fatal(err)
+			}
+			syn := tcpSeg{src: f.src, dst: f.dst, sport: 6000, dport: 443, flags: tcpSYN, seq: 42, options: synOptions}
+			_, ack, _ := runTX(t, prog, syn)
+			rst := tcpSeg{src: f.src, dst: f.dst, sport: 6000, dport: 443, flags: tcpRST, seq: ack}
+			run(t, prog, rst.frame())
+			if v, _ := run(t, prog, syn.frame()); v == xdpDrop || v == xdpTX {
+				t.Fatalf("SYN after the answer: verdict %d, want it forwarded", v)
+			}
+			first := tcpSeg{src: f.src, dst: f.dst, sport: 6000, dport: 443, flags: tcpACK, seq: 43, ack: 9}
+			if v, _ := run(t, prog, first.frame()); v == xdpDrop {
+				t.Fatal("handshake ACK dropped")
+			}
+		})
+	}
+}

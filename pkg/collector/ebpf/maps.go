@@ -42,6 +42,7 @@ type Maps struct {
 	SynCookieStats      *ebpf.Map // Per-CPU SYN cookie events by family
 	SynCookieVerifiedV4 *ebpf.Map // Sources that answered a SYN cookie challenge
 	SynCookieVerifiedV6 *ebpf.Map
+	ScrubConnStats      *ebpf.Map     // Per-CPU connection tracking events by family
 	RulesTrieSpecV4     *ebpf.MapSpec // Template for replacement tries
 	RulesTrieSpecV6     *ebpf.MapSpec
 	AllowedNets         []*net.IPNet // Userspace check

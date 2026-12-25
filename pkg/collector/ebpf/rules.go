@@ -23,12 +23,18 @@ const (
 	RuleActionDrop      = 1
 	RuleActionRateLimit = 2
 	RuleActionPass      = 3
+	// TCP packets of no connection the node knows; needs Connections.
+	RuleActionDropUnestablished  = 4
+	RuleActionCountUnestablished = 5
 )
 
 var RuleActionNames = map[uint8]string{
 	RuleActionDrop:      "drop",
 	RuleActionRateLimit: "rate_limit",
 	RuleActionPass:      "pass",
+
+	RuleActionDropUnestablished:  "drop_unestablished",
+	RuleActionCountUnestablished: "count_unestablished",
 }
 
 const (

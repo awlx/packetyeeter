@@ -92,7 +92,7 @@ func (s *ruleStore) replace(scope string, rules map[string]*apiv1.Rule, now time
 // desired returns the rules every scrub collector should hold now. Expired
 // rules are dropped from the store, since a collector rejects a delta that
 // contains one. When the analyzer is not enforcing (-dry-run or the kill
-// switch), only PASS rules are sent: they relieve traffic, never restrict it.
+// switch), only PASS and COUNT rules are sent: they never restrict traffic.
 func (s *ruleStore) desired(now time.Time, enforcing bool) map[string]*apiv1.Rule {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -108,8 +108,13 @@ func (s *ruleStore) desired(now time.Time, enforcing bool) map[string]*apiv1.Rul
 			if !now.Add(ruleExpiryMargin).Before(expires) {
 				continue
 			}
-			if enforcing || r.GetAction() == apiv1.RuleAction_RULE_ACTION_PASS {
+			switch r.GetAction() {
+			case apiv1.RuleAction_RULE_ACTION_PASS, apiv1.RuleAction_RULE_ACTION_COUNT_UNESTABLISHED:
 				out[id] = r
+			default:
+				if enforcing {
+					out[id] = r
+				}
 			}
 		}
 		if len(set) == 0 {
@@ -152,26 +157,34 @@ func (a *Analyzer) PushRules(ctx context.Context, rs *apiv1.RuleSet) (*apiv1.Pus
 	}
 	a.persistRules()
 	// Once per push, not per collector or resync: the stream reports decisions.
-	a.publishCommand(a.ruleSetCommand())
+	a.publishCommand(a.ruleSetCommand(true))
 
-	n := a.syncScrubCollectors(ctx)
+	n, conns := a.syncScrubCollectors(ctx)
+	if conns < n && slices.ContainsFunc(rs.GetRules(), scrubrules.NeedsConnections) {
+		logrus.WithFields(logrus.Fields{"scope": scope, "collectors": n, "tracking": conns}).
+			Warn("UNESTABLISHED rules were left out for scrub collectors that run without -scrub-connections")
+	}
 	logrus.WithFields(logrus.Fields{
 		"scope":      scope,
 		"rules":      len(wire),
 		"collectors": n,
 		"enforcing":  a.Enforcing(),
 	}).Info("Rule set pushed")
-	return &apiv1.PushRulesAck{Collectors: uint32(n)}, nil
+	return &apiv1.PushRulesAck{Collectors: uint32(n), ConnectionCollectors: uint32(conns)}, nil
 }
 
 // syncScrubCollectors brings every scrub collector up to date and returns how
-// many were, waiting at most the rule sync timeout or until ctx ends.
-func (a *Analyzer) syncScrubCollectors(ctx context.Context) int {
+// many were, and how many of the scrub collectors track connections, waiting at
+// most the rule sync timeout or until ctx ends.
+func (a *Analyzer) syncScrubCollectors(ctx context.Context) (synced, connections int) {
 	a.collectorsMu.RLock()
 	var scrub []*collectorStream
 	for _, cs := range a.collectors {
 		if cs.isScrub() {
 			scrub = append(scrub, cs)
+			if cs.connections.Load() {
+				connections++
+			}
 		}
 	}
 	a.collectorsMu.RUnlock()
@@ -186,7 +199,6 @@ func (a *Analyzer) syncScrubCollectors(ctx context.Context) int {
 	}
 	timeout := time.NewTimer(limit)
 	defer timeout.Stop()
-	synced := 0
 	for range scrub {
 		select {
 		case err := <-results:
@@ -197,12 +209,12 @@ func (a *Analyzer) syncScrubCollectors(ctx context.Context) int {
 			}
 		case <-timeout.C:
 			logrus.Warn("Timed out sending rules to scrub collectors; the rest are still being sent")
-			return synced
+			return synced, connections
 		case <-ctx.Done():
-			return synced
+			return synced, connections
 		}
 	}
-	return synced
+	return synced, connections
 }
 
 // requestRuleSync makes sure the collector is sent its complete rule set,
@@ -241,7 +253,7 @@ func (a *Analyzer) runRuleSyncs(cs *collectorStream) {
 		}
 		cs.syncMu.Unlock()
 
-		err := a.sendLocked(cs, a.ruleSetCommand())
+		err := a.sendLocked(cs, a.ruleSetCommand(cs.connections.Load()))
 		if err == nil {
 			metrics.RuleDeltasSent.Inc()
 		}
@@ -252,11 +264,15 @@ func (a *Analyzer) runRuleSyncs(cs *collectorStream) {
 }
 
 // ruleSetCommand builds the full replacement rule set every scrub collector
-// should hold now.
-func (a *Analyzer) ruleSetCommand() *apiv1.Command {
+// should hold now. Collectors that do not track connections would reject the
+// whole set over one UNESTABLISHED rule, so theirs leaves those out.
+func (a *Analyzer) ruleSetCommand(connections bool) *apiv1.Command {
 	want := a.rules.desired(time.Now(), a.Enforcing())
 	delta := &apiv1.RuleSetDelta{Replace: true, Upsert: make([]*apiv1.Rule, 0, len(want))}
 	for _, r := range want {
+		if !connections && scrubrules.NeedsConnections(r) {
+			continue
+		}
 		delta.Upsert = append(delta.Upsert, r)
 	}
 	slices.SortFunc(delta.Upsert, func(x, y *apiv1.Rule) int { return strings.Compare(x.GetId(), y.GetId()) })
@@ -291,6 +307,7 @@ func (a *Analyzer) runRuleResync() {
 // it says what the collector is, not what it saw.
 func (a *Analyzer) handleRoleSignal(collectorID string, cs *collectorStream, sig *apiv1.Signal) {
 	role := sig.GetMetadata()["role"]
+	cs.connections.Store(sig.GetMetadata()["connections"] == "true")
 	prev := cs.setRole(role)
 	logrus.WithFields(logrus.Fields{
 		"collector": collectorID,

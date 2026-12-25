@@ -99,6 +99,10 @@ type Config struct {
 	// ScrubHandshakeLRU picks per-CPU or common LRU lists for the scrub
 	// handshake maps (zero value: auto).
 	ScrubHandshakeLRU ebpf.HandshakeLRU
+
+	// ScrubConnections is how many TCP connections per family the node keeps,
+	// so that rules can drop packets of no known connection (0 = off).
+	ScrubConnections uint32
 }
 
 // Collector is a thin relay layer that:
@@ -307,6 +311,7 @@ func (c *Collector) Start(ctx context.Context) error {
 		Fingerprints: scrub && c.Config.FingerprintInterval > 0,
 		SynCookies:   c.synCookiesEnabled(),
 		HandshakeLRU: c.Config.ScrubHandshakeLRU,
+		Connections:  c.Config.ScrubConnections,
 	})
 	if err := c.Loader.Load(); err != nil {
 		return fmt.Errorf("failed to load eBPF: %w", err)
@@ -331,6 +336,13 @@ func (c *Collector) Start(ctx context.Context) error {
 			"possible_cpus": hs.Possible,
 			"online_cpus":   hs.Online,
 		}).Info("Scrub handshake maps sized")
+		if cs := c.Loader.ConnectionSizing(); cs.Connections > 0 {
+			c.Logger.WithFields(logrus.Fields{
+				"connections":  cs.Connections,
+				"seen_packets": cs.SeenPackets(),
+				"est_memory":   fmt.Sprintf("%.0f MiB", float64(cs.EstimatedBytes())/(1<<20)),
+			}).Info("Tracking connections for destinations with an UNESTABLISHED rule")
+		}
 	}
 
 	// Enable kernel-space monitor/dry-run mode if requested. This is
@@ -431,6 +443,7 @@ func (c *Collector) Start(ctx context.Context) error {
 	if scrub {
 		c.readinessChecks = c.scrubReadinessChecks()
 		c.rules = newRuleEngine(c.Maps)
+		c.rules.conns = c.Config.ScrubConnections > 0
 		c.Logger.WithFields(logrus.Fields{
 			"outside": c.Config.Interface,
 			"inside":  c.Config.InsideInterface,
@@ -667,12 +680,16 @@ func (c *Collector) roleSignal() *apiv1.Signal {
 	if err != nil {
 		node = "unknown"
 	}
+	metadata := map[string]string{"role": role, "node": node}
+	if c.Config.ScrubConnections > 0 {
+		metadata["connections"] = "true"
+	}
 	return &apiv1.Signal{
 		Id:        "collector-role",
 		Timestamp: timestamppb.Now(),
 		Type:      apiv1.SignalType_SIGNAL_UNKNOWN,
 		Source:    apiv1.SignalSource_SOURCE_EBPF,
-		Metadata:  map[string]string{"role": role, "node": node},
+		Metadata:  metadata,
 	}
 }
 
@@ -2213,6 +2230,9 @@ func (c *Collector) startCollectorMetricsServer() *http.Server {
 			ruleMatches: c.Maps.RuleMatches,
 			ruleCounts:  c.rules.Counts,
 			logger:      c.Logger,
+		}
+		if c.Config.ScrubConnections > 0 {
+			sm.connections = c.Maps.ReadConnectionStats
 		}
 		if c.synCookiesEnabled() {
 			sm.synCookies = c.Maps.ReadSynCookieStats

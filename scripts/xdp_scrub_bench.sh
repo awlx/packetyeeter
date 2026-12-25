@@ -18,13 +18,20 @@
 #   c2  clean UDP + SYN flood from random sources (one LRU insert per SYN);
 #       compared with c1, which has the same packet mix
 #   d   a DROP rule matching the flow, 1 sender CPU (drop path cost)
+#   e0  random-source ACK flood, no rule, SYN_CPUS sender CPUs
+#   e1  as e0 with a COUNT_UNESTABLISHED rule (counted, still forwarded)
+#   e2  as e0 with a DROP_UNESTABLISHED rule (all dropped)
+#   e3  ACKs of one known connection, no rule
+#   e4  as e3 with a DROP_UNESTABLISHED rule (all forwarded)
+#       (e* need COLLECTOR_ARGS="-scrub-connections 262144")
 #
 # Requires root, the eBPF toolchain, curl, python3, ethtool, bpftool, tc and
 # trafgen (netsniff-ng). Run:
 #   sudo ./scripts/xdp_scrub_bench.sh
 # Tunables: DURATION (s, default 10), REPS (default 3), SYN_CPUS (default 3),
 # GEN_CPU_OFFSET (first generator CPU, default 1), SCENARIOS (default
-# "a b b2 b3 b4 c0 c1 c2 d"; b* and d are reported against a, c2 against c1),
+# "a b b2 b3 b4 c0 c1 c2 d"; b* and d are reported against a, c2 against c1,
+# e1 and e2 against e0, e4 against e3),
 # BPF_STATS (1 = also report xdp_scrub's own ns per packet from
 # kernel.bpf_stats_enabled; adds two clock reads per packet, so pps drop a
 # little; default 0), COLLECTOR_ARGS (extra collector flags, split on
@@ -98,7 +105,7 @@ trap cleanup EXIT
 
 [[ $EUID -eq 0 ]] || die "must run as root: sudo $0"
 for s in $SCENARIOS; do
-  [[ " a b b2 b3 b4 c0 c1 c2 d " == *" $s "* ]] || die "unknown scenario $s in SCENARIOS"
+  [[ " a b b2 b3 b4 c0 c1 c2 d e0 e1 e2 e3 e4 " == *" $s "* ]] || die "unknown scenario $s in SCENARIOS"
 done
 for t in clang go curl python3 ethtool bpftool ip tc trafgen; do
   command -v "$t" >/dev/null || die "missing $t (Debian/Ubuntu: apt install clang llvm libbpf-dev linux-tools-generic curl python3 ethtool netsniff-ng)"
@@ -265,6 +272,10 @@ SYN_FIXED="{ $ETH, ipv4(saddr=$SYN_FIXED_SRC, daddr=$DST4, ttl=64), tcp(sp=40001
 SYN_RAND="{ $ETH, ipv4(saddr=drnd(), daddr=$DST4, ttl=64), tcp(sp=drnd(), dp=80, syn, seq=drnd(), win=64240) }"
 # trafgen sends its packets round-robin on every worker CPU (0..N-1); three
 # SYNs per clean datagram make the flood the bulk of the work.
+ACK_RAND="{ $ETH, ipv4(saddr=drnd(), daddr=$DST4, ttl=64), tcp(sp=drnd(), dp=80, ack, seq=drnd(), ackseq=drnd(), win=64240) }"
+ACK_FIXED="{ $ETH, ipv4(saddr=$SYN_FIXED_SRC, daddr=$DST4, ttl=64), tcp(sp=40002, dp=80, ack, seq=1, ackseq=1, win=64240) }"
+printf '%s\n' "$ACK_RAND" >"$WORK/ack_rand.cfg"
+printf '%s\n' "$ACK_FIXED" >"$WORK/ack_fixed.cfg"
 printf '%s\n' "$UDP_PKT" >"$WORK/udp.cfg"
 printf '%s\n' "$UDP_PKT" "$SYN_FIXED" "$SYN_FIXED" "$SYN_FIXED" >"$WORK/syn_fixed.cfg"
 printf '%s\n' "$UDP_PKT" "$SYN_RAND" "$SYN_RAND" "$SYN_RAND" >"$WORK/syn_rand.cfg"
@@ -403,6 +414,30 @@ want c0 && { log "c0: clean UDP only, $SYN_CPUS CPUs"; measure c0 "$WORK/udp.cfg
 want c1 && { log "c1: clean UDP + fixed-tuple SYN flood (1:3), $SYN_CPUS CPUs"; measure c1 "$WORK/syn_fixed.cfg" "$SYN_CPUS"; }
 want c2 && { log "c2: clean UDP + random-source SYN flood (1:3), $SYN_CPUS CPUs"; measure c2 "$WORK/syn_rand.cfg" "$SYN_CPUS"; }
 
+unestablished_rule() { # ACTION
+  python3 - "$EXPIRES" "$DST4" "$WORK" "$1" <<'EOF'
+import json, sys
+exp, dst, work, action = sys.argv[1:5]
+r = {"id": "e", "dstPrefix": dst + "/32", "protocols": [6], "action": f"RULE_ACTION_{action}_UNESTABLISHED",
+     "priority": 1, "expiresAt": exp}
+json.dump({"upsert": [r]}, open(f"{work}/rules_add.json", "w"))
+json.dump({"remove": ["e"]}, open(f"{work}/rules_del.json", "w"))
+EOF
+  send_rules "$(cat "$WORK/rules_add.json")"
+  wait_rules 1
+}
+want e0 && { log "e0: random-source ACK flood, no rule, $SYN_CPUS CPUs"; measure e0 "$WORK/ack_rand.cfg" "$SYN_CPUS"; }
+want e3 && { log "e3: ACKs of one connection, no rule, $SYN_CPUS CPUs"; measure e3 "$WORK/ack_fixed.cfg" "$SYN_CPUS"; }
+for spec in "e1 COUNT ack_rand" "e2 DROP ack_rand" "e4 DROP ack_fixed"; do
+  read -r name action cfg <<<"$spec"
+  want "$name" || continue
+  log "$name: $cfg with a ${action}_UNESTABLISHED rule, $SYN_CPUS CPUs"
+  unestablished_rule "$action"
+  measure "$name" "$WORK/$cfg.cfg" "$SYN_CPUS"
+  send_rules "$(cat "$WORK/rules_del.json")"
+  wait_rules 0
+done
+
 # ---- report ------------------------------------------------------------------
 delta() { awk -v a="$1" -v b="$2" 'BEGIN { if (a > 0) printf "%+.1f%%", (b - a) * 100 / a; else print "n/a" }'; }
 # A reference scenario left out of SCENARIOS has no result; delta prints n/a.
@@ -431,5 +466,10 @@ row c1 c0 "UDP + fixed-tuple SYN 1:3, $SYN_CPUS CPUs"
 # Against c1: same packet mix, so the difference is the LRU inserts.
 row c2 c1 "UDP + random-source SYN 1:3, $SYN_CPUS CPUs"
 row d  a  "DROP rule matching the flow, 1 CPU"
-echo "drop pps must be ~0 except in d (the drop rate) and when SYN cookies challenge the SYNs;"
+row e0 e0 "random ACK flood, no rule, $SYN_CPUS CPUs"
+row e1 e0 "random ACK flood, COUNT_UNESTABLISHED"
+row e2 e0 "random ACK flood, DROP_UNESTABLISHED"
+row e3 e3 "ACKs of a known connection, no rule"
+row e4 e3 "ACKs of a known connection, DROP_UNESTABLISHED"
+echo "drop pps must be ~0 except in d and e2 (the drop rate) and when SYN cookies challenge the SYNs;"
 echo "chal pps (SYN cookie challenges) is 0 unless COLLECTOR_ARGS enables -scrub-syn-cookies"

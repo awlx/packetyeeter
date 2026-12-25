@@ -56,6 +56,8 @@ func validateModeConfig(cfg Config) (warnings []string, err error) {
 			return nil, errors.New("-allow-generic is only valid with -mode scrub")
 		case cfg.SynCookies != "" && cfg.SynCookies != ebpf.SynCookiesOff:
 			return nil, errors.New("-scrub-syn-cookies is only valid with -mode scrub")
+		case cfg.ScrubConnections != 0:
+			return nil, errors.New("-scrub-connections is only valid with -mode scrub")
 		}
 		if cfg.ReadyzDrain != 0 && cfg.ReadyzDrain != DefaultReadyzDrain {
 			warnings = append(warnings, "-readyz-drain has no effect in host mode")
@@ -108,6 +110,10 @@ func validateScrubConfig(cfg Config) error {
 		return fmt.Errorf("-fingerprint-interval must be 0 (off) or at least 1s, got %s", cfg.FingerprintInterval)
 	case cfg.FingerprintInterval > 0 && cfg.FingerprintTop < 1:
 		return fmt.Errorf("-fingerprint-top must be at least 1, got %d", cfg.FingerprintTop)
+	case cfg.ScrubConnections != 0 &&
+		(cfg.ScrubConnections < ebpf.MinScrubConnections || cfg.ScrubConnections > ebpf.MaxScrubConnections):
+		return fmt.Errorf("-scrub-connections must be 0 (off) or between %d and %d, got %d",
+			ebpf.MinScrubConnections, ebpf.MaxScrubConnections, cfg.ScrubConnections)
 	case cfg.SynCookies == ebpf.SynCookiesAuto && cfg.SynCookieSynPPS == 0:
 		return errors.New("-scrub-syn-cookies auto needs -scrub-syn-cookie-syn-pps above 0")
 	case cfg.SynCookies != "" && cfg.SynCookies != ebpf.SynCookiesOff &&
@@ -486,6 +492,7 @@ type scrubMetrics struct {
 	ruleCounts  func() (v4, v6 int)
 	synCookies  func() (ebpf.SynCookieStats, error) // nil: SYN cookies off
 	verified    func() (v4, v6 int, err error)
+	connections func() (ebpf.ConnectionStats, error) // nil: connections not tracked
 	logger      *logrus.Logger
 }
 
@@ -502,6 +509,7 @@ func (s *scrubMetrics) Describe(ch chan<- *prometheus.Desc) {
 	ch <- metrics.ScrubRulesActiveDesc
 	ch <- metrics.ScrubSynCookieDesc
 	ch <- metrics.ScrubSynCookieVerifiedDesc
+	ch <- metrics.ScrubConnectionPacketsDesc
 }
 
 func (s *scrubMetrics) Collect(ch chan<- prometheus.Metric) {
@@ -536,6 +544,7 @@ func (s *scrubMetrics) Collect(ch chan<- prometheus.Metric) {
 	}
 
 	s.collectSynCookies(ch)
+	s.collectConnections(ch)
 
 	st, err := s.stats()
 	if err != nil {
@@ -554,6 +563,22 @@ func (s *scrubMetrics) Collect(ch chan<- prometheus.Metric) {
 	}
 	ch <- prometheus.MustNewConstMetric(metrics.ScrubTTLExpiredDesc, prometheus.CounterValue, float64(st.SlowPath[ebpf.ScrubSlowTTL]))
 	ch <- prometheus.MustNewConstMetric(metrics.ScrubSlowPathLimitedDesc, prometheus.CounterValue, float64(st.SlowLimited))
+}
+
+func (s *scrubMetrics) collectConnections(ch chan<- prometheus.Metric) {
+	if s.connections == nil {
+		return
+	}
+	st, err := s.connections()
+	if err != nil {
+		s.logger.WithError(err).Warn("Failed to read connection counters")
+		return
+	}
+	for f := range st {
+		for ev, event := range ebpf.ConnectionEventNames {
+			ch <- prometheus.MustNewConstMetric(metrics.ScrubConnectionPacketsDesc, prometheus.CounterValue, float64(st[f][ev]), ebpf.ScrubFamilyNames[f], event)
+		}
+	}
 }
 
 func (s *scrubMetrics) collectSynCookies(ch chan<- prometheus.Metric) {

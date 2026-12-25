@@ -414,7 +414,8 @@ time:
   capacity accepts and drops it at once) does not end the outage, so the count
   goes on from the previous loss.
 - `packetyeeter_scrub_rule_matches_total{action}` (counter): packets matching a
-  runtime rule, by its action (`drop`, `rate_limit`, `pass`). Rate-limited
+  runtime rule, by its action (`drop`, `rate_limit`, `pass`,
+  `drop_unestablished`, `count_unestablished`). Rate-limited
   packets count whether or not they were over the rate. Rule drops (and, in
   monitor mode, would-be drops) are also logged as incidents with reason
   `rule_match`, sampled like all incidents.
@@ -466,6 +467,18 @@ With `-scrub-syn-cookies` on or auto (see
   `packetyeeter_scrub_packets_total{verdict="drop"}`.
 - `packetyeeter_scrub_syncookie_verified_sources{family}` (gauge): sources
   verified less than `-scrub-syn-cookie-ttl` ago, counted at scrape time.
+
+With `-scrub-connections` above 0 (see
+[connection tracking](operations.md#connection-tracking)):
+
+- `packetyeeter_scrub_connection_packets_total{family,event}` (counter),
+  `family` `ipv4` or `ipv6`: TCP packets other than the opening SYN to a
+  destination with an `UNESTABLISHED` rule. `event`:
+  - `known`: of a remembered connection.
+  - `admitted`: the second matching packet of a connection, which is
+    remembered from now on.
+  - `unestablished`: of no known connection; dropped or only counted, as the
+    rule says.
 
 ## Collector policy counters
 

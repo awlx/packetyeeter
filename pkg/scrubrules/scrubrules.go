@@ -17,6 +17,16 @@ import (
 	"PacketYeeter/pkg/collector/ebpf"
 )
 
+// NeedsConnections reports whether only collectors that track connections can
+// apply the rule.
+func NeedsConnections(pr *apiv1.Rule) bool {
+	switch pr.GetAction() {
+	case apiv1.RuleAction_RULE_ACTION_DROP_UNESTABLISHED, apiv1.RuleAction_RULE_ACTION_COUNT_UNESTABLISHED:
+		return true
+	}
+	return false
+}
+
 // Rule is a validated rule with its kernel encoding.
 type Rule struct {
 	ID       string
@@ -108,6 +118,19 @@ func Parse(pr *apiv1.Rule, now time.Time) (*Rule, error) {
 		b.Action = ebpf.RuleActionDrop
 	case apiv1.RuleAction_RULE_ACTION_PASS:
 		b.Action = ebpf.RuleActionPass
+	case apiv1.RuleAction_RULE_ACTION_DROP_UNESTABLISHED, apiv1.RuleAction_RULE_ACTION_COUNT_UNESTABLISHED:
+		b.Action = ebpf.RuleActionDropUnestablished
+		if pr.GetAction() == apiv1.RuleAction_RULE_ACTION_COUNT_UNESTABLISHED {
+			b.Action = ebpf.RuleActionCountUnestablished
+		}
+		// The rule has to see every packet of a connection from its SYN on,
+		// so it cannot select packets by anything that changes within one.
+		if pr.GetTcpFlagsMask() != 0 || pr.Fragment != nil || pr.GetPktLen().GetTo() != 0 {
+			return fail("%v cannot be combined with tcp flags, fragment or pkt_len", pr.GetAction())
+		}
+		if ps := pr.GetProtocols(); len(ps) != 1 || ps[0] != 6 {
+			return fail("%v needs protocols to be 6 (TCP) alone", pr.GetAction())
+		}
 	case apiv1.RuleAction_RULE_ACTION_RATE_LIMIT:
 		if pr.GetRatePps() == 0 {
 			return fail("rate_limit needs rate_pps > 0")

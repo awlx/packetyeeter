@@ -173,6 +173,7 @@ func compareFingerprints(a, b ebpf.Fingerprint) int {
 		cmp.Compare(ka.SizeBucket, kb.SizeBucket),
 		cmp.Compare(ka.TTLBucket, kb.TTLBucket),
 		cmp.Compare(ka.Dropped, kb.Dropped),
+		cmp.Compare(ka.Unestablished, kb.Unestablished),
 	)
 }
 
@@ -200,6 +201,7 @@ func fingerprintSignal(collectorID string, fp ebpf.Fingerprint, interval time.Du
 			Packets:         fp.Packets,
 			Bytes:           fp.Bytes,
 			IntervalSeconds: secs,
+			Unestablished:   fp.Key.Unestablished != 0,
 		},
 	}
 }
