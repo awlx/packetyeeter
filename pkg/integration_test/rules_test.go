@@ -13,6 +13,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
@@ -148,4 +149,58 @@ func TestPushRulesDisabledByDefault(t *testing.T) {
 	if status.Code(err) != codes.PermissionDenied {
 		t.Fatalf("PushRules without -enable-rule-api: %v, want PermissionDenied", err)
 	}
+}
+
+// A client reads and edits rules and filter settings, and sees the status a
+// scrub collector reports back.
+func TestEditRulesAndSettingsOverGRPC(t *testing.T) {
+	a := startRuleAnalyzer(t, true)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	conn, err := grpc.NewClient(a.Config.ListenAddr, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		t.Fatalf("create grpc client: %v", err)
+	}
+	defer conn.Close()
+	client := apiv1.NewAnalyzerServiceClient(conn)
+	stream := connectScrubCollector(t, ctx, client)
+	recvRules(t, stream)
+
+	if _, err := client.UpdateRules(ctx, &apiv1.UpdateRulesRequest{Scope: "ctl", Upsert: []*apiv1.Rule{
+		dropRule("ntp", "192.0.2.10/32"), dropRule("ntp6", "2001:db8::10/128"),
+	}}); err != nil {
+		t.Fatalf("UpdateRules: %v", err)
+	}
+	if ids := upsertIDs(recvRules(t, stream)); !slices.Equal(ids, []string{"ctl/ntp", "ctl/ntp6"}) {
+		t.Fatalf("collector received %v", ids)
+	}
+	list, err := client.ListRules(ctx, &apiv1.ListRulesRequest{})
+	if err != nil || len(list.GetRuleSets()) != 1 || len(list.GetRuleSets()[0].GetRules()) != 2 {
+		t.Fatalf("ListRules = %v, %v", list, err)
+	}
+
+	if _, err := client.UpdateScrubSettings(ctx, &apiv1.UpdateScrubSettingsRequest{
+		Set: &apiv1.ScrubSettings{UdpPpsPerSource: proto.Uint32(5000)},
+	}); err != nil {
+		t.Fatalf("UpdateScrubSettings: %v", err)
+	}
+	cmd, err := stream.Recv()
+	if err != nil || cmd.GetSettings().GetOverrides().GetUdpPpsPerSource() != 5000 || len(cmd.GetRules().GetUpsert()) != 2 {
+		t.Fatalf("command = %v, %v", cmd, err)
+	}
+	if err := stream.Send(&apiv1.Signal{
+		Id:   "status",
+		Type: apiv1.SignalType_SIGNAL_SCRUB_STATUS,
+		ScrubStatus: &apiv1.ScrubStatus{
+			Node:      "scrub-test",
+			Effective: &apiv1.ScrubSettings{UdpPpsPerSource: proto.Uint32(5000)},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, 5*time.Second, func() bool {
+		got, err := client.GetScrubSettings(ctx, &apiv1.GetScrubSettingsRequest{})
+		return err == nil && len(got.GetCollectors()) == 1 &&
+			got.GetCollectors()[0].GetStatus().GetEffective().GetUdpPpsPerSource() == 5000
+	})
 }

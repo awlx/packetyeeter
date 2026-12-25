@@ -185,8 +185,12 @@ type Collector struct {
 	// Management API
 	managementListener net.Listener
 
-	draining        atomic.Bool
-	rules           *ruleEngine    // scrub mode only
+	draining atomic.Bool
+	rules    *ruleEngine     // scrub mode only
+	settings *settingsEngine // scrub mode only
+	// lastRuleError is why the last rule set was rejected, empty once one
+	// applied. Only the command goroutine touches it.
+	lastRuleError   string
 	fingerprints    *fingerprinter // scrub mode with -fingerprint-interval only
 	collectorID     string
 	readinessChecks []readinessCheck
@@ -370,6 +374,12 @@ func (c *Collector) Start(ctx context.Context) error {
 		if err := c.Maps.SetScrubSlowPathPPS(c.Config.ScrubSlowPathPPS); err != nil {
 			return fmt.Errorf("failed to set -scrub-slow-path-pps: %w", err)
 		}
+		if err := c.Maps.SetUDPSourcePPS(ebpf.DefaultUDPSourcePPS); err != nil {
+			return fmt.Errorf("failed to set the UDP rate limit: %w", err)
+		}
+		if err := c.Maps.SetICMPSourcePPS(ebpf.DefaultICMPSourcePPS); err != nil {
+			return fmt.Errorf("failed to set the ICMP rate limit: %w", err)
+		}
 		if err := c.syncLocalAddrs(); err != nil {
 			return fmt.Errorf("failed to populate local_addrs: %w", err)
 		}
@@ -408,6 +418,7 @@ func (c *Collector) Start(ctx context.Context) error {
 	if scrub {
 		c.readinessChecks = c.scrubReadinessChecks()
 		c.rules = newRuleEngine(c.Maps)
+		c.settings = newSettingsEngine(c.Maps, c.startupSettings(), c.synCookiesEnabled(), c.allowNet, c.disallowNet)
 		c.Logger.WithFields(logrus.Fields{
 			"outside": c.Config.Interface,
 			"inside":  c.Config.InsideInterface,
@@ -672,17 +683,21 @@ func (c *Collector) roleSignal() *apiv1.Signal {
 	if c.Config.Mode == ebpf.ModeScrub {
 		role = "scrub"
 	}
-	node, err := os.Hostname()
-	if err != nil {
-		node = "unknown"
-	}
 	return &apiv1.Signal{
 		Id:        "collector-role",
 		Timestamp: timestamppb.Now(),
 		Type:      apiv1.SignalType_SIGNAL_UNKNOWN,
 		Source:    apiv1.SignalSource_SOURCE_EBPF,
-		Metadata:  map[string]string{"role": role, "node": node},
+		Metadata:  map[string]string{"role": role, "node": nodeName()},
 	}
+}
+
+func nodeName() string {
+	node, err := os.Hostname()
+	if err != nil {
+		return "unknown"
+	}
+	return node
 }
 
 // checkAllowlist checks if an IP is in the allowlist
@@ -839,7 +854,7 @@ func (c *Collector) executeCommand(cmd *apiv1.Command) {
 		logger.WithField("cidr", ipNet.String()).Info("Added IP to allowlist by analyzer command")
 
 	case apiv1.CommandType_COMMAND_SET_RULES:
-		c.applyRules(cmd.GetRules())
+		c.applyRuleCommand(cmd)
 
 	case apiv1.CommandType_COMMAND_REMOVE_ALLOWLIST_IP:
 		// Remove IP from allowlist
@@ -2260,6 +2275,7 @@ func (c *Collector) startCollectorMetricsServer() *http.Server {
 			analyzer:    c.analyzerReady.status,
 			ruleMatches: c.Maps.RuleMatches,
 			ruleCounts:  c.rules.Counts,
+			settings:    c.settings.overrideCounts,
 			logger:      c.Logger,
 		}
 		if c.synCookiesEnabled() {
@@ -2269,7 +2285,7 @@ func (c *Collector) startCollectorMetricsServer() *http.Server {
 				if err != nil {
 					return 0, 0, err
 				}
-				return c.Maps.CountVerifiedSources(&c.mapWalker, now, c.Config.SynCookieTTL)
+				return c.Maps.CountVerifiedSources(&c.mapWalker, now, c.settings.synCookieTTL())
 			}
 		}
 		registry.MustRegister(sm)

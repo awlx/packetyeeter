@@ -1,0 +1,256 @@
+package scrubrules
+
+import (
+	"cmp"
+	"fmt"
+	"net/netip"
+	"slices"
+	"strings"
+
+	apiv1 "PacketYeeter/api/proto/v1"
+
+	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/reflect/protoreflect"
+)
+
+// MaxPrefixes is the capacity per address family of the allowlist and policy
+// maps in protector.bpf.c.
+const MaxPrefixes = 1024
+
+// NormalizeSettings validates overrides of the scrub collectors' built-in
+// filters and returns a copy with canonical, sorted prefixes. A value that
+// the data plane would read as something else (such as a rate limit of 0,
+// which means "default" there) is an error.
+func NormalizeSettings(s *apiv1.ScrubSettings) (*apiv1.ScrubSettings, error) {
+	if s == nil {
+		return &apiv1.ScrubSettings{}, nil
+	}
+	out := proto.Clone(s).(*apiv1.ScrubSettings)
+	for _, f := range []struct {
+		name string
+		v    *uint32
+	}{
+		{"udp_pps_per_source", s.UdpPpsPerSource},
+		{"icmp_pps_per_source", s.IcmpPpsPerSource},
+		{"syn_cookie_syn_pps", s.SynCookieSynPps},
+		{"syn_cookie_ttl_seconds", s.SynCookieTtlSeconds},
+	} {
+		if f.v != nil && *f.v == 0 {
+			return nil, fmt.Errorf("%s must be above 0", f.name)
+		}
+	}
+	if m := s.UdpFragmentMode; m != nil && *m != apiv1.UdpFragmentMode_UDP_FRAGMENT_MODE_RATE && *m != apiv1.UdpFragmentMode_UDP_FRAGMENT_MODE_DROP {
+		return nil, fmt.Errorf("udp_fragment_mode %v is not valid", *m)
+	}
+	if m := s.SynCookieMode; m != nil && (*m < apiv1.SynCookieMode_SYN_COOKIE_MODE_OFF || *m > apiv1.SynCookieMode_SYN_COOKIE_MODE_ON) {
+		return nil, fmt.Errorf("syn_cookie_mode %v is not valid", *m)
+	}
+	if m := s.SynCookieStyle; m != nil && *m != apiv1.SynCookieStyle_SYN_COOKIE_STYLE_OOS && *m != apiv1.SynCookieStyle_SYN_COOKIE_STYLE_RESET {
+		return nil, fmt.Errorf("syn_cookie_style %v is not valid", *m)
+	}
+	if s.Allowlist != nil {
+		entries, err := normalizePrefixes("allowlist", s.Allowlist.GetCidrs(), func(c string) string { return c })
+		if err != nil {
+			return nil, err
+		}
+		out.Allowlist = &apiv1.CidrList{}
+		for _, e := range entries {
+			out.Allowlist.Cidrs = append(out.Allowlist.Cidrs, e.prefix.String())
+		}
+	}
+	if s.Policy != nil {
+		entries, err := normalizePrefixes("policy", s.Policy.GetEntries(), (*apiv1.PolicyEntry).GetCidr)
+		if err != nil {
+			return nil, err
+		}
+		out.Policy = &apiv1.PolicyList{}
+		for _, e := range entries {
+			if a := e.item.GetAction(); a != apiv1.PolicyAction_POLICY_ACTION_BLOCK && a != apiv1.PolicyAction_POLICY_ACTION_MONITOR {
+				return nil, fmt.Errorf("policy %s: action %v is not valid", e.prefix, a)
+			}
+			out.Policy.Entries = append(out.Policy.Entries, &apiv1.PolicyEntry{Cidr: e.prefix.String(), Action: e.item.GetAction()})
+		}
+	}
+	return out, nil
+}
+
+type prefixItem[T any] struct {
+	prefix netip.Prefix
+	item   T
+}
+
+func normalizePrefixes[T any](field string, items []T, cidr func(T) string) ([]prefixItem[T], error) {
+	out := make([]prefixItem[T], 0, len(items))
+	seen := map[netip.Prefix]bool{}
+	var v4, v6 int
+	for _, it := range items {
+		p, err := ParseSourcePrefix(cidr(it))
+		if err != nil {
+			return nil, fmt.Errorf("%s: %w", field, err)
+		}
+		if seen[p] {
+			return nil, fmt.Errorf("%s: %s appears twice", field, p)
+		}
+		seen[p] = true
+		if p.Addr().Is4() {
+			v4++
+		} else {
+			v6++
+		}
+		out = append(out, prefixItem[T]{p, it})
+	}
+	if v4 > MaxPrefixes || v6 > MaxPrefixes {
+		return nil, fmt.Errorf("%s: %d IPv4 and %d IPv6 prefixes, at most %d per family", field, v4, v6, MaxPrefixes)
+	}
+	slices.SortFunc(out, func(a, b prefixItem[T]) int { return comparePrefixes(a.prefix, b.prefix) })
+	return out, nil
+}
+
+func comparePrefixes(a, b netip.Prefix) int {
+	return cmp.Or(a.Addr().Compare(b.Addr()), cmp.Compare(a.Bits(), b.Bits()))
+}
+
+// ParseSourcePrefix parses a CIDR or, like the -allowlist and -policy flags, a
+// single address, and clears its host bits.
+func ParseSourcePrefix(s string) (netip.Prefix, error) {
+	var p netip.Prefix
+	if strings.Contains(s, "/") {
+		var err error
+		if p, err = netip.ParsePrefix(s); err != nil {
+			return netip.Prefix{}, err
+		}
+	} else {
+		a, err := netip.ParseAddr(s)
+		if err != nil {
+			return netip.Prefix{}, err
+		}
+		if a.Zone() != "" {
+			return netip.Prefix{}, fmt.Errorf("%q has a zone", s)
+		}
+		p = netip.PrefixFrom(a, a.BitLen())
+	}
+	if p.Addr().Is4In6() {
+		return netip.Prefix{}, fmt.Errorf("%q is an IPv4-mapped IPv6 prefix; use the IPv4 form", s)
+	}
+	return p.Masked(), nil
+}
+
+// UpdateSettings returns cur with every field present in set replaced and the
+// fields named in unset removed. The arguments are not changed.
+func UpdateSettings(cur, set *apiv1.ScrubSettings, unset []string) (*apiv1.ScrubSettings, error) {
+	set, err := NormalizeSettings(set)
+	if err != nil {
+		return nil, err
+	}
+	out := &apiv1.ScrubSettings{}
+	if cur != nil {
+		out = proto.Clone(cur).(*apiv1.ScrubSettings)
+	}
+	dst, src := out.ProtoReflect(), set.ProtoReflect()
+	for _, name := range unset {
+		fd := dst.Descriptor().Fields().ByName(protoreflect.Name(name))
+		if fd == nil {
+			return nil, fmt.Errorf("unknown setting %q", name)
+		}
+		if src.Has(fd) {
+			return nil, fmt.Errorf("%s is both set and cleared", name)
+		}
+		dst.Clear(fd)
+	}
+	src.Range(func(fd protoreflect.FieldDescriptor, v protoreflect.Value) bool {
+		dst.Set(fd, v)
+		return true
+	})
+	return out, nil
+}
+
+// EffectiveSettings returns what a collector should run with. startup must
+// have every field set. With relaxOnly, an override counts only as far as it
+// filters less than startup: the kill switch must not leave stricter filters
+// in place, but must not undo a relaxed one either.
+func EffectiveSettings(startup, overrides *apiv1.ScrubSettings, relaxOnly bool) *apiv1.ScrubSettings {
+	out := proto.Clone(startup).(*apiv1.ScrubSettings)
+	if overrides == nil {
+		return out
+	}
+	o := proto.Clone(overrides).(*apiv1.ScrubSettings)
+	if relaxOnly {
+		dropStricter(startup, o)
+	}
+	dst := out.ProtoReflect()
+	o.ProtoReflect().Range(func(fd protoreflect.FieldDescriptor, v protoreflect.Value) bool {
+		dst.Set(fd, v)
+		return true
+	})
+	return out
+}
+
+func dropStricter(startup, o *apiv1.ScrubSettings) {
+	// Higher limits pass more. 0 means unlimited where unlimited is set.
+	higher := func(v **uint32, base uint32, unlimited bool) {
+		if *v == nil || (unlimited && **v == 0) {
+			return
+		}
+		if **v < base || (unlimited && base == 0) {
+			*v = nil
+		}
+	}
+	higher(&o.UdpPpsPerSource, startup.GetUdpPpsPerSource(), false)
+	higher(&o.IcmpPpsPerSource, startup.GetIcmpPpsPerSource(), false)
+	higher(&o.SlowPathPps, startup.GetSlowPathPps(), true)
+	higher(&o.SynCookieSynPps, startup.GetSynCookieSynPps(), false)
+	// A SYN over the challenge cap is dropped, so a higher cap passes more.
+	higher(&o.SynCookieMaxPps, startup.GetSynCookieMaxPps(), true)
+	higher(&o.SynCookieTtlSeconds, startup.GetSynCookieTtlSeconds(), false)
+	if o.GetUdpFragmentMode() == apiv1.UdpFragmentMode_UDP_FRAGMENT_MODE_DROP {
+		o.UdpFragmentMode = nil
+	}
+	if o.GetDropBadTcpFlags() {
+		o.DropBadTcpFlags = nil
+	}
+	if o.GetSynCookieMode() > startup.GetSynCookieMode() { // off < auto < on
+		o.SynCookieMode = nil
+	}
+	if o.Allowlist != nil {
+		o.Allowlist = &apiv1.CidrList{Cidrs: unionStrings(startup.GetAllowlist().GetCidrs(), o.Allowlist.GetCidrs())}
+	}
+	if o.Policy != nil {
+		o.Policy = relaxedPolicy(startup.GetPolicy(), o.Policy)
+	}
+}
+
+func unionStrings(a, b []string) []string {
+	out := slices.Concat(a, b)
+	slices.Sort(out)
+	return slices.Compact(out)
+}
+
+// relaxedPolicy keeps every monitor entry of either list, and only the block
+// entries both have.
+func relaxedPolicy(startup, o *apiv1.PolicyList) *apiv1.PolicyList {
+	const block = apiv1.PolicyAction_POLICY_ACTION_BLOCK
+	base, over := PolicyMap(startup), PolicyMap(o)
+	merged := map[string]apiv1.PolicyAction{}
+	for _, m := range []map[string]apiv1.PolicyAction{base, over} {
+		for cidr, action := range m {
+			if action != block || (base[cidr] == block && over[cidr] == block) {
+				merged[cidr] = action
+			}
+		}
+	}
+	out := &apiv1.PolicyList{}
+	for cidr, action := range merged {
+		out.Entries = append(out.Entries, &apiv1.PolicyEntry{Cidr: cidr, Action: action})
+	}
+	slices.SortFunc(out.Entries, func(a, b *apiv1.PolicyEntry) int { return cmp.Compare(a.Cidr, b.Cidr) })
+	return out
+}
+
+// PolicyMap indexes l by prefix.
+func PolicyMap(l *apiv1.PolicyList) map[string]apiv1.PolicyAction {
+	out := make(map[string]apiv1.PolicyAction, len(l.GetEntries()))
+	for _, e := range l.GetEntries() {
+		out[e.GetCidr()] = e.GetAction()
+	}
+	return out
+}
