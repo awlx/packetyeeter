@@ -37,6 +37,8 @@ func main() {
 		synCookieMax    = flag.Uint("scrub-syn-cookie-max-pps", 0, "Scrub mode: max SYN cookie challenges sent per second across all CPUs; unverified SYNs over it are dropped unanswered (0 = unlimited)")
 		synCookieTTL    = flag.Duration("scrub-syn-cookie-ttl", collector.DefaultSynCookieTTL, "Scrub mode: how long a source that answered a challenge stays verified")
 		handshakeLRU    = flag.String("scrub-handshake-lru", "auto", "Scrub mode: LRU lists of the handshake maps: auto (per-CPU, sized for the online CPUs; common when that needs over 1M entries), percpu or common")
+		handshakeSample = flag.Uint("scrub-handshake-sample", 1, "Scrub mode: track one in this many TCP handshakes and scale the reports up; a power of two up to 1024 (1 = all)")
+		fpSample        = flag.Uint("fingerprint-sample", 1, "Scrub mode: count one in this many packets in the fingerprints and scale the counts up; a power of two up to 1024 (1 = all)")
 		analyzerAddr    = flag.String("analyzer-addr", "127.0.0.1:9090", "Analyzer gRPC address")
 		analyzerTLSCA   = flag.String("analyzer-tls-ca", "", "PEM CA bundle that verifies the analyzer's certificate; enables TLS. Re-read on change")
 		analyzerTLSCert = flag.String("analyzer-tls-cert", "", "PEM client certificate for mTLS to the analyzer (requires -analyzer-tls-key and -analyzer-tls-ca). Re-read on change")
@@ -141,6 +143,9 @@ func main() {
 		SynCookieMaxPPS: uint32(min(*synCookieMax, math.MaxUint32)),
 
 		ScrubHandshakeLRU: hsLRU,
+
+		ScrubHandshakeSample: uint32(min(*handshakeSample, math.MaxUint32)),
+		FingerprintSample:    uint32(min(*fpSample, math.MaxUint32)),
 	}
 
 	coll, err := collector.New(cfg, logger)
