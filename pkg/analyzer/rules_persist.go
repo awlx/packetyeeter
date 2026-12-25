@@ -213,15 +213,18 @@ func (p *ruleStatePersister) load(store *ruleStore, now time.Time) (restored int
 }
 
 // persistRules saves the rule store if persistence is on. The rules are
-// already live when this runs, so a failed save is reported, not returned.
-func (a *Analyzer) persistRules() {
+// already live when this runs, so a failed save is reported, not treated as
+// a failed change.
+func (a *Analyzer) persistRules() (saveError string) {
 	if a.rulePersister == nil {
-		return
+		return ""
 	}
 	if err := a.rulePersister.save(&a.rules); err != nil {
 		metrics.RuleStateErrors.WithLabelValues("save").Inc()
-		logrus.WithError(err).Error("Failed to persist scrub rules; they will not survive an analyzer restart")
+		logrus.WithError(err).Error("Failed to persist scrub rules; an analyzer restart brings back the last saved ones")
+		return err.Error()
 	}
+	return ""
 }
 
 // restoreRules loads persisted rules before collectors connect, so the first

@@ -217,7 +217,7 @@ func settingsUpdateCmd(args []string, stdout, stderr io.Writer) int {
 			return exitCode(stderr, cmd, err)
 		}
 		stdout.Write(b)
-		return 0
+		return savedCode(stderr, cmd, resp.GetSaveError())
 	}
 	fmt.Fprintf(stdout, "Updated; %d scrub collector(s) were sent the settings. Overrides now:\n", resp.GetCollectors())
 	n := 0
@@ -229,7 +229,7 @@ func settingsUpdateCmd(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stdout, "  none")
 	}
 	fmt.Fprintln(stdout, "Run `yeetctl settings get` to see what each collector applied.")
-	return 0
+	return savedCode(stderr, cmd, resp.GetSaveError())
 }
 
 // client dials the analyzer and returns a context with the -timeout deadline;

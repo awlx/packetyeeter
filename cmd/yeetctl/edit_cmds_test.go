@@ -23,6 +23,7 @@ type editAnalyzer struct {
 	settings *apiv1.GetScrubSettingsResponse
 	rulesReq *apiv1.UpdateRulesRequest
 	setReq   *apiv1.UpdateScrubSettingsRequest
+	saveErr  string
 }
 
 func (f *editAnalyzer) ListRules(_ context.Context, req *apiv1.ListRulesRequest) (*apiv1.ListRulesResponse, error) {
@@ -38,7 +39,7 @@ func (f *editAnalyzer) UpdateRules(_ context.Context, req *apiv1.UpdateRulesRequ
 		return nil, status.Error(codes.NotFound, `no such rule: "ctl/nope"`)
 	}
 	f.rulesReq = req
-	return &apiv1.UpdateRulesResponse{Collectors: 2}, nil
+	return &apiv1.UpdateRulesResponse{Collectors: 2, SaveError: f.saveErr}, nil
 }
 
 func (f *editAnalyzer) GetScrubSettings(context.Context, *apiv1.GetScrubSettingsRequest) (*apiv1.GetScrubSettingsResponse, error) {
@@ -47,7 +48,7 @@ func (f *editAnalyzer) GetScrubSettings(context.Context, *apiv1.GetScrubSettings
 
 func (f *editAnalyzer) UpdateScrubSettings(_ context.Context, req *apiv1.UpdateScrubSettingsRequest) (*apiv1.UpdateScrubSettingsResponse, error) {
 	f.setReq = req
-	return &apiv1.UpdateScrubSettingsResponse{Overrides: req.GetSet(), Collectors: 2}, nil
+	return &apiv1.UpdateScrubSettingsResponse{Overrides: req.GetSet(), Collectors: 2, SaveError: f.saveErr}, nil
 }
 
 func settingsCLI(args []string, o, e *bytes.Buffer) int { return settingsCmd(args, o, e) }
@@ -195,5 +196,17 @@ func TestSettingsUpdate(t *testing.T) {
 	}
 	if f.setReq != nil {
 		t.Fatalf("invalid request sent: %v", f.setReq)
+	}
+}
+
+func TestEditsReportFailedSave(t *testing.T) {
+	serve(t, &editAnalyzer{saveErr: "disk full"})
+	code, out, errOut := run(settingsCLI, sub("update", "-clear", "policy")...)
+	if code != 1 || !strings.Contains(out, "Updated") || !strings.Contains(errOut, "disk full") {
+		t.Errorf("settings: exit %d, output %q, stderr %q", code, out, errOut)
+	}
+	code, out, errOut = run(rulesCLI, sub("remove", "-json", "-scope", "ctl", "a")...)
+	if code != 1 || !strings.Contains(out, "disk full") || !strings.Contains(errOut, "live") {
+		t.Errorf("rules: exit %d, output %q, stderr %q", code, out, errOut)
 	}
 }

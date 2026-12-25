@@ -130,12 +130,7 @@ func (e *settingsEngine) Apply(u *apiv1.ScrubSettingsUpdate) (changed bool, errs
 		fail("allowlist and policy", fmt.Errorf("not changed: together they would block the analyzer at %s", e.analyzer))
 		return !proto.Equal(before, cur), e.errs
 	}
-	if err := e.applyAllowlist(want.GetAllowlist().GetCidrs()); err != nil {
-		fail("allowlist", err)
-	}
-	if err := e.applyPolicy(scrubrules.PolicyMap(want.GetPolicy())); err != nil {
-		fail("policy", err)
-	}
+	e.applySources(want, fail)
 	return !proto.Equal(before, cur), e.errs
 }
 
@@ -188,31 +183,58 @@ func (e *settingsEngine) applySynCookies(want *apiv1.ScrubSettings) error {
 	return nil
 }
 
-func (e *settingsEngine) applyAllowlist(want []string) error {
-	cur := make(map[string]bool, len(want))
-	for _, c := range e.effective.GetAllowlist().GetCidrs() {
-		cur[c] = true
+// applySources changes the allowlist and policy. An allowlist entry may exempt
+// a source from a policy entry, so new exemptions come before the policy
+// changes and old ones go after them.
+func (e *settingsEngine) applySources(want *apiv1.ScrubSettings, fail func(string, error)) {
+	cur, target := prefixSet(e.effective.GetAllowlist()), prefixSet(want.GetAllowlist())
+	defer func() { e.effective.Allowlist = &apiv1.CidrList{Cidrs: sortedPrefixes(cur)} }()
+	add := func(n *net.IPNet, _ bool) error { return e.allow(n) }
+
+	full := addPrefixes(cur, target, add) != nil
+	if full {
+		// Most likely the map is full: make room first after all.
+		err := errors.Join(removePrefixes(cur, target, e.disallow), addPrefixes(cur, target, add))
+		if err != nil {
+			fail("allowlist", err)
+			fail("policy", errors.New("not changed, because the allowlist could not be"))
+			return
+		}
 	}
-	target := make(map[string]bool, len(want))
-	for _, c := range want {
-		target[c] = true
+	if err := e.applyPolicy(scrubrules.PolicyMap(want.GetPolicy())); err != nil {
+		fail("policy", err)
+		if !full {
+			fail("allowlist", errors.New("old entries kept, because the policy could not be changed"))
+		}
+		return
 	}
-	err := syncPrefixes(cur, target,
-		func(n *net.IPNet, _ bool) error { return e.allow(n) }, e.disallow)
-	e.effective.Allowlist = &apiv1.CidrList{Cidrs: sortedPrefixes(cur)}
-	return err
+	if err := removePrefixes(cur, target, e.disallow); err != nil {
+		fail("allowlist", err)
+	}
+}
+
+func prefixSet(l *apiv1.CidrList) map[string]bool {
+	out := make(map[string]bool, len(l.GetCidrs()))
+	for _, c := range l.GetCidrs() {
+		out[c] = true
+	}
+	return out
 }
 
 func (e *settingsEngine) applyPolicy(target map[string]apiv1.PolicyAction) error {
 	cur := scrubrules.PolicyMap(e.effective.GetPolicy())
-	err := syncPrefixes(cur, target,
-		func(n *net.IPNet, a apiv1.PolicyAction) error {
-			action := ebpf.PolicyBlock
-			if a == apiv1.PolicyAction_POLICY_ACTION_MONITOR {
-				action = ebpf.PolicyMonitor
-			}
-			return e.maps.AddPolicyRule(ebpf.PolicyRule{Net: n, Action: action})
-		}, e.maps.RemovePolicyRule)
+	add := func(n *net.IPNet, a apiv1.PolicyAction) error {
+		action := ebpf.PolicyBlock
+		if a == apiv1.PolicyAction_POLICY_ACTION_MONITOR {
+			action = ebpf.PolicyMonitor
+		}
+		return e.maps.AddPolicyRule(ebpf.PolicyRule{Net: n, Action: action})
+	}
+	addErr := addPrefixes(cur, target, add)
+	err := removePrefixes(cur, target, e.maps.RemovePolicyRule)
+	if addErr != nil { // entries that did not fit may do so now
+		err = errors.Join(err, addPrefixes(cur, target, add))
+	}
 	list := &apiv1.PolicyList{}
 	for _, c := range sortedPrefixes(cur) {
 		list.Entries = append(list.Entries, &apiv1.PolicyEntry{Cidr: c, Action: cur[c]})
@@ -248,30 +270,29 @@ func (e *settingsEngine) synCookieTTL() time.Duration {
 	return time.Duration(e.effective.GetSynCookieTtlSeconds()) * time.Second
 }
 
-// syncPrefixes turns the entries in cur into target, updating cur with each
-// change that succeeded. New entries go in before old ones are removed, so a
-// source in both is never without its entry; entries that do not fit are
-// tried again once the old ones are gone.
-func syncPrefixes[V comparable](cur, target map[string]V, add func(*net.IPNet, V) error, remove func(*net.IPNet) error) error {
-	put := func(cidr string) error {
-		n, err := parseIPNet(cidr)
-		if err == nil {
-			err = add(n, target[cidr])
-		}
-		if err == nil {
-			cur[cidr] = target[cidr]
-		}
-		return err
-	}
-	var retry []string
+// addPrefixes adds the entries of target that cur lacks or holds with another
+// value, updating cur with each one that succeeded.
+func addPrefixes[V comparable](cur, target map[string]V, add func(*net.IPNet, V) error) error {
+	var errs []error
 	for _, cidr := range sortedPrefixes(target) {
 		if v, ok := cur[cidr]; ok && v == target[cidr] {
 			continue
 		}
-		if put(cidr) != nil {
-			retry = append(retry, cidr)
+		n, err := parseIPNet(cidr)
+		if err == nil {
+			err = add(n, target[cidr])
 		}
+		if err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		cur[cidr] = target[cidr]
 	}
+	return firstError(errs)
+}
+
+// removePrefixes removes the entries of cur that target lacks.
+func removePrefixes[V any](cur, target map[string]V, remove func(*net.IPNet) error) error {
 	var errs []error
 	for _, cidr := range sortedPrefixes(cur) {
 		if _, ok := target[cidr]; ok {
@@ -287,13 +308,13 @@ func syncPrefixes[V comparable](cur, target map[string]V, add func(*net.IPNet, V
 		}
 		delete(cur, cidr)
 	}
-	for _, cidr := range retry {
-		if err := put(cidr); err != nil {
-			errs = append(errs, err)
-		}
-	}
+	return firstError(errs)
+}
+
+// firstError summarises errs: a full map fails for every entry, and one
+// example is enough.
+func firstError(errs []error) error {
 	if len(errs) > 1 {
-		// A full map fails for every entry; one example is enough.
 		return fmt.Errorf("%w (and %d more)", errs[0], len(errs)-1)
 	}
 	return errors.Join(errs...)

@@ -206,3 +206,17 @@ func TestUnreadableSettingsAreMovedAside(t *testing.T) {
 		t.Fatalf("after recovery udp limit = %d", got)
 	}
 }
+
+func TestFailedSaveIsReturned(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "gone")
+	a := persistingAnalyzer(t, dir)
+	a.restoreSettings()
+	resp := updateSettings(t, a, &apiv1.ScrubSettings{UdpPpsPerSource: proto.Uint32(7)})
+	if resp.GetSaveError() == "" || resp.GetOverrides().GetUdpPpsPerSource() != 7 {
+		t.Errorf("settings response = %v, want the change and a save error", resp)
+	}
+	rules, err := a.UpdateRules(context.Background(), &apiv1.UpdateRulesRequest{Scope: "a", Upsert: []*apiv1.Rule{dropRule("x")}})
+	if err != nil || rules.GetSaveError() == "" {
+		t.Errorf("rules response = %v, %v, want a save error", rules, err)
+	}
+}
