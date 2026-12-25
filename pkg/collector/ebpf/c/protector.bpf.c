@@ -398,6 +398,10 @@ static __always_inline __u32 hash_v6(__u32 h, struct in6_addr *a) {
     return hash_mix(h, a->in6_u.u6_addr32[3]);
 }
 
+// Random per load, so a sender cannot work out which of its addresses and
+// ports share a rate_gate slot or are sampled.
+volatile const __u32 scrub_hash_seed = 0;
+
 // Scrub mode only: admission to the per-source rate maps. A flood from random
 // sources would insert into (and, once full, evict from) an LRU on every
 // packet, for sources that each send a packet or two. Sources therefore count
@@ -430,7 +434,7 @@ static __always_inline int rate_gate_admits(__u32 hash, __u32 limit, __u64 now) 
     __u32 quiet = limit >> 3;
     if (quiet > RATE_GATE_MAX)
         quiet = RATE_GATE_MAX;
-    __u32 idx = hash >> (32 - RATE_GATE_BITS);
+    __u32 idx = hash_mix(hash, scrub_hash_seed) >> (32 - RATE_GATE_BITS);
     struct rate_gate_slot *slot = bpf_map_lookup_elem(&rate_gate, &idx);
     if (!slot)
         return 1;
@@ -1052,7 +1056,7 @@ static __always_inline int check_blocked_v6(struct xdp_md *ctx, struct in6_addr 
 
 static __always_inline int check_l4_v4(struct xdp_md *ctx, struct iphdr *ip, void *data_end,
                                        __u32 saddr, __u64 now, int is_monitor, const int scrub) {
-    __u32 hash = scrub ? hash_mix(ip->protocol, saddr) : 0;
+    __u32 hash = scrub ? hash_mix(scrub_hash_seed ^ ip->protocol, saddr) : 0;
     if (ip->protocol == IPPROTO_ICMP) {
         __u32 limit = config_limit(CONFIG_KEY_ICMP_LIMIT, DEFAULT_ICMP_LIMIT);
         __u8 first_trip = 0;
@@ -1123,7 +1127,7 @@ static __always_inline int check_l4_v6(struct xdp_md *ctx, __u8 l4_proto, void *
     __u32 hash = 0;
     // Fragments of a UDP packet share the hash of whole ones.
     if (scrub)
-        hash = hash_v6(l4_proto == IPPROTO_ICMPV6 ? IPPROTO_ICMPV6 : IPPROTO_UDP, saddr);
+        hash = hash_v6(scrub_hash_seed ^ (l4_proto == IPPROTO_ICMPV6 ? IPPROTO_ICMPV6 : IPPROTO_UDP), saddr);
     if (l4_proto == IPPROTO_ICMPV6) {
         __u32 limit = config_limit(CONFIG_KEY_ICMP_LIMIT, DEFAULT_ICMP_LIMIT); // Shared threshold
         __u8 first_trip = 0;
@@ -1341,11 +1345,10 @@ int xdp_filter(struct xdp_md *ctx) {
 #define SCRUB_EMPTY_RULES_V4      (1 << 6)
 #define SCRUB_EMPTY_RULES_V6      (1 << 7)
 
-// Set by the loader; both are 2^n - 1, and 0 (the default) samples nothing.
+// Set by the loader: 2^n - 1 to sample one in 2^n, 0 (the default) for all.
 // Handshakes are picked by a seeded 4-tuple hash, so a SYN and its ACK agree
 // on every CPU and a sender cannot tell which of its tuples are tracked.
 volatile const __u32 scrub_hs_sample_mask = 0;
-volatile const __u32 scrub_hs_sample_seed = 0;
 volatile const __u32 scrub_fp_sample_mask = 0;
 
 struct scrub_counter {
@@ -1582,7 +1585,7 @@ static __always_inline void scrub_hs_prepare_v4(struct scrub_hs *hs, struct iphd
     if (!tcp)
         return;
     if (scrub_hs_sample_mask &&
-        !scrub_hs_sampled(hash_mix(hash_mix(scrub_hs_sample_seed, ip->saddr), ip->daddr), tcp))
+        !scrub_hs_sampled(hash_mix(hash_mix(scrub_hash_seed, ip->saddr), ip->daddr), tcp))
         return;
     hs->op = scrub_hs_op(tcp);
     hs->now = now;
@@ -1598,7 +1601,7 @@ static __always_inline void scrub_hs_prepare_v6(struct scrub_hs *hs, struct ipv6
     if ((void *)(tcp + 1) > data_end)
         return;
     if (scrub_hs_sample_mask &&
-        !scrub_hs_sampled(hash_v6(hash_v6(scrub_hs_sample_seed, &ip6->saddr), &ip6->daddr), tcp))
+        !scrub_hs_sampled(hash_v6(hash_v6(scrub_hash_seed, &ip6->saddr), &ip6->daddr), tcp))
         return;
     hs->op = scrub_hs_op(tcp);
     hs->now = now;

@@ -670,7 +670,14 @@ a fixed 8 MiB table, which keeps floods from random sources out of the LRU
 maps. The limit itself counts from there, so a new source may get that many
 packets more through in its first second, and a flood signal for it misses
 them (a one-second burst must exceed 1000 pps by as much to be reported). It is
-never limited earlier than before. The maps hold 1M sources each in scrub mode instead of 3M.
+never limited earlier than before. The maps hold 1M sources each in scrub mode
+instead of 3M.
+
+`xdp_scrub` skips the allowlist, `-policy`, block list and rule tables while
+they are empty. The collector handles this for everything added through it.
+Entries written straight into an empty map with `bpftool` only take effect at
+the next check, up to a minute later. To make them count at once, also
+run `bpftool map update id <config_map id> key 13 0 0 0 value 0 0 0 0`.
 
 Labs on veth pairs: the veth receiving redirected frames needs GRO enabled
 (`ethtool -K <peer> gro on`) on its peer, and locally generated test traffic

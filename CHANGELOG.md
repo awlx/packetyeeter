@@ -7,14 +7,14 @@ version, IPv4, 4 vCPU cloud VM without a NIC (`scripts/scrub_regress.sh`):
 
 | Traffic | before | after |
 | --- | --- | --- |
-| UDP flood, random sources | 1140 ns | 499 ns |
-| SYN flood, random sources | 1169 ns | 962 ns |
+| UDP flood, random sources | 1028 ns | 441 ns |
+| SYN flood, random sources | 1053 ns | 662 ns |
 | SYN flood, `-scrub-handshake-sample 16` | – | about 410 ns |
 | SYN flood, also `-fingerprint-sample 16` | – | about 240 ns |
-| Clean UDP / TCP | 342 / 362 ns | 272 / 231 ns |
-| 32 rules, port does not match | 462 ns | 252 ns |
-| 32 rules, only the source does not match | 672 ns | 742 ns |
-| Blocked source, 32 rules | 632 ns | 72 ns |
+| Clean UDP / TCP | 310 / 310 ns | 229 / 210 ns |
+| 32 rules, port does not match | 420 ns | 220 ns |
+| 32 rules, only the source does not match | 650 ns | 710 ns |
+| Blocked source, 32 rules | 600 ns | 79 ns |
 
 - A source enters the UDP/ICMP rate maps only once it sends over an eighth of
   the limit (at most 64 packets) in about a second. A new source may get that
