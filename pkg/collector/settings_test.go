@@ -132,8 +132,9 @@ func TestSettingsApplyAndRevert(t *testing.T) {
 		t.Fatalf("changed=%v errs=%v", changed, errs)
 	}
 	wantCalls(t, f, "udp 500", "icmp 50", "frag 1", "flags false", "slow 0", "cookies on oos 10000 0 10m0s",
-		"+allow 192.0.2.0/24", "-allow 10.0.0.0/8",
-		"+policy 2001:db8::/32=block", "+policy 203.0.113.0/24=monitor")
+		"+allow 192.0.2.0/24",
+		"+policy 2001:db8::/32=block", "+policy 203.0.113.0/24=monitor",
+		"-allow 10.0.0.0/8")
 	if n, failed := e.overrideCounts(); n != 8 || failed != 0 {
 		t.Errorf("overrideCounts = %d, %d, want 8, 0", n, failed)
 	}
@@ -149,8 +150,9 @@ func TestSettingsApplyAndRevert(t *testing.T) {
 		t.Fatalf("revert: changed=%v errs=%v", changed, errs)
 	}
 	wantCalls(t, f, "udp 2500", "icmp 100", "frag 0", "flags true", "slow 100000", "cookies auto oos 10000 0 10m0s",
-		"+allow 10.0.0.0/8", "-allow 192.0.2.0/24",
-		"+policy 203.0.113.0/24=block", "-policy 2001:db8::/32")
+		"+allow 10.0.0.0/8",
+		"+policy 203.0.113.0/24=block", "-policy 2001:db8::/32",
+		"-allow 192.0.2.0/24")
 	if eff, _ := e.snapshot(); !proto.Equal(eff, e.startup) {
 		t.Errorf("effective after revert = %v, want startup", eff)
 	}
@@ -312,5 +314,35 @@ func TestSettingsKeepAnalyzerReachable(t *testing.T) {
 	e.setAnalyzer(&net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
 	if _, errs := applyOverrides(e, block("0.0.0.0/0")); errs != nil {
 		t.Fatalf("local analyzer: errs = %v", errs)
+	}
+}
+
+// A source must keep its exemption for as long as a policy entry blocks it.
+func TestSettingsKeepExemptionsUntilPolicyIsGone(t *testing.T) {
+	over := &apiv1.ScrubSettings{
+		Allowlist: &apiv1.CidrList{Cidrs: []string{"10.0.0.0/8", "192.0.2.10/32"}},
+		Policy: &apiv1.PolicyList{Entries: []*apiv1.PolicyEntry{
+			{Cidr: "0.0.0.0/0", Action: apiv1.PolicyAction_POLICY_ACTION_BLOCK},
+		}},
+	}
+	e, f := testSettings(t)
+	if _, errs := applyOverrides(e, over); errs != nil {
+		t.Fatal(errs)
+	}
+	f.log = nil
+	f.fail = map[string]error{"-policy 0.0.0.0/0": errors.New("boom")}
+	if _, errs := e.Apply(nil); len(errs) != 2 || !f.prefixes["allow192.0.2.10/32"] {
+		t.Fatalf("failed removal: errs = %v, prefixes = %v", errs, f.prefixes)
+	}
+	f.fail, f.log = nil, nil
+	if _, errs := e.Apply(nil); errs != nil {
+		t.Fatal(errs)
+	}
+	wantCalls(t, f, "-policy 0.0.0.0/0", "-allow 192.0.2.10/32")
+
+	// Without its exemption, a new block must not go in.
+	f.fail = map[string]error{"+allow 192.0.2.10/32": errors.New("boom")}
+	if _, errs := applyOverrides(e, over); len(errs) != 2 || f.prefixes["policy0.0.0.0/0"] {
+		t.Fatalf("failed exemption: errs = %v, prefixes = %v", errs, f.prefixes)
 	}
 }

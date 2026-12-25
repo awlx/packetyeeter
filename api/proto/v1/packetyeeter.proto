@@ -336,6 +336,9 @@ message UpdateRulesRequest {
 
 message UpdateRulesResponse {
   uint32 collectors = 1; // scrub collectors that were sent the resulting rules
+  // The change is live but could not be saved in -rule-state-dir: a restarted
+  // analyzer goes back to the last saved rules.
+  string save_error = 2;
 }
 
 // ScrubSettings are the built-in filters of scrub collectors, normally set by
@@ -435,6 +438,7 @@ message UpdateScrubSettingsRequest {
 message UpdateScrubSettingsResponse {
   ScrubSettings overrides = 1; // after the update
   uint32 collectors = 2;       // scrub collectors that were sent them
+  string save_error = 3;       // as in UpdateRulesResponse
 }
 
 // RuleSetDelta is applied atomically: either every change takes effect or

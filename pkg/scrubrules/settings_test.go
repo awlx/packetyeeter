@@ -3,6 +3,7 @@ package scrubrules
 import (
 	"fmt"
 	"net/netip"
+	"slices"
 	"strings"
 	"testing"
 
@@ -168,5 +169,39 @@ func TestBlocksSource(t *testing.T) {
 		if got := BlocksSource(s, netip.MustParseAddr(addr)); got != want {
 			t.Errorf("BlocksSource(%s) = %v, want %v", addr, got, want)
 		}
+	}
+}
+
+func TestRelaxedPolicyComparesCoverage(t *testing.T) {
+	for name, tc := range map[string]struct{ startup, override, want *apiv1.PolicyList }{
+		"wider override":     {policy("10.1.0.0/16", block), policy("10.0.0.0/8", block), policy("10.1.0.0/16", block)},
+		"narrower override":  {policy("10.0.0.0/8", block), policy("10.1.0.0/16", block), policy("10.1.0.0/16", block)},
+		"monitored inside":   {policy("10.0.0.0/8", block), policy("10.0.0.0/8", block, "10.1.0.0/16", monitor), policy("10.0.0.0/8", block, "10.1.0.0/16", monitor)},
+		"monitored by flags": {policy("10.0.0.0/8", monitor), policy("10.1.0.0/16", block), policy("10.0.0.0/8", monitor, "10.1.0.0/16", monitor)},
+		"disjoint":           {policy("10.0.0.0/8", block), policy("192.0.2.0/24", block), policy()},
+		"other family":       {policy("::/0", block), policy("0.0.0.0/0", block), policy()},
+	} {
+		if got := relaxedPolicy(tc.startup, tc.override); !proto.Equal(got, tc.want) {
+			t.Errorf("%s: got %v, want %v", name, got, tc.want)
+		}
+	}
+}
+
+// What the flags exempt must fit in the kernel maps next to a full override.
+func TestRelaxedListsFitTheMaps(t *testing.T) {
+	over := &apiv1.ScrubSettings{Allowlist: &apiv1.CidrList{}, Policy: &apiv1.PolicyList{}}
+	for i := range MaxPrefixes {
+		cidr := fmt.Sprintf("1.0.%d.%d/32", i/256, i%256)
+		over.Allowlist.Cidrs = append(over.Allowlist.Cidrs, cidr)
+		over.Policy.Entries = append(over.Policy.Entries, &apiv1.PolicyEntry{Cidr: cidr, Action: monitor})
+	}
+	over.Allowlist.Cidrs = append(over.Allowlist.Cidrs, "2001:db8::/32")
+	got := EffectiveSettings(startup(), over, true)
+	allow := got.GetAllowlist().GetCidrs()
+	if len(allow) != MaxPrefixes+1 || !slices.Contains(allow, "10.0.0.0/8") || !slices.Contains(allow, "2001:db8::/32") {
+		t.Errorf("%d allowlist entries, startup kept: %v", len(allow), slices.Contains(allow, "10.0.0.0/8"))
+	}
+	if p := PolicyMap(got.GetPolicy()); len(p) != MaxPrefixes || p["192.0.2.0/24"] != monitor {
+		t.Errorf("%d policy entries, startup entry %v", len(p), p["192.0.2.0/24"])
 	}
 }

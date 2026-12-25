@@ -216,38 +216,89 @@ func dropStricter(startup, o *apiv1.ScrubSettings) {
 		o.SynCookieStyle = nil
 	}
 	if o.Allowlist != nil {
-		o.Allowlist = &apiv1.CidrList{Cidrs: unionStrings(startup.GetAllowlist().GetCidrs(), o.Allowlist.GetCidrs())}
+		o.Allowlist = &apiv1.CidrList{Cidrs: mergePrefixes(startup.GetAllowlist().GetCidrs(), o.Allowlist.GetCidrs())}
 	}
 	if o.Policy != nil {
 		o.Policy = relaxedPolicy(startup.GetPolicy(), o.Policy)
 	}
 }
 
-func unionStrings(a, b []string) []string {
-	out := slices.Concat(a, b)
+// mergePrefixes returns the prefixes of both lists, sorted. Where a family has
+// more than MaxPrefixes, it leaves out some that are only in b.
+func mergePrefixes(a, b []string) []string {
+	var out []string
+	var v4, v6 int
+	seen := map[string]bool{}
+	for _, cidr := range slices.Concat(a, b) {
+		n := &v4
+		if strings.Contains(cidr, ":") {
+			n = &v6
+		}
+		if seen[cidr] || *n == MaxPrefixes {
+			continue
+		}
+		seen[cidr] = true
+		*n++
+		out = append(out, cidr)
+	}
 	slices.Sort(out)
-	return slices.Compact(out)
+	return out
 }
 
-// relaxedPolicy keeps every monitor entry of either list, and only the block
-// entries both have.
+// relaxedPolicy blocks only what both lists block and monitors what either
+// monitors. It compares the action each list takes for a prefix, which may
+// come from a wider entry.
 func relaxedPolicy(startup, o *apiv1.PolicyList) *apiv1.PolicyList {
-	const block = apiv1.PolicyAction_POLICY_ACTION_BLOCK
-	base, over := PolicyMap(startup), PolicyMap(o)
-	merged := map[string]apiv1.PolicyAction{}
-	for _, m := range []map[string]apiv1.PolicyAction{base, over} {
-		for cidr, action := range m {
-			if action != block || (base[cidr] == block && over[cidr] == block) {
-				merged[cidr] = action
+	const (
+		block   = apiv1.PolicyAction_POLICY_ACTION_BLOCK
+		monitor = apiv1.PolicyAction_POLICY_ACTION_MONITOR
+	)
+	keep := map[string]apiv1.PolicyAction{}
+	base, over := parsePolicy(startup), parsePolicy(o)
+	kept := func(l []prefixItem[apiv1.PolicyAction]) (cidrs []string) {
+		for _, e := range l {
+			a, b := policyAction(base, e.prefix), policyAction(over, e.prefix)
+			cidr := e.prefix.String()
+			switch {
+			case a == block && b == block:
+				keep[cidr] = block
+			case a == monitor || b == monitor:
+				keep[cidr] = monitor
+			default: // blocked by one list only
+				continue
 			}
+			cidrs = append(cidrs, cidr)
 		}
+		return cidrs
 	}
 	out := &apiv1.PolicyList{}
-	for cidr, action := range merged {
-		out.Entries = append(out.Entries, &apiv1.PolicyEntry{Cidr: cidr, Action: action})
+	for _, cidr := range mergePrefixes(kept(base), kept(over)) {
+		out.Entries = append(out.Entries, &apiv1.PolicyEntry{Cidr: cidr, Action: keep[cidr]})
 	}
-	slices.SortFunc(out.Entries, func(a, b *apiv1.PolicyEntry) int { return cmp.Compare(a.Cidr, b.Cidr) })
 	return out
+}
+
+// parsePolicy skips entries that are not prefixes; normalized ones all are.
+func parsePolicy(l *apiv1.PolicyList) []prefixItem[apiv1.PolicyAction] {
+	out := make([]prefixItem[apiv1.PolicyAction], 0, len(l.GetEntries()))
+	for _, e := range l.GetEntries() {
+		if p, err := netip.ParsePrefix(e.GetCidr()); err == nil {
+			out = append(out, prefixItem[apiv1.PolicyAction]{p, e.GetAction()})
+		}
+	}
+	return out
+}
+
+// policyAction returns the action l takes for all of p: that of its longest
+// entry containing p, or unspecified if there is none.
+func policyAction(l []prefixItem[apiv1.PolicyAction], p netip.Prefix) apiv1.PolicyAction {
+	bits, action := -1, apiv1.PolicyAction_POLICY_ACTION_UNSPECIFIED
+	for _, e := range l {
+		if b := e.prefix.Bits(); b <= p.Bits() && b > bits && e.prefix.Contains(p.Addr()) {
+			bits, action = b, e.item
+		}
+	}
+	return action
 }
 
 // PolicyMap indexes l by prefix.
@@ -267,11 +318,5 @@ func BlocksSource(s *apiv1.ScrubSettings, addr netip.Addr) bool {
 			return false
 		}
 	}
-	bits, blocked := -1, false
-	for _, e := range s.GetPolicy().GetEntries() {
-		if p, err := netip.ParsePrefix(e.GetCidr()); err == nil && p.Contains(addr) && p.Bits() > bits {
-			bits, blocked = p.Bits(), e.GetAction() == apiv1.PolicyAction_POLICY_ACTION_BLOCK
-		}
-	}
-	return blocked
+	return policyAction(parsePolicy(s.GetPolicy()), netip.PrefixFrom(addr, addr.BitLen())) == apiv1.PolicyAction_POLICY_ACTION_BLOCK
 }

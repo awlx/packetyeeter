@@ -195,7 +195,7 @@ func (a *Analyzer) PushRules(ctx context.Context, rs *apiv1.RuleSet) (*apiv1.Pus
 	if err := a.rules.replace(scope, wire, now); err != nil {
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
-	n := a.rulesChanged(ctx, logrus.Fields{"scope": scope, "rules": len(wire)}, "Rule set pushed")
+	n, _ := a.rulesChanged(ctx, logrus.Fields{"scope": scope, "rules": len(wire)}, "Rule set pushed")
 	return &apiv1.PushRulesAck{Collectors: n}, nil
 }
 
@@ -239,8 +239,8 @@ func (a *Analyzer) UpdateRules(ctx context.Context, req *apiv1.UpdateRulesReques
 		}
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
-	n := a.rulesChanged(ctx, logrus.Fields{"scope": scope, "upserted": len(upsert), "removed": len(remove)}, "Rules updated")
-	return &apiv1.UpdateRulesResponse{Collectors: n}, nil
+	n, saveError := a.rulesChanged(ctx, logrus.Fields{"scope": scope, "upserted": len(upsert), "removed": len(remove)}, "Rules updated")
+	return &apiv1.UpdateRulesResponse{Collectors: n, SaveError: saveError}, nil
 }
 
 func (a *Analyzer) checkRuleAPI() error {
@@ -272,10 +272,11 @@ func wireRules(scope string, rules []*apiv1.Rule, now time.Time) (map[string]*ap
 }
 
 // rulesChanged saves, publishes and distributes the rules after an accepted
-// change and returns how many scrub collectors were sent them.
-func (a *Analyzer) rulesChanged(ctx context.Context, fields logrus.Fields, msg string) uint32 {
-	a.persistRules()
-	return a.distribute(ctx, fields, msg)
+// change. It returns how many scrub collectors were sent them and why saving
+// failed, if it did.
+func (a *Analyzer) rulesChanged(ctx context.Context, fields logrus.Fields, msg string) (sent uint32, saveError string) {
+	saveError = a.persistRules()
+	return a.distribute(ctx, fields, msg), saveError
 }
 
 // distribute publishes the rules and settings to WatchDecisions, once per

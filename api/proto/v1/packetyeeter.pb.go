@@ -1850,8 +1850,11 @@ func (x *UpdateRulesRequest) GetRemove() []string {
 }
 
 type UpdateRulesResponse struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Collectors    uint32                 `protobuf:"varint,1,opt,name=collectors,proto3" json:"collectors,omitempty"` // scrub collectors that were sent the resulting rules
+	state      protoimpl.MessageState `protogen:"open.v1"`
+	Collectors uint32                 `protobuf:"varint,1,opt,name=collectors,proto3" json:"collectors,omitempty"` // scrub collectors that were sent the resulting rules
+	// The change is live but could not be saved in -rule-state-dir: a restarted
+	// analyzer goes back to the last saved rules.
+	SaveError     string `protobuf:"bytes,2,opt,name=save_error,json=saveError,proto3" json:"save_error,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1891,6 +1894,13 @@ func (x *UpdateRulesResponse) GetCollectors() uint32 {
 		return x.Collectors
 	}
 	return 0
+}
+
+func (x *UpdateRulesResponse) GetSaveError() string {
+	if x != nil {
+		return x.SaveError
+	}
+	return ""
 }
 
 // ScrubSettings are the built-in filters of scrub collectors, normally set by
@@ -2533,8 +2543,9 @@ func (x *UpdateScrubSettingsRequest) GetClear() []string {
 
 type UpdateScrubSettingsResponse struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
-	Overrides     *ScrubSettings         `protobuf:"bytes,1,opt,name=overrides,proto3" json:"overrides,omitempty"`    // after the update
-	Collectors    uint32                 `protobuf:"varint,2,opt,name=collectors,proto3" json:"collectors,omitempty"` // scrub collectors that were sent them
+	Overrides     *ScrubSettings         `protobuf:"bytes,1,opt,name=overrides,proto3" json:"overrides,omitempty"`                  // after the update
+	Collectors    uint32                 `protobuf:"varint,2,opt,name=collectors,proto3" json:"collectors,omitempty"`               // scrub collectors that were sent them
+	SaveError     string                 `protobuf:"bytes,3,opt,name=save_error,json=saveError,proto3" json:"save_error,omitempty"` // as in UpdateRulesResponse
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -2581,6 +2592,13 @@ func (x *UpdateScrubSettingsResponse) GetCollectors() uint32 {
 		return x.Collectors
 	}
 	return 0
+}
+
+func (x *UpdateScrubSettingsResponse) GetSaveError() string {
+	if x != nil {
+		return x.SaveError
+	}
+	return ""
 }
 
 // RuleSetDelta is applied atomically: either every change takes effect or
@@ -4105,11 +4123,13 @@ const file_v1_packetyeeter_proto_rawDesc = "" +
 	"\x12UpdateRulesRequest\x12\x14\n" +
 	"\x05scope\x18\x01 \x01(\tR\x05scope\x12-\n" +
 	"\x06upsert\x18\x02 \x03(\v2\x15.packetyeeter.v1.RuleR\x06upsert\x12\x16\n" +
-	"\x06remove\x18\x03 \x03(\tR\x06remove\"5\n" +
+	"\x06remove\x18\x03 \x03(\tR\x06remove\"T\n" +
 	"\x13UpdateRulesResponse\x12\x1e\n" +
 	"\n" +
 	"collectors\x18\x01 \x01(\rR\n" +
-	"collectors\"\xac\a\n" +
+	"collectors\x12\x1d\n" +
+	"\n" +
+	"save_error\x18\x02 \x01(\tR\tsaveError\"\xac\a\n" +
 	"\rScrubSettings\x120\n" +
 	"\x12udp_pps_per_source\x18\x01 \x01(\rH\x00R\x0fudpPpsPerSource\x88\x01\x01\x122\n" +
 	"\x13icmp_pps_per_source\x18\x02 \x01(\rH\x01R\x10icmpPpsPerSource\x88\x01\x01\x12Q\n" +
@@ -4170,12 +4190,14 @@ const file_v1_packetyeeter_proto_rawDesc = "" +
 	"reportedAt\"d\n" +
 	"\x1aUpdateScrubSettingsRequest\x120\n" +
 	"\x03set\x18\x01 \x01(\v2\x1e.packetyeeter.v1.ScrubSettingsR\x03set\x12\x14\n" +
-	"\x05clear\x18\x02 \x03(\tR\x05clear\"{\n" +
+	"\x05clear\x18\x02 \x03(\tR\x05clear\"\x9a\x01\n" +
 	"\x1bUpdateScrubSettingsResponse\x12<\n" +
 	"\toverrides\x18\x01 \x01(\v2\x1e.packetyeeter.v1.ScrubSettingsR\toverrides\x12\x1e\n" +
 	"\n" +
 	"collectors\x18\x02 \x01(\rR\n" +
-	"collectors\"o\n" +
+	"collectors\x12\x1d\n" +
+	"\n" +
+	"save_error\x18\x03 \x01(\tR\tsaveError\"o\n" +
 	"\fRuleSetDelta\x12-\n" +
 	"\x06upsert\x18\x01 \x03(\v2\x15.packetyeeter.v1.RuleR\x06upsert\x12\x16\n" +
 	"\x06remove\x18\x02 \x03(\tR\x06remove\x12\x18\n" +

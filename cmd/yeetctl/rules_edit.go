@@ -121,12 +121,21 @@ func rulesUpdateCmd(verb string, args []string, stdout, stderr io.Writer) int {
 			return exitCode(stderr, cmd, err)
 		}
 		stdout.Write(b)
-		return 0
+		return savedCode(stderr, cmd, resp.GetSaveError())
 	}
 	what := "Removed " + strings.Join(req.GetRemove(), ", ") + " from"
 	if verb == "upsert" {
 		what = "Upserted " + describeRules(req.GetUpsert()) + " in"
 	}
 	fmt.Fprintf(stdout, "%s scope %q; %d scrub collector(s) were sent the result\n", what, req.GetScope(), resp.GetCollectors())
-	return 0
+	return savedCode(stderr, cmd, resp.GetSaveError())
+}
+
+// savedCode returns the exit code of an accepted change: 1, with an
+// explanation, if the analyzer could not save it.
+func savedCode(stderr io.Writer, cmd, saveError string) int {
+	if saveError == "" {
+		return 0
+	}
+	return exitCode(stderr, cmd, fmt.Errorf("the change is live, but the analyzer could not save it and will undo it when it restarts: %q", saveError))
 }

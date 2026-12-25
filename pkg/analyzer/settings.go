@@ -153,9 +153,9 @@ func (a *Analyzer) UpdateScrubSettings(ctx context.Context, req *apiv1.UpdateScr
 	if err != nil {
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
-	a.persistSettings()
+	saveError := a.persistSettings()
 	n := a.distribute(ctx, logrus.Fields{"overrides": next.String()}, "Scrub settings updated")
-	return &apiv1.UpdateScrubSettingsResponse{Overrides: next, Collectors: n}, nil
+	return &apiv1.UpdateScrubSettingsResponse{Overrides: next, Collectors: n, SaveError: saveError}, nil
 }
 
 type persistedSettings struct {
@@ -204,16 +204,17 @@ func (p *settingsPersister) load(store *settingsStore, now time.Time) error {
 	return err
 }
 
-// persistSettings, like persistRules, reports a failed save instead of
-// returning it: the settings are already live.
-func (a *Analyzer) persistSettings() {
+// persistSettings saves the overrides like persistRules saves the rules.
+func (a *Analyzer) persistSettings() (saveError string) {
 	if a.settingsPersister == nil {
-		return
+		return ""
 	}
 	if err := a.settingsPersister.save(&a.settings); err != nil {
 		metrics.RuleStateErrors.WithLabelValues("save").Inc()
-		logrus.WithError(err).Error("Failed to persist scrub settings; they will not survive an analyzer restart")
+		logrus.WithError(err).Error("Failed to persist scrub settings; an analyzer restart brings back the last saved ones")
+		return err.Error()
 	}
+	return ""
 }
 
 // restoreSettings runs after restoreRules, which warns if -rule-state-dir is

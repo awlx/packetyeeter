@@ -802,12 +802,20 @@ nothing changes until a client sets something:
   and starts from its flags after a restart.
 - With `-rule-state-dir` they are saved in `scrub-settings.json` next to the
   rules, with the same handling of unreadable files. Without it, an analyzer
-  restart returns every collector to its flags.
+  restart returns every collector to its flags. If saving fails, the change is
+  live but a restart brings back the last saved state; `save_error` in the
+  response of `UpdateScrubSettings` and `UpdateRules` says so, and `yeetctl`
+  exits 1.
 - While the analyzer is not enforcing (`-dry-run` or the kill switch), a
   collector applies an override only as far as it filters less than its flags:
   a higher limit, a check turned off, an added allowlist or monitor entry, a
   removed policy block. The kill switch does not turn off what the flags turned
   on.
+- Every stream that announces itself as a scrub collector is sent the
+  overrides, like the rules, whether or not its certificate is in
+  `-control-client-names` or `-scrub-client-names`. An overridden allowlist
+  tells which source addresses pass unfiltered, so give certificates only to
+  hosts that may know it.
 - Each scrub collector reports its startup and effective settings, what it
   could not apply, its active rules and whether it runs with `-dry-run`.
   `GetScrubSettings` returns the last report per collector; one of an older
