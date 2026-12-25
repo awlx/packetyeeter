@@ -286,6 +286,24 @@ func TestScrubBlockAndRulePrecedence(t *testing.T) {
 	}
 }
 
+// Entries another process writes, e.g. with bpftool, count from the next check.
+func TestScrubEmptyFlagSeesForeignEntries(t *testing.T) {
+	src, dst := net.IPv4(198, 51, 100, 30), net.IPv4(198, 51, 100, 10)
+	p, m := loadScrub(t, pyebpf.LoaderConfig{})
+	if err := m.MarkEmptyTables(); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.BlockedIPs.Put(v4Key(src), uint64(1)); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.MarkEmptyTables(); err != nil {
+		t.Fatal(err)
+	}
+	if v := runProg(t, p, vIPv4(17, src, dst, vUDP()), 1); v != xdpDrop {
+		t.Errorf("verdict %d, want XDP_DROP", v)
+	}
+}
+
 func ruleMatchTotal(t *testing.T, m *pyebpf.Maps) uint64 {
 	t.Helper()
 	matches, err := m.RuleMatches()

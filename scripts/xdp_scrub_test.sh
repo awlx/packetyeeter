@@ -223,6 +223,8 @@ pol4=$(metric packetyeeter_policy_blocked_packets_total 'family="ipv4"')
 http_ok --interface "$POLICY4" "http://$DST4:8080/" && bad "policy-blocked source got through" || pass "policy-blocked source dropped"
 increased "$pol4" "$(metric packetyeeter_policy_blocked_packets_total 'family="ipv4"')" \
   && pass "policy_blocked_packets{ipv4} counted" || bad "policy_blocked_packets{ipv4} did not increase"
+# The collector had flagged the table as empty, which xdp_scrub then skips.
+bpftool map update id "$(scrub_map_id config_map)" key 13 0 0 0 value 0 0 0 0
 bpftool map update id "$(scrub_map_id blocked_ips)" key ${BLOCKED4//./ } value 0 0 0 0 0 0 0 0
 http_ok --interface "$BLOCKED4" "http://$DST4:8080/" && bad "blocked_ips source got through" || pass "blocked_ips source dropped"
 increased "$drop4" "$(metric packetyeeter_scrub_packets_total 'family="ipv4",verdict="drop"')" \
