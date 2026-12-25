@@ -280,3 +280,37 @@ func TestScrubStatusReportsOutcome(t *testing.T) {
 		t.Errorf("status after recovery = %v", st)
 	}
 }
+
+func TestSettingsKeepAnalyzerReachable(t *testing.T) {
+	block := func(cidr string) *apiv1.ScrubSettings {
+		return &apiv1.ScrubSettings{UdpPpsPerSource: proto.Uint32(7), Policy: &apiv1.PolicyList{Entries: []*apiv1.PolicyEntry{
+			{Cidr: cidr, Action: apiv1.PolicyAction_POLICY_ACTION_BLOCK},
+		}}}
+	}
+	e, f := testSettings(t)
+	e.setAnalyzer(&net.TCPAddr{IP: net.ParseIP("192.0.2.10"), Port: 9090}) // 16-byte form
+	if _, errs := applyOverrides(e, block("0.0.0.0/0")); len(errs) != 1 || !strings.Contains(errs[0], "192.0.2.10") {
+		t.Fatalf("errs = %v, want the analyzer's address", errs)
+	}
+	wantCalls(t, f, "udp 7") // the rest applies; allowlist and policy stay
+
+	// Exempting the analyzer makes the same policy safe.
+	over := block("0.0.0.0/0")
+	over.Allowlist = &apiv1.CidrList{Cidrs: []string{"192.0.2.10/32"}}
+	if _, errs := applyOverrides(e, over); errs != nil {
+		t.Fatalf("errs = %v", errs)
+	}
+	// Dropping only the exemption would cut it off again.
+	if _, errs := applyOverrides(e, block("0.0.0.0/0")); len(errs) != 1 || !f.prefixes["allow192.0.2.10/32"] {
+		t.Fatalf("errs = %v, prefixes = %v", errs, f.prefixes)
+	}
+	if _, errs := e.Apply(nil); errs != nil || f.prefixes["policy0.0.0.0/0"] {
+		t.Fatalf("clearing: errs = %v, prefixes = %v", errs, f.prefixes)
+	}
+
+	e, _ = testSettings(t)
+	e.setAnalyzer(&net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if _, errs := applyOverrides(e, block("0.0.0.0/0")); errs != nil {
+		t.Fatalf("local analyzer: errs = %v", errs)
+	}
+}

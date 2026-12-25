@@ -728,7 +728,8 @@ again. With `-rule-state-dir DIR` the analyzer writes every accepted change to
 `DIR/scrub-rules.json` (mode 0600, written atomically) and restores the
 unexpired rules on start, before collectors connect. Restored rules are
 checked like pushed ones; invalid or expired entries are skipped. A file that
-cannot be read as rule state is renamed to `scrub-rules.json.corrupt-<time>`
+cannot be opened or read as rule state is renamed to
+`scrub-rules.json.corrupt-<time>`
 and the analyzer starts without rules. Failures are logged and counted in
 `packetyeeter_rule_state_errors_total{op}`. The file is as sensitive as the
 rule API itself: keep the directory writable by the analyzer only.
@@ -814,6 +815,14 @@ nothing changes until a client sets something:
 - `packetyeeter_scrub_settings_overridden` and
   `packetyeeter_scrub_settings_failed` on the collectors count overrides in
   force and settings that failed.
+
+`policy` also applies to traffic for the node itself. A `BLOCK` entry that
+covers a management host, SSH client or BGP peer locks it out unless the
+allowlist exempts it, so check both lists first. Collectors protect only the
+analyzer: if the allowlist and policy together would block the address they
+are connected to, they keep the current two lists and report an error. Behind a
+load balancer or DNS name with several addresses, allowlist all of them. If a
+node is cut off anyway, restarting the collector returns it to its flags.
 
 Stricter values can drop legitimate traffic: large resolvers, NAT gateways and
 VPN concentrators exceed low per-source limits. Try them on a scrub collector

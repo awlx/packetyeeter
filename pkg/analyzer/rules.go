@@ -224,11 +224,13 @@ func (a *Analyzer) UpdateRules(ctx context.Context, req *apiv1.UpdateRulesReques
 		return nil, status.Error(codes.InvalidArgument, "nothing to change: upsert and remove are both empty")
 	}
 	remove := make([]string, 0, len(req.GetRemove()))
+	seen := make(map[string]bool, len(req.GetRemove()))
 	for _, id := range req.GetRemove() {
 		w := scope + ruleScopeSep + id
-		if _, both := upsert[w]; both || slices.Contains(remove, w) {
+		if _, both := upsert[w]; both || seen[w] {
 			return nil, status.Errorf(codes.InvalidArgument, "rule %q appears twice", id)
 		}
+		seen[w] = true
 		remove = append(remove, w)
 	}
 	if err := a.rules.update(scope, upsert, remove, now); err != nil {

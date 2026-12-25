@@ -2,6 +2,7 @@ package scrubrules
 
 import (
 	"fmt"
+	"net/netip"
 	"strings"
 	"testing"
 
@@ -113,6 +114,7 @@ func TestEffectiveSettings(t *testing.T) {
 		DropBadTcpFlags:     proto.Bool(true),
 		SlowPathPps:         proto.Uint32(10),
 		SynCookieMode:       apiv1.SynCookieMode_SYN_COOKIE_MODE_ON.Enum(),
+		SynCookieStyle:      apiv1.SynCookieStyle_SYN_COOKIE_STYLE_RESET.Enum(),
 		SynCookieSynPps:     proto.Uint32(10),
 		SynCookieMaxPps:     proto.Uint32(10),
 		SynCookieTtlSeconds: proto.Uint32(10),
@@ -134,7 +136,6 @@ func TestEffectiveSettings(t *testing.T) {
 
 	assertSettings(t, EffectiveSettings(startup(), nil, false), startup())
 	want := proto.Clone(stricter).(*apiv1.ScrubSettings)
-	want.SynCookieStyle = startup().SynCookieStyle
 	assertSettings(t, EffectiveSettings(startup(), stricter, false), want)
 
 	// Not enforcing: nothing stricter than the startup flags is left, and
@@ -153,5 +154,19 @@ func TestEffectiveSettings(t *testing.T) {
 	base.SlowPathPps = proto.Uint32(0)
 	if got := EffectiveSettings(base, &apiv1.ScrubSettings{SlowPathPps: proto.Uint32(1 << 30)}, true).GetSlowPathPps(); got != 0 {
 		t.Errorf("slow path cap %d applied over unlimited while relaxing", got)
+	}
+}
+
+func TestBlocksSource(t *testing.T) {
+	s := &apiv1.ScrubSettings{
+		Allowlist: &apiv1.CidrList{Cidrs: []string{"192.0.2.1/32"}},
+		Policy:    policy("192.0.2.0/24", block, "192.0.2.128/25", monitor, "::/0", block),
+	}
+	for addr, want := range map[string]bool{
+		"192.0.2.1": false, "192.0.2.2": true, "192.0.2.200": false, "198.51.100.1": false, "2001:db8::1": true,
+	} {
+		if got := BlocksSource(s, netip.MustParseAddr(addr)); got != want {
+			t.Errorf("BlocksSource(%s) = %v, want %v", addr, got, want)
+		}
 	}
 }

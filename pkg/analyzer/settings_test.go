@@ -110,6 +110,9 @@ func TestGetSettingsReportsCollectorStatus(t *testing.T) {
 	report(id, cs, &apiv1.ScrubStatus{Node: "n1", ActiveRulesIpv4: 3})
 	report(id, cs, &apiv1.ScrubStatus{Node: strings.Repeat("x", maxScrubStatusBytes+1)})
 	report(id, cs, nil)
+	report(id, cs, &apiv1.ScrubStatus{SettingErrors: make([]string, maxScrubStatusErrors+1)})
+	report(id, cs, &apiv1.ScrubStatus{Effective: &apiv1.ScrubSettings{Allowlist: &apiv1.CidrList{Cidrs: []string{"\x1b[2J"}}}})
+	report(id, cs, &apiv1.ScrubStatus{Startup: &apiv1.ScrubSettings{Policy: &apiv1.PolicyList{Entries: []*apiv1.PolicyEntry{{}}}}})
 
 	resp, err := a.GetScrubSettings(context.Background(), nil)
 	if err != nil {
@@ -184,5 +187,22 @@ func TestCorruptSettingsAreMovedAside(t *testing.T) {
 				t.Fatalf("after recovery udp limit = %d", got)
 			}
 		})
+	}
+}
+
+// A file that cannot be read must not be overwritten by the next change.
+func TestUnreadableSettingsAreMovedAside(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, settingsStateFile)
+	if err := os.Mkdir(path, 0o700); err != nil { // fails to read, even as root
+		t.Fatal(err)
+	}
+	a := persistingSettings(t, dir)
+	if aside, _ := filepath.Glob(path + ".corrupt-*"); len(aside) != 1 {
+		t.Fatalf("unreadable file not kept: %v", aside)
+	}
+	updateSettings(t, a, &apiv1.ScrubSettings{UdpPpsPerSource: proto.Uint32(7)})
+	if got := persistingSettings(t, dir).settings.get().GetUdpPpsPerSource(); got != 7 {
+		t.Fatalf("after recovery udp limit = %d", got)
 	}
 }

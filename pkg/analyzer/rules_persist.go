@@ -116,24 +116,14 @@ func writeStateFile(path string, data []byte) error {
 }
 
 // readStateFile passes the content of path to decode; found is false if there
-// is no such file. A file that is too large or that decode refuses is moved
-// aside so the next save does not overwrite the evidence.
+// is no such file. A file that cannot be read, is too large or that decode
+// refuses is moved aside so the next save does not overwrite it.
 func readStateFile(path string, maxBytes int64, now time.Time, decode func([]byte) error) (found bool, err error) {
-	f, err := os.Open(path)
+	data, err := readLimited(path, maxBytes)
 	if errors.Is(err, os.ErrNotExist) {
 		return false, nil
 	}
-	if err != nil {
-		return false, fmt.Errorf("open state file: %w", err)
-	}
-	data, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
-	f.Close()
-	if err != nil {
-		return false, fmt.Errorf("read state file: %w", err)
-	}
-	if int64(len(data)) > maxBytes {
-		err = fmt.Errorf("%s is larger than %d bytes", path, maxBytes)
-	} else {
+	if err == nil {
 		err = decode(data)
 	}
 	if err == nil {
@@ -144,6 +134,22 @@ func readStateFile(path string, maxBytes int64, now time.Time, decode func([]byt
 		return false, fmt.Errorf("%w (moving it aside failed: %v)", err, rerr)
 	}
 	return false, fmt.Errorf("%w; moved to %s", err, aside)
+}
+
+func readLimited(path string, maxBytes int64) ([]byte, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, fmt.Errorf("open state file: %w", err)
+	}
+	defer f.Close()
+	data, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
+	if err != nil {
+		return nil, fmt.Errorf("read state file: %w", err)
+	}
+	if int64(len(data)) > maxBytes {
+		return nil, fmt.Errorf("%s is larger than %d bytes", path, maxBytes)
+	}
+	return data, nil
 }
 
 // load restores rules into store. Expired or invalid rules are skipped and

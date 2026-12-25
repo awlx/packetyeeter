@@ -30,6 +30,7 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/keepalive"
+	"google.golang.org/grpc/peer"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
@@ -796,6 +797,9 @@ func (c *Collector) receiveCommands() {
 			return // Return to trigger reconnect
 		}
 
+		if p, ok := peer.FromContext(stream.Context()); ok && c.settings != nil {
+			c.settings.setAnalyzer(p.Addr)
+		}
 		c.executeCommand(cmd)
 	}
 }
