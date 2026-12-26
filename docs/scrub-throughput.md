@@ -61,7 +61,7 @@ Node set-up:
    `packetyeeter-collector -mode scrub -i <outside> -inside-if <inside> -analyzer-addr <analyzer>`.
 5. The per-source UDP limit (2500 pps) drops single-source UDP streams, so
    vary the source address over a large range in every profile. Do not
-   allowlist the generator instead: allowlisted sources skip rule matching.
+   allowlist the generator instead: allowlisted sources skip the per-source checks.
 
 ### TRex (stateless)
 

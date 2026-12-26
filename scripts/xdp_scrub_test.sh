@@ -246,6 +246,11 @@ out=$(src ping -c1 -W1 -t1 "$DST4" 2>&1 || true)
 grep -qi "exceeded" <<<"$out" && pass "TTL 1 answered with time exceeded" || bad "no ICMP time exceeded: $out"
 increased "$ttl" "$(metric packetyeeter_scrub_ttl_expired_total)" && pass "ttl_expired counted" || bad "ttl_expired did not increase"
 
+opts=$(metric packetyeeter_scrub_slow_path_total 'reason="ip_options"')
+src ping -c1 -W1 -R "$DST4" >/dev/null 2>&1 && pass "ping with IPv4 options forwarded" || bad "ping with IPv4 options failed"
+increased "$opts" "$(metric packetyeeter_scrub_slow_path_total 'reason="ip_options"')" \
+  && pass "slow_path{ip_options} counted" || bad "slow_path{ip_options} did not increase"
+
 neigh=$(metric packetyeeter_scrub_slow_path_total 'reason="no_neigh"')
 scr ip neigh flush dev in0
 http_ok "http://$DST4:8080/" && http_ok "http://$DST4:8080/" && pass "traffic recovers after neighbour flush" || bad "no recovery after neighbour flush"

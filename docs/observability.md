@@ -389,7 +389,8 @@ time:
   kernel path: `no_neigh`, `ttl`, `mtu`, `fib_fail`, `egress_other` (route out
   of a port other than the inside port), `vlan`, `malformed` (monitor mode
   only), `not_fwded` (the kernel will not forward it: forwarding is disabled on
-  the outside port, or the destination is a local address not yet synced). A
+  the outside port, or the destination is a local address not yet synced),
+  `ip_options` (IPv4 header with options). A
   steady `no_neigh` or `egress_other` rate means traffic is not being forwarded
   in XDP; a steady `not_fwded` rate means transit traffic is being blackholed,
   usually because IPv6 forwarding is off. Packets are counted here even when
@@ -415,7 +416,8 @@ time:
   goes on from the previous loss.
 - `packetyeeter_scrub_rule_matches_total{action}` (counter): packets matching a
   runtime rule, by its action (`drop`, `rate_limit`, `pass`). Rate-limited
-  packets count whether or not they were over the rate. Rule drops (and, in
+  packets count whether or not they were over the rate, and also when the
+  allowlist exempts them from it. Rule drops (and, in
   monitor mode, would-be drops) are also logged as incidents with reason
   `rule_match`, sampled like all incidents.
 - `packetyeeter_scrub_rules_active{family}` (gauge): rules installed, `ipv4`
@@ -486,9 +488,10 @@ the policy check, when they are:
   VLAN frames fail-closed; scrub mode counts both as malformed);
 - truncated before the end of the fixed IPv4/IPv6 header (host mode passes
   them), or in scrub mode have a bad IP version or IPv4 IHL (malformed);
+- in scrub mode, from an impossible source such as `127.0.0.1` (malformed);
 - in scrub mode, addressed to a multicast, broadcast, or IPv6 link-local
-  destination, or IPv6 neighbour discovery (ICMPv6 133-137) to one of the
-  node's own addresses;
+  destination, or IPv6 neighbour discovery (ICMPv6 133-137 with hop limit 255)
+  to one of the node's own addresses;
 - in scrub mode, matched first by a scrub PASS or DROP rule.
 
 Bytes cover the linear part of each frame, so multi-buffer (jumbo) frames are

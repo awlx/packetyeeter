@@ -239,7 +239,7 @@ The collector is intentionally less restricted because it loads eBPF, attaches X
   enabling enforcement.
 - Collector `-udp-frag-mode` defaults to `rate` (rate-limit fragmented UDP / IPv6
   fragments instead of hard-dropping them). Use `drop` only when restoring the
-  legacy unconditional drop is intentional.
+  legacy unconditional drop is intentional. See [Fragments](#fragments).
 - Treat UDP reflection campaign labels as observability metadata. The analyzer can distinguish common vectors such as DNS, NTP, SSDP, CLDAP, Memcached, and QUIC Initial only when existing signal metadata carries useful port or protocol hints; ambiguous UDP campaigns remain labeled `udp_flood`.
 - Treat adaptive campaign baselines as rollout context, not enforcement. During analyzer startup or a new service/vector mix, `baseline_enough_samples=false` means the EWMA is still warming up; compare `baseline_current_rate`, `baseline_rate`, and `baseline_multiplier` only after enough samples have accumulated for that service key.
 - The adaptive baseline caps how fast it can rise per observation (`MaxGrowthPerObservation`, default 1.5x) to resist slow-ramp attacks that try to normalize themselves into the baseline; if legitimate traffic grows unusually fast, the baseline may lag for a few observation cycles before catching up. See `docs/observability.md` for details and tuning guidance.
@@ -384,6 +384,31 @@ curl -sS http://127.0.0.1:9092/api/enforcement
   detect-only, possibly for days. `packetyeeter_enforcement_suppressed_commands_total`
   shows how much enforcement is being withheld.
 
+## Fragments
+
+Both modes check fragments like this (`-udp-frag-mode rate`, the default):
+
+| Packet | Handling |
+|---|---|
+| First fragment, or IPv6 atomic fragment | Same checks as an unfragmented packet: rules, rate limits, bad TCP flags, SYN cookies |
+| Later fragment | Counts against the source's ICMP or UDP limit by protocol; ports and TCP flags are unknown, so rules on them do not match |
+| Later IPv6 fragment whose Next Header is an extension header | Counts against the UDP limit, since its protocol is unknown |
+| TCP fragment that splits the 20-byte TCP header | Dropped (`malformed`) |
+| IPv6 first fragment without all headers up to TCP or UDP, or two Fragment headers | Dropped (`malformed`) |
+
+Dropping a first fragment is enough to stop the packet: the receiver cannot
+reassemble it. `-udp-frag-mode drop` also drops every IPv6 fragment and every
+fragmented IPv4 UDP packet.
+
+Real senders do not split the TCP header, so the `malformed` drops should only
+hit attacks. To check a node before enforcing, run it with `-dry-run` and watch
+`packetyeeter_kernel_incidents_total{reason="malformed"}` and the logged sources.
+Sources that send large fragmented pings over IPv6 can now reach the ICMP limit
+(100 packets per second and source).
+Exempt a source with the allowlist (on scrub nodes `DROP` rules still apply to
+it), or on scrub nodes a destination's TCP fragments over IPv4 with a `PASS`
+rule for protocol 6 and `fragment: true`.
+
 ## Scrub mode
 
 `-mode scrub` turns a Linux server into an inline scrubber. Edge routers send
@@ -425,8 +450,8 @@ Routing:
   loops back to the edge; `packetyeeter_scrub_ttl_expired_total` rising is the
   symptom.
 - Multicast and link-local destinations, ARP and IPv6 neighbour discovery
-  always reach the local stack unchecked, so routing protocols and neighbour
-  resolution keep working.
+  (ICMPv6 133-137 with hop limit 255) always reach the local stack unchecked, so
+  routing protocols and neighbour resolution keep working.
 - Unicast traffic to the node's own addresses (BGP and management addresses,
   VIPs on `lo`, port addresses) is checked against `blocked_ips` and `-policy`
   (honouring the allowlist and monitor mode) and otherwise passed to the local
@@ -466,9 +491,9 @@ Readiness and failure:
   unscrubbed traffic: the node fails open, never blackholes.
 
 Slow-path limit: packets that need the kernel (TTL <= 1, oversize with DF,
-destinations without a neighbour entry, routes out of other ports, forwarding
-disabled) are capped at `-scrub-slow-path-pps` (default 100000, 0 = unlimited)
-across all CPUs, so floods aimed at the slow path cannot exhaust the kernel or
+destinations without a neighbour entry, routes out of other ports, IPv4
+options, forwarding disabled) are capped at `-scrub-slow-path-pps` (default
+100000, 0 = unlimited) across all CPUs, so floods aimed at the slow path cannot exhaust the kernel or
 its neighbour table (a random-destination flood into a connected IPv6 /64).
 The budget is split evenly over CPUs, so traffic concentrated on one RX queue
 hits its share sooner. The tradeoff: while the cap is reached, legitimate
@@ -672,6 +697,27 @@ Throughput: measure on the target hardware before relying on a node; see
 [docs/scrub-throughput.md](scrub-throughput.md) for the procedure and the veth
 reference numbers (`make bench-scrub-veth`).
 
+### Packets scrub mode refuses
+
+Forwarding in XDP skips the kernel's own checks, so `xdp_scrub` makes these
+itself, for traffic it would forward:
+
+| Packet | Handling |
+|---|---|
+| Source in `0.0.0.0/8`, `127.0.0.0/8` or `224.0.0.0/4`, or `255.255.255.255` | Dropped (`malformed`) |
+| Source `::`, `::1`, in `ff00::/8` or in `::ffff:0:0/96` | Dropped (`malformed`) |
+| Source equal to the destination | Dropped (`malformed`) |
+| IPv4 header longer than the frame | Dropped (`malformed`), also when sent to the node itself |
+| IPv4 options | Filtered as usual, then forwarded by the kernel |
+
+The allowlist, `PASS` rules and `monitor` policies do not exempt a packet from
+the drops. With `-dry-run` a packet with such a source is logged and forwarded.
+To check a node first, run it that way and watch
+`packetyeeter_kernel_incidents_total{reason="malformed"}` and the logged sources.
+
+The kernel decides what to do with source-routing options: set
+`net.ipv4.conf.all.accept_source_route=0` on scrub nodes to drop them.
+
 ### Runtime rules
 
 A controller pushes rules with the analyzer's `PushRules(RuleSet)` RPC, which
@@ -732,12 +778,50 @@ value`), fragment state and up to 8 source prefixes, and then:
 - `PASS` forwards it without the per-source checks (blocked IPs, `-policy`,
   rate limits, bad TCP flags).
 
-Rules run after the allowlist and before the per-source checks; the first
-matching rule by `priority` (lower first, ties by `id`) decides, whatever the
-prefix lengths. `-dry-run` counts and logs rule drops but forwards. A
-per-source `-policy` `monitor` entry does not exempt a source from rules; the
-allowlist does. Traffic to the node's own, multicast and link-local addresses
+Rules run before the per-source checks; the first matching rule by `priority`
+(lower first, ties by `id`) decides, whatever the prefix lengths. `-dry-run`
+counts and logs rule drops but forwards. A per-source `-policy` `monitor` entry
+does not exempt a source from rules. Traffic to the node's own, multicast and link-local addresses
 is never matched against rules.
+
+#### Rules and the allowlist
+
+`DROP` rules also apply to allowlisted sources: a scrub node cannot tell an
+allowlisted source from someone faking its address. The allowlist still skips
+`RATE_LIMIT` rules and all per-source checks. If a `RATE_LIMIT` rule is the
+first match, it decides as usual, so the packet is forwarded and later rules are
+not consulted.
+
+A broad `DROP` rule, such as one for all UDP to a destination, can therefore hit
+your own monitoring, resolvers or peers. Narrow the rule, or put a `PASS` rule with a lower
+`priority` value in front, with `src_prefixes` set to those sources and as few
+protocols and ports as they need. Later fragments carry no ports, so sources
+that send fragmented packets, such as resolvers with large answers, need a
+second `PASS` rule for the same protocol with `fragment: true` and no ports.
+Whoever fakes one of these addresses gets
+through that `PASS` rule too, so also drop outside traffic that claims your own
+prefixes at the edge routers.
+
+Some packets hide their ports or protocol: fragments that split the TCP header,
+IPv6 header chains that cannot be followed, and later IPv6 fragments whose
+protocol sits behind more extension headers. From an allowlisted source these
+are dropped if their visible fields match a `DROP` rule. Other later fragments
+carry no ports or flags, so as for any source a `DROP` rule on those does not
+match them. Dropping the first fragment stops the packet, but not the bandwidth
+of the rest, and the per-source limits do not apply to allowlisted sources: add
+a `DROP` rule with `fragment: true` and no ports if that matters.
+
+Before upgrading a node with an allowlist, review the active `DROP` rules. Rules
+only reach nodes while the analyzer enforces, so to see what they would hit run
+the collector, not the analyzer, with `-dry-run` and watch
+`packetyeeter_kernel_incidents_total{reason="rule_match"}` and the logged
+sources. The log shows one source per reason and interval, so an allowlisted
+source can be missing from it.
+
+`pkt_len` compares the larger of the length in the IP header and what the frame
+holds, so a sender cannot pass a length rule by declaring a smaller packet.
+Frames of the Ethernet minimum size may be padded, so there the declared length
+counts.
 
 Limits: 4096 rules per address family, 8 port ranges per direction, 8 source
 prefixes, and 32 rules covering any one destination. A delta that breaks a
@@ -812,7 +896,8 @@ limit bucket (TTL / 32), source /24 (IPv4) or /48 (IPv6), and whether it was
 dropped. Traffic to the node's own, multicast and link-local addresses, and
 frames that cannot be parsed, are not counted. `dropped` is the filtering
 verdict: in `-dry-run` nothing is dropped, and slow-path packets over
-`-scrub-slow-path-pps` count as not dropped. Bytes are IP total lengths.
+`-scrub-slow-path-pps` count as not dropped. Lengths are
+matched and summed as for `pkt_len` in [Runtime rules](#runtime-rules).
 
 Every `-fingerprint-interval` (default `10s`) the collector switches XDP to a
 second map, reads and clears the first, and sends the busiest
