@@ -122,6 +122,13 @@ e2e-scrub-test: proto bpf
 bench-scrub-veth: proto bpf
 	sudo -E ./scripts/xdp_scrub_bench.sh
 
+# Run every xdp_scrub test (TestScrub*) on the running kernel, without network
+# interfaces. Requires root and Linux 6.0+. The tests that need forwarding skip
+# here and run in scrub-regress.
+.PHONY: e2e-scrub-kernel-test
+e2e-scrub-kernel-test: bpf
+	sudo -E env "PATH=$$PATH" $(GO) test -tags e2e_ebpf -count=1 -run '^TestScrub' -v ./pkg/collector
+
 # Compare xdp_scrub with SCRUB_REGRESS_BASE: same verdicts, not much slower.
 # Requires root, Linux 6.0+ and iproute2; see docs/scrub-throughput.md.
 SCRUB_REGRESS_BASE ?= origin/main
