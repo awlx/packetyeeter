@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"math"
 	"math/rand"
+	"net"
 	"net/netip"
 	"slices"
 	"testing"
@@ -360,5 +361,70 @@ func TestScrubRuleMatcher(t *testing.T) {
 		if c != "no sources" && nearMisses[c] == 0 {
 			t.Errorf("no packet reached the source check of a rule with %s and missed", c)
 		}
+	}
+}
+
+// Each packet must reach its own protocol's rule among several on the same
+// destination. The rule summaries hold a protocol number, not a bitmask, and a
+// summary that rejects too much would hide the rule behind it.
+func TestScrubProtocolRulesOnOneDestination(t *testing.T) {
+	src4, dst4 := net.IPv4(198, 51, 100, 30), net.IPv4(198, 51, 100, 10)
+	src6, dst6 := net.ParseIP("2001:db8::30"), net.ParseIP("2001:db8::10")
+	sctp := make([]byte, 12)
+	for _, fam := range []struct {
+		name, dst string
+		icmp      uint32
+		packets   map[string][]byte
+	}{
+		{"v4", "198.51.100.10/32", 1, map[string][]byte{
+			"tcp":  vIPv4(6, src4, dst4, vTCP(4000, tcpACK)),
+			"udp":  vIPv4(17, src4, dst4, vUDP()),
+			"icmp": vIPv4(1, src4, dst4, vICMP(false)),
+			"sctp": vIPv4(132, src4, dst4, sctp),
+			"gre":  vIPv4(47, src4, dst4, sctp),
+		}},
+		{"v6", "2001:db8::10/128", 58, map[string][]byte{
+			"tcp":  vIPv6(6, src6, dst6, vTCP(4000, tcpACK)),
+			"udp":  vIPv6(17, src6, dst6, vUDP()),
+			"icmp": vIPv6(58, src6, dst6, vICMP(true)),
+			"sctp": vIPv6(132, src6, dst6, sctp),
+			"gre":  vIPv6(47, src6, dst6, sctp),
+		}},
+	} {
+		t.Run(fam.name, func(t *testing.T) {
+			p, m := loadScrub(t, ebpf.LoaderConfig{})
+			e := newRuleEngine(m)
+			protos := map[string][]uint32{"tcp": {6}, "udp": {17}, "icmp": {fam.icmp}, "sctp": {132}, "tcp+udp": {6, 17}}
+			for _, tc := range []struct {
+				drop    []string // protocols with a DROP rule, by priority
+				dropped []string
+			}{
+				{[]string{"tcp"}, []string{"tcp"}},
+				{[]string{"udp"}, []string{"udp"}},
+				{[]string{"tcp", "udp"}, []string{"tcp", "udp"}},
+				{[]string{"udp", "tcp"}, []string{"tcp", "udp"}},
+				{[]string{"sctp", "icmp", "udp"}, []string{"sctp", "icmp", "udp"}},
+				{[]string{"icmp", "tcp+udp"}, []string{"icmp", "tcp", "udp"}},
+			} {
+				var rules []*apiv1.Rule
+				for i, name := range tc.drop {
+					rules = append(rules, &apiv1.Rule{Id: name, Priority: uint32(i), DstPrefix: fam.dst, Protocols: protos[name],
+						Action: apiv1.RuleAction_RULE_ACTION_DROP, ExpiresAt: timestamppb.New(time.Now().Add(time.Hour))})
+				}
+				if _, err := e.Apply(&apiv1.RuleSetDelta{Replace: true, Upsert: rules}, time.Now()); err != nil {
+					t.Fatal(err)
+				}
+				for name, pkt := range fam.packets {
+					before := ruleMatchTotal(t, m)
+					want := slices.Contains(tc.dropped, name)
+					if v := runProg(t, p, pkt, 1); (v == xdpDrop) != want {
+						t.Errorf("rules %v, %s packet: verdict %d, want dropped=%v", tc.drop, name, v, want)
+					}
+					if got := ruleMatchTotal(t, m) - before; (got == 1) != want {
+						t.Errorf("rules %v, %s packet: %d rule matches, want matched=%v", tc.drop, name, got, want)
+					}
+				}
+			}
+		})
 	}
 }
