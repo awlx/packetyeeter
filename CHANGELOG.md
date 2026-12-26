@@ -35,6 +35,9 @@ Upgrade scrub nodes. Host mode is not affected.
 - ICMPv6 types 133-137 to the node's own addresses skipped the block list and
   `-policy` whatever their hop limit. Only packets with hop limit 255, which
   all real neighbour discovery has, still do.
+- `-scrub-syn-cookies` now loads on kernels such as Linux 6.2, 6.5 and 6.8.
+  The program needed more stack than their verifier allows, so the collector
+  failed to start.
 
 **Stricter by default.** See [Packets scrub mode
 refuses](docs/operations.md#packets-scrub-mode-refuses) for checking a node in
