@@ -99,8 +99,11 @@ type Config struct {
 	WatchMaxSubscribers          int      // Max concurrent WatchDecisions subscribers (default 16)
 	WatchBufferSize              int      // Per-subscriber decision buffer, drop-oldest (default 10000)
 	EnableRuleAPI                bool     // Accept PushRules; off because the gRPC listener is unauthenticated without mTLS
-	RuleStateDir                 string   // Persist pushed rules here across restarts; empty disables
-	Sustained                    sustained.Config
+	// InsecureRuleAPI serves the RPCs of checkRuleAccess without
+	// ControlClientNames, to every client that can connect. For labs.
+	InsecureRuleAPI bool
+	RuleStateDir    string // Persist pushed rules here across restarts; empty disables
+	Sustained       sustained.Config
 
 	// TLS on the gRPC listener; zero value is plaintext.
 	TLS grpctls.ServerConfig
@@ -352,6 +355,8 @@ type Analyzer struct {
 	listener     net.Listener
 	grpcCreds    credentials.TransportCredentials // nil = plaintext
 	controlAuthz *grpctls.MethodAuthorizer
+	statusMu     sync.Mutex // serialises storeScrubStatus
+	statusLog    logBudget
 
 	// Metrics server
 	metricsServer *http.Server
@@ -377,6 +382,9 @@ type collectorStream struct {
 	role atomic.Value // string, from the collector's role signal
 	// status is the last SIGNAL_SCRUB_STATUS, nil before the first.
 	status atomic.Pointer[scrubStatusReport]
+	// statusProblems are the errors last reported, so that only changes are
+	// logged. Only the stream's receive goroutine uses it.
+	statusProblems string
 
 	// certTrusted is set once at registration: the verified client
 	// certificate matched -scrub-client-names.
@@ -470,6 +478,9 @@ func New(cfg Config) (*Analyzer, error) {
 	}
 	if len(cfg.ScrubClientNames) > 0 && !cfg.TLS.MutualTLS() {
 		return nil, errors.New("-scrub-client-names requires -tls-client-ca (names come from verified client certificates)")
+	}
+	if cfg.InsecureRuleAPI && !cfg.EnableRuleAPI {
+		return nil, errors.New("-insecure-rule-api requires -enable-rule-api")
 	}
 	if cfg.ScrubBroadcastRequiresTrustedEvidence && len(cfg.ScrubClientNames) == 0 {
 		return nil, errors.New("-scrub-broadcast-requires-trusted-evidence requires -scrub-client-names (it gates Broadcast to trusted scrub collectors)")
@@ -829,6 +840,7 @@ func (a *Analyzer) Start() error {
 	a.restoreRules()
 	a.restoreSettings()
 	if a.Config.EnableRuleAPI {
+		a.logRuleAPIAccess()
 		a.wg.Add(1)
 		go a.runRuleResync()
 	}

@@ -346,3 +346,40 @@ func TestSettingsKeepExemptionsUntilPolicyIsGone(t *testing.T) {
 		t.Fatalf("failed exemption: errs = %v, prefixes = %v", errs, f.prefixes)
 	}
 }
+
+func TestSettingsAfterIncompleteStartup(t *testing.T) {
+	e, f := testSettings(t, func(c *Config) { c.AllowlistCIDRs = "10.0.0.0/8,192.0.2.0/24" })
+	f.capacity = 2 // full: 192.0.2.0/24 did not fit at start-up
+	e.recheckStartup(true, true)
+	eff, errs := e.snapshot()
+	if got := eff.GetAllowlist().GetCidrs(); !reflect.DeepEqual(got, []string{"10.0.0.0/8"}) || len(errs) != 1 {
+		t.Fatalf("effective allowlist = %v, errs = %v", got, errs)
+	}
+	if !proto.Equal(eff.GetPolicy(), e.startup.GetPolicy()) {
+		t.Errorf("effective policy = %v", eff.GetPolicy())
+	}
+	// Once there is room, the next command completes the list.
+	f.capacity = 0
+	if _, errs := e.Apply(nil); errs != nil || !f.prefixes["allow192.0.2.0/24"] {
+		t.Errorf("errs = %v, prefixes = %v", errs, f.prefixes)
+	}
+}
+
+func TestAnalyzerAddressIsNotBlocked(t *testing.T) {
+	c := scrubTestCollector(t)
+	e, _ := testSettings(t)
+	c.settings = e
+	e.setAnalyzer(&net.TCPAddr{IP: net.IPv4(198, 51, 100, 7)})
+	for ip, want := range map[string]bool{"198.51.100.7": true, "198.51.100.8": false, "::1": false} {
+		if got := e.isAnalyzer(net.ParseIP(ip)); got != want {
+			t.Errorf("isAnalyzer(%s) = %v", ip, got)
+		}
+	}
+	// Reaching the maps, which are not loaded here, would log an error.
+	var out strings.Builder
+	c.Logger.SetOutput(&out)
+	c.executeCommand(&apiv1.Command{Type: apiv1.CommandType_COMMAND_BLOCK_IP, Ip: net.ParseIP("198.51.100.7").To4()})
+	if !strings.Contains(out.String(), "Ignoring a block") {
+		t.Errorf("log = %q", out.String())
+	}
+}

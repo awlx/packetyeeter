@@ -422,23 +422,33 @@ message GetScrubSettingsResponse {
   ScrubSettings overrides = 1;
   bool enforcing = 2; // false: collectors only apply overrides that filter less
   repeated ScrubCollector collectors = 3;
+  map<string, google.protobuf.Timestamp> expires_at = 4; // by override name; missing: no expiry
 }
 
 message ScrubCollector {
   string id = 1; // the analyzer's id for the collector stream
   ScrubStatus status = 2; // unset: nothing reported yet, or an older collector
   google.protobuf.Timestamp reported_at = 3;
+  // The stream's certificate is on -scrub-client-names. If that list is set,
+  // other streams get no rules or settings and their reports are ignored.
+  bool trusted = 4;
 }
 
 message UpdateScrubSettingsRequest {
   ScrubSettings set = 1;     // fields to override; the others are left alone
   repeated string clear = 2; // ScrubSettings field names to stop overriding
+  // When the overrides in set end; unset: when cleared.
+  google.protobuf.Timestamp expires_at = 3;
+  // Accept allowlist and policy prefixes shorter than /8 (IPv4) or /16 (IPv6).
+  // They need expires_at too.
+  bool allow_broad_prefixes = 4;
 }
 
 message UpdateScrubSettingsResponse {
   ScrubSettings overrides = 1; // after the update
   uint32 collectors = 2;       // scrub collectors that were sent them
   string save_error = 3;       // as in UpdateRulesResponse
+  map<string, google.protobuf.Timestamp> expires_at = 4; // as in GetScrubSettingsResponse
 }
 
 // RuleSetDelta is applied atomically: either every change takes effect or

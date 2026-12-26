@@ -380,9 +380,11 @@ func (c *Collector) Start(ctx context.Context) error {
 	// Populate the kernel-space allowlist maps so XDP/TC can bypass
 	// allowlisted CIDRs directly, instead of relying solely on the
 	// userspace block-decision path.
+	allowlistIncomplete, policyIncomplete := false, false
 	if len(c.allowedNets) > 0 {
 		if err := c.Maps.SyncAllowlist(c.allowedNets); err != nil {
 			c.Logger.WithError(err).Warn("Failed to fully populate kernel-space allowlist maps")
+			allowlistIncomplete = true
 		}
 	}
 
@@ -391,6 +393,7 @@ func (c *Collector) Start(ctx context.Context) error {
 	if len(c.policyRules) > 0 {
 		if err := c.Maps.SetPolicies(c.policyRules); err != nil {
 			c.Logger.WithError(err).Warn("Failed to fully populate kernel-space policy engine maps")
+			policyIncomplete = true
 		} else {
 			c.Logger.WithField("count", len(c.policyRules)).Info("Kernel-space policy engine rules active")
 		}
@@ -443,6 +446,7 @@ func (c *Collector) Start(ctx context.Context) error {
 		c.readinessChecks = c.scrubReadinessChecks()
 		c.rules = newRuleEngine(c.Maps)
 		c.settings = newSettingsEngine(c.Maps, c.startupSettings(), c.synCookiesEnabled(), c.allowNet, c.disallowNet)
+		c.settings.recheckStartup(allowlistIncomplete, policyIncomplete)
 		c.Logger.WithFields(logrus.Fields{
 			"outside": c.Config.Interface,
 			"inside":  c.Config.InsideInterface,
@@ -815,6 +819,10 @@ func (c *Collector) executeCommand(cmd *apiv1.Command) {
 
 	switch cmd.Type {
 	case apiv1.CommandType_COMMAND_BLOCK_IP:
+		if c.settings != nil && c.settings.isAnalyzer(ip) {
+			logger.Warn("Ignoring a block of the analyzer's own address")
+			return
+		}
 		if err := c.Maps.BlockIP(ip, cmd.Reason, logrus.Fields{
 			"source":   cmd.Source,
 			"duration": cmd.DurationSeconds,

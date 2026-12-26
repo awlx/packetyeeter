@@ -2370,10 +2370,11 @@ func (*GetScrubSettingsRequest) Descriptor() ([]byte, []int) {
 }
 
 type GetScrubSettingsResponse struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Overrides     *ScrubSettings         `protobuf:"bytes,1,opt,name=overrides,proto3" json:"overrides,omitempty"`
-	Enforcing     bool                   `protobuf:"varint,2,opt,name=enforcing,proto3" json:"enforcing,omitempty"` // false: collectors only apply overrides that filter less
-	Collectors    []*ScrubCollector      `protobuf:"bytes,3,rep,name=collectors,proto3" json:"collectors,omitempty"`
+	state         protoimpl.MessageState            `protogen:"open.v1"`
+	Overrides     *ScrubSettings                    `protobuf:"bytes,1,opt,name=overrides,proto3" json:"overrides,omitempty"`
+	Enforcing     bool                              `protobuf:"varint,2,opt,name=enforcing,proto3" json:"enforcing,omitempty"` // false: collectors only apply overrides that filter less
+	Collectors    []*ScrubCollector                 `protobuf:"bytes,3,rep,name=collectors,proto3" json:"collectors,omitempty"`
+	ExpiresAt     map[string]*timestamppb.Timestamp `protobuf:"bytes,4,rep,name=expires_at,json=expiresAt,proto3" json:"expires_at,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"` // by override name; missing: no expiry
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -2429,11 +2430,21 @@ func (x *GetScrubSettingsResponse) GetCollectors() []*ScrubCollector {
 	return nil
 }
 
+func (x *GetScrubSettingsResponse) GetExpiresAt() map[string]*timestamppb.Timestamp {
+	if x != nil {
+		return x.ExpiresAt
+	}
+	return nil
+}
+
 type ScrubCollector struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Id            string                 `protobuf:"bytes,1,opt,name=id,proto3" json:"id,omitempty"`         // the analyzer's id for the collector stream
-	Status        *ScrubStatus           `protobuf:"bytes,2,opt,name=status,proto3" json:"status,omitempty"` // unset: nothing reported yet, or an older collector
-	ReportedAt    *timestamppb.Timestamp `protobuf:"bytes,3,opt,name=reported_at,json=reportedAt,proto3" json:"reported_at,omitempty"`
+	state      protoimpl.MessageState `protogen:"open.v1"`
+	Id         string                 `protobuf:"bytes,1,opt,name=id,proto3" json:"id,omitempty"`         // the analyzer's id for the collector stream
+	Status     *ScrubStatus           `protobuf:"bytes,2,opt,name=status,proto3" json:"status,omitempty"` // unset: nothing reported yet, or an older collector
+	ReportedAt *timestamppb.Timestamp `protobuf:"bytes,3,opt,name=reported_at,json=reportedAt,proto3" json:"reported_at,omitempty"`
+	// The stream's certificate is on -scrub-client-names. If that list is set,
+	// other streams get no rules or settings and their reports are ignored.
+	Trusted       bool `protobuf:"varint,4,opt,name=trusted,proto3" json:"trusted,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -2489,12 +2500,24 @@ func (x *ScrubCollector) GetReportedAt() *timestamppb.Timestamp {
 	return nil
 }
 
+func (x *ScrubCollector) GetTrusted() bool {
+	if x != nil {
+		return x.Trusted
+	}
+	return false
+}
+
 type UpdateScrubSettingsRequest struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Set           *ScrubSettings         `protobuf:"bytes,1,opt,name=set,proto3" json:"set,omitempty"`     // fields to override; the others are left alone
-	Clear         []string               `protobuf:"bytes,2,rep,name=clear,proto3" json:"clear,omitempty"` // ScrubSettings field names to stop overriding
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	state protoimpl.MessageState `protogen:"open.v1"`
+	Set   *ScrubSettings         `protobuf:"bytes,1,opt,name=set,proto3" json:"set,omitempty"`     // fields to override; the others are left alone
+	Clear []string               `protobuf:"bytes,2,rep,name=clear,proto3" json:"clear,omitempty"` // ScrubSettings field names to stop overriding
+	// When the overrides in set end; unset: when cleared.
+	ExpiresAt *timestamppb.Timestamp `protobuf:"bytes,3,opt,name=expires_at,json=expiresAt,proto3" json:"expires_at,omitempty"`
+	// Accept allowlist and policy prefixes shorter than /8 (IPv4) or /16 (IPv6).
+	// They need expires_at too.
+	AllowBroadPrefixes bool `protobuf:"varint,4,opt,name=allow_broad_prefixes,json=allowBroadPrefixes,proto3" json:"allow_broad_prefixes,omitempty"`
+	unknownFields      protoimpl.UnknownFields
+	sizeCache          protoimpl.SizeCache
 }
 
 func (x *UpdateScrubSettingsRequest) Reset() {
@@ -2541,11 +2564,26 @@ func (x *UpdateScrubSettingsRequest) GetClear() []string {
 	return nil
 }
 
+func (x *UpdateScrubSettingsRequest) GetExpiresAt() *timestamppb.Timestamp {
+	if x != nil {
+		return x.ExpiresAt
+	}
+	return nil
+}
+
+func (x *UpdateScrubSettingsRequest) GetAllowBroadPrefixes() bool {
+	if x != nil {
+		return x.AllowBroadPrefixes
+	}
+	return false
+}
+
 type UpdateScrubSettingsResponse struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Overrides     *ScrubSettings         `protobuf:"bytes,1,opt,name=overrides,proto3" json:"overrides,omitempty"`                  // after the update
-	Collectors    uint32                 `protobuf:"varint,2,opt,name=collectors,proto3" json:"collectors,omitempty"`               // scrub collectors that were sent them
-	SaveError     string                 `protobuf:"bytes,3,opt,name=save_error,json=saveError,proto3" json:"save_error,omitempty"` // as in UpdateRulesResponse
+	state         protoimpl.MessageState            `protogen:"open.v1"`
+	Overrides     *ScrubSettings                    `protobuf:"bytes,1,opt,name=overrides,proto3" json:"overrides,omitempty"`                                                                                            // after the update
+	Collectors    uint32                            `protobuf:"varint,2,opt,name=collectors,proto3" json:"collectors,omitempty"`                                                                                         // scrub collectors that were sent them
+	SaveError     string                            `protobuf:"bytes,3,opt,name=save_error,json=saveError,proto3" json:"save_error,omitempty"`                                                                           // as in UpdateRulesResponse
+	ExpiresAt     map[string]*timestamppb.Timestamp `protobuf:"bytes,4,rep,name=expires_at,json=expiresAt,proto3" json:"expires_at,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"` // as in GetScrubSettingsResponse
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -2599,6 +2637,13 @@ func (x *UpdateScrubSettingsResponse) GetSaveError() string {
 		return x.SaveError
 	}
 	return ""
+}
+
+func (x *UpdateScrubSettingsResponse) GetExpiresAt() map[string]*timestamppb.Timestamp {
+	if x != nil {
+		return x.ExpiresAt
+	}
+	return nil
 }
 
 // RuleSetDelta is applied atomically: either every change takes effect or
@@ -4176,28 +4221,42 @@ const file_v1_packetyeeter_proto_rawDesc = "" +
 	"\x11active_rules_ipv6\x18\a \x01(\rR\x0factiveRulesIpv6\x12\x1d\n" +
 	"\n" +
 	"rule_error\x18\b \x01(\tR\truleError\"\x19\n" +
-	"\x17GetScrubSettingsRequest\"\xb7\x01\n" +
+	"\x17GetScrubSettingsRequest\"\xea\x02\n" +
 	"\x18GetScrubSettingsResponse\x12<\n" +
 	"\toverrides\x18\x01 \x01(\v2\x1e.packetyeeter.v1.ScrubSettingsR\toverrides\x12\x1c\n" +
 	"\tenforcing\x18\x02 \x01(\bR\tenforcing\x12?\n" +
 	"\n" +
 	"collectors\x18\x03 \x03(\v2\x1f.packetyeeter.v1.ScrubCollectorR\n" +
-	"collectors\"\x93\x01\n" +
+	"collectors\x12W\n" +
+	"\n" +
+	"expires_at\x18\x04 \x03(\v28.packetyeeter.v1.GetScrubSettingsResponse.ExpiresAtEntryR\texpiresAt\x1aX\n" +
+	"\x0eExpiresAtEntry\x12\x10\n" +
+	"\x03key\x18\x01 \x01(\tR\x03key\x120\n" +
+	"\x05value\x18\x02 \x01(\v2\x1a.google.protobuf.TimestampR\x05value:\x028\x01\"\xad\x01\n" +
 	"\x0eScrubCollector\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\tR\x02id\x124\n" +
 	"\x06status\x18\x02 \x01(\v2\x1c.packetyeeter.v1.ScrubStatusR\x06status\x12;\n" +
 	"\vreported_at\x18\x03 \x01(\v2\x1a.google.protobuf.TimestampR\n" +
-	"reportedAt\"d\n" +
+	"reportedAt\x12\x18\n" +
+	"\atrusted\x18\x04 \x01(\bR\atrusted\"\xd1\x01\n" +
 	"\x1aUpdateScrubSettingsRequest\x120\n" +
 	"\x03set\x18\x01 \x01(\v2\x1e.packetyeeter.v1.ScrubSettingsR\x03set\x12\x14\n" +
-	"\x05clear\x18\x02 \x03(\tR\x05clear\"\x9a\x01\n" +
+	"\x05clear\x18\x02 \x03(\tR\x05clear\x129\n" +
+	"\n" +
+	"expires_at\x18\x03 \x01(\v2\x1a.google.protobuf.TimestampR\texpiresAt\x120\n" +
+	"\x14allow_broad_prefixes\x18\x04 \x01(\bR\x12allowBroadPrefixes\"\xd0\x02\n" +
 	"\x1bUpdateScrubSettingsResponse\x12<\n" +
 	"\toverrides\x18\x01 \x01(\v2\x1e.packetyeeter.v1.ScrubSettingsR\toverrides\x12\x1e\n" +
 	"\n" +
 	"collectors\x18\x02 \x01(\rR\n" +
 	"collectors\x12\x1d\n" +
 	"\n" +
-	"save_error\x18\x03 \x01(\tR\tsaveError\"o\n" +
+	"save_error\x18\x03 \x01(\tR\tsaveError\x12Z\n" +
+	"\n" +
+	"expires_at\x18\x04 \x03(\v2;.packetyeeter.v1.UpdateScrubSettingsResponse.ExpiresAtEntryR\texpiresAt\x1aX\n" +
+	"\x0eExpiresAtEntry\x12\x10\n" +
+	"\x03key\x18\x01 \x01(\tR\x03key\x120\n" +
+	"\x05value\x18\x02 \x01(\v2\x1a.google.protobuf.TimestampR\x05value:\x028\x01\"o\n" +
 	"\fRuleSetDelta\x12-\n" +
 	"\x06upsert\x18\x01 \x03(\v2\x15.packetyeeter.v1.RuleR\x06upsert\x12\x16\n" +
 	"\x06remove\x18\x02 \x03(\tR\x06remove\x12\x18\n" +
@@ -4450,7 +4509,7 @@ func file_v1_packetyeeter_proto_rawDescGZIP() []byte {
 }
 
 var file_v1_packetyeeter_proto_enumTypes = make([]protoimpl.EnumInfo, 10)
-var file_v1_packetyeeter_proto_msgTypes = make([]protoimpl.MessageInfo, 45)
+var file_v1_packetyeeter_proto_msgTypes = make([]protoimpl.MessageInfo, 47)
 var file_v1_packetyeeter_proto_goTypes = []any{
 	(SignalType)(0),                     // 0: packetyeeter.v1.SignalType
 	(SignalSource)(0),                   // 1: packetyeeter.v1.SignalSource
@@ -4506,12 +4565,14 @@ var file_v1_packetyeeter_proto_goTypes = []any{
 	(*Decision)(nil),                    // 51: packetyeeter.v1.Decision
 	(*CampaignObservation)(nil),         // 52: packetyeeter.v1.CampaignObservation
 	nil,                                 // 53: packetyeeter.v1.Signal.MetadataEntry
-	nil,                                 // 54: packetyeeter.v1.HealthResponse.ComponentsEntry
-	(*timestamppb.Timestamp)(nil),       // 55: google.protobuf.Timestamp
-	(*emptypb.Empty)(nil),               // 56: google.protobuf.Empty
+	nil,                                 // 54: packetyeeter.v1.GetScrubSettingsResponse.ExpiresAtEntry
+	nil,                                 // 55: packetyeeter.v1.UpdateScrubSettingsResponse.ExpiresAtEntry
+	nil,                                 // 56: packetyeeter.v1.HealthResponse.ComponentsEntry
+	(*timestamppb.Timestamp)(nil),       // 57: google.protobuf.Timestamp
+	(*emptypb.Empty)(nil),               // 58: google.protobuf.Empty
 }
 var file_v1_packetyeeter_proto_depIdxs = []int32{
-	55, // 0: packetyeeter.v1.Signal.timestamp:type_name -> google.protobuf.Timestamp
+	57, // 0: packetyeeter.v1.Signal.timestamp:type_name -> google.protobuf.Timestamp
 	0,  // 1: packetyeeter.v1.Signal.type:type_name -> packetyeeter.v1.SignalType
 	1,  // 2: packetyeeter.v1.Signal.source:type_name -> packetyeeter.v1.SignalSource
 	53, // 3: packetyeeter.v1.Signal.metadata:type_name -> packetyeeter.v1.Signal.MetadataEntry
@@ -4520,7 +4581,7 @@ var file_v1_packetyeeter_proto_depIdxs = []int32{
 	13, // 6: packetyeeter.v1.Signal.egress_context:type_name -> packetyeeter.v1.EgressContext
 	49, // 7: packetyeeter.v1.Signal.fingerprint:type_name -> packetyeeter.v1.ScrubFingerprint
 	28, // 8: packetyeeter.v1.Signal.scrub_status:type_name -> packetyeeter.v1.ScrubStatus
-	55, // 9: packetyeeter.v1.Command.timestamp:type_name -> google.protobuf.Timestamp
+	57, // 9: packetyeeter.v1.Command.timestamp:type_name -> google.protobuf.Timestamp
 	2,  // 10: packetyeeter.v1.Command.type:type_name -> packetyeeter.v1.CommandType
 	34, // 11: packetyeeter.v1.Command.rules:type_name -> packetyeeter.v1.RuleSetDelta
 	27, // 12: packetyeeter.v1.Command.settings:type_name -> packetyeeter.v1.ScrubSettingsUpdate
@@ -4528,7 +4589,7 @@ var file_v1_packetyeeter_proto_depIdxs = []int32{
 	16, // 14: packetyeeter.v1.Rule.dst_ports:type_name -> packetyeeter.v1.PortRange
 	16, // 15: packetyeeter.v1.Rule.pkt_len:type_name -> packetyeeter.v1.PortRange
 	3,  // 16: packetyeeter.v1.Rule.action:type_name -> packetyeeter.v1.RuleAction
-	55, // 17: packetyeeter.v1.Rule.expires_at:type_name -> google.protobuf.Timestamp
+	57, // 17: packetyeeter.v1.Rule.expires_at:type_name -> google.protobuf.Timestamp
 	15, // 18: packetyeeter.v1.RuleSet.rules:type_name -> packetyeeter.v1.Rule
 	17, // 19: packetyeeter.v1.ListRulesResponse.rule_sets:type_name -> packetyeeter.v1.RuleSet
 	15, // 20: packetyeeter.v1.UpdateRulesRequest.upsert:type_name -> packetyeeter.v1.Rule
@@ -4544,55 +4605,60 @@ var file_v1_packetyeeter_proto_depIdxs = []int32{
 	23, // 30: packetyeeter.v1.ScrubStatus.effective:type_name -> packetyeeter.v1.ScrubSettings
 	23, // 31: packetyeeter.v1.GetScrubSettingsResponse.overrides:type_name -> packetyeeter.v1.ScrubSettings
 	31, // 32: packetyeeter.v1.GetScrubSettingsResponse.collectors:type_name -> packetyeeter.v1.ScrubCollector
-	28, // 33: packetyeeter.v1.ScrubCollector.status:type_name -> packetyeeter.v1.ScrubStatus
-	55, // 34: packetyeeter.v1.ScrubCollector.reported_at:type_name -> google.protobuf.Timestamp
-	23, // 35: packetyeeter.v1.UpdateScrubSettingsRequest.set:type_name -> packetyeeter.v1.ScrubSettings
-	23, // 36: packetyeeter.v1.UpdateScrubSettingsResponse.overrides:type_name -> packetyeeter.v1.ScrubSettings
-	15, // 37: packetyeeter.v1.RuleSetDelta.upsert:type_name -> packetyeeter.v1.Rule
-	8,  // 38: packetyeeter.v1.BotVerifyResponse.category:type_name -> packetyeeter.v1.BotCategory
-	55, // 39: packetyeeter.v1.ReputationResponse.last_seen:type_name -> google.protobuf.Timestamp
-	55, // 40: packetyeeter.v1.BlockReport.timestamp:type_name -> google.protobuf.Timestamp
-	55, // 41: packetyeeter.v1.HealthResponse.uptime_since:type_name -> google.protobuf.Timestamp
-	54, // 42: packetyeeter.v1.HealthResponse.components:type_name -> packetyeeter.v1.HealthResponse.ComponentsEntry
-	14, // 43: packetyeeter.v1.Decision.command:type_name -> packetyeeter.v1.Command
-	52, // 44: packetyeeter.v1.Decision.campaign:type_name -> packetyeeter.v1.CampaignObservation
-	49, // 45: packetyeeter.v1.Decision.fingerprint:type_name -> packetyeeter.v1.ScrubFingerprint
-	55, // 46: packetyeeter.v1.CampaignObservation.observed_at:type_name -> google.protobuf.Timestamp
-	10, // 47: packetyeeter.v1.AnalyzerService.StreamSignals:input_type -> packetyeeter.v1.Signal
-	35, // 48: packetyeeter.v1.AnalyzerService.LookupJA4H:input_type -> packetyeeter.v1.JA4HLookupRequest
-	37, // 49: packetyeeter.v1.AnalyzerService.LookupJA4T:input_type -> packetyeeter.v1.JA4TLookupRequest
-	39, // 50: packetyeeter.v1.AnalyzerService.VerifyBot:input_type -> packetyeeter.v1.BotVerifyRequest
-	41, // 51: packetyeeter.v1.AnalyzerService.VerifyAICrawler:input_type -> packetyeeter.v1.AICrawlerVerifyRequest
-	43, // 52: packetyeeter.v1.AnalyzerService.GetThreatIntel:input_type -> packetyeeter.v1.ThreatIntelRequest
-	45, // 53: packetyeeter.v1.AnalyzerService.GetReputation:input_type -> packetyeeter.v1.ReputationRequest
-	47, // 54: packetyeeter.v1.AnalyzerService.ReportBlock:input_type -> packetyeeter.v1.BlockReport
-	56, // 55: packetyeeter.v1.AnalyzerService.Health:input_type -> google.protobuf.Empty
-	17, // 56: packetyeeter.v1.AnalyzerService.PushRules:input_type -> packetyeeter.v1.RuleSet
-	19, // 57: packetyeeter.v1.AnalyzerService.ListRules:input_type -> packetyeeter.v1.ListRulesRequest
-	21, // 58: packetyeeter.v1.AnalyzerService.UpdateRules:input_type -> packetyeeter.v1.UpdateRulesRequest
-	29, // 59: packetyeeter.v1.AnalyzerService.GetScrubSettings:input_type -> packetyeeter.v1.GetScrubSettingsRequest
-	32, // 60: packetyeeter.v1.AnalyzerService.UpdateScrubSettings:input_type -> packetyeeter.v1.UpdateScrubSettingsRequest
-	50, // 61: packetyeeter.v1.AnalyzerService.WatchDecisions:input_type -> packetyeeter.v1.WatchRequest
-	14, // 62: packetyeeter.v1.AnalyzerService.StreamSignals:output_type -> packetyeeter.v1.Command
-	36, // 63: packetyeeter.v1.AnalyzerService.LookupJA4H:output_type -> packetyeeter.v1.JA4HLookupResponse
-	38, // 64: packetyeeter.v1.AnalyzerService.LookupJA4T:output_type -> packetyeeter.v1.JA4TLookupResponse
-	40, // 65: packetyeeter.v1.AnalyzerService.VerifyBot:output_type -> packetyeeter.v1.BotVerifyResponse
-	42, // 66: packetyeeter.v1.AnalyzerService.VerifyAICrawler:output_type -> packetyeeter.v1.AICrawlerVerifyResponse
-	44, // 67: packetyeeter.v1.AnalyzerService.GetThreatIntel:output_type -> packetyeeter.v1.ThreatIntelResponse
-	46, // 68: packetyeeter.v1.AnalyzerService.GetReputation:output_type -> packetyeeter.v1.ReputationResponse
-	56, // 69: packetyeeter.v1.AnalyzerService.ReportBlock:output_type -> google.protobuf.Empty
-	48, // 70: packetyeeter.v1.AnalyzerService.Health:output_type -> packetyeeter.v1.HealthResponse
-	18, // 71: packetyeeter.v1.AnalyzerService.PushRules:output_type -> packetyeeter.v1.PushRulesAck
-	20, // 72: packetyeeter.v1.AnalyzerService.ListRules:output_type -> packetyeeter.v1.ListRulesResponse
-	22, // 73: packetyeeter.v1.AnalyzerService.UpdateRules:output_type -> packetyeeter.v1.UpdateRulesResponse
-	30, // 74: packetyeeter.v1.AnalyzerService.GetScrubSettings:output_type -> packetyeeter.v1.GetScrubSettingsResponse
-	33, // 75: packetyeeter.v1.AnalyzerService.UpdateScrubSettings:output_type -> packetyeeter.v1.UpdateScrubSettingsResponse
-	51, // 76: packetyeeter.v1.AnalyzerService.WatchDecisions:output_type -> packetyeeter.v1.Decision
-	62, // [62:77] is the sub-list for method output_type
-	47, // [47:62] is the sub-list for method input_type
-	47, // [47:47] is the sub-list for extension type_name
-	47, // [47:47] is the sub-list for extension extendee
-	0,  // [0:47] is the sub-list for field type_name
+	54, // 33: packetyeeter.v1.GetScrubSettingsResponse.expires_at:type_name -> packetyeeter.v1.GetScrubSettingsResponse.ExpiresAtEntry
+	28, // 34: packetyeeter.v1.ScrubCollector.status:type_name -> packetyeeter.v1.ScrubStatus
+	57, // 35: packetyeeter.v1.ScrubCollector.reported_at:type_name -> google.protobuf.Timestamp
+	23, // 36: packetyeeter.v1.UpdateScrubSettingsRequest.set:type_name -> packetyeeter.v1.ScrubSettings
+	57, // 37: packetyeeter.v1.UpdateScrubSettingsRequest.expires_at:type_name -> google.protobuf.Timestamp
+	23, // 38: packetyeeter.v1.UpdateScrubSettingsResponse.overrides:type_name -> packetyeeter.v1.ScrubSettings
+	55, // 39: packetyeeter.v1.UpdateScrubSettingsResponse.expires_at:type_name -> packetyeeter.v1.UpdateScrubSettingsResponse.ExpiresAtEntry
+	15, // 40: packetyeeter.v1.RuleSetDelta.upsert:type_name -> packetyeeter.v1.Rule
+	8,  // 41: packetyeeter.v1.BotVerifyResponse.category:type_name -> packetyeeter.v1.BotCategory
+	57, // 42: packetyeeter.v1.ReputationResponse.last_seen:type_name -> google.protobuf.Timestamp
+	57, // 43: packetyeeter.v1.BlockReport.timestamp:type_name -> google.protobuf.Timestamp
+	57, // 44: packetyeeter.v1.HealthResponse.uptime_since:type_name -> google.protobuf.Timestamp
+	56, // 45: packetyeeter.v1.HealthResponse.components:type_name -> packetyeeter.v1.HealthResponse.ComponentsEntry
+	14, // 46: packetyeeter.v1.Decision.command:type_name -> packetyeeter.v1.Command
+	52, // 47: packetyeeter.v1.Decision.campaign:type_name -> packetyeeter.v1.CampaignObservation
+	49, // 48: packetyeeter.v1.Decision.fingerprint:type_name -> packetyeeter.v1.ScrubFingerprint
+	57, // 49: packetyeeter.v1.CampaignObservation.observed_at:type_name -> google.protobuf.Timestamp
+	57, // 50: packetyeeter.v1.GetScrubSettingsResponse.ExpiresAtEntry.value:type_name -> google.protobuf.Timestamp
+	57, // 51: packetyeeter.v1.UpdateScrubSettingsResponse.ExpiresAtEntry.value:type_name -> google.protobuf.Timestamp
+	10, // 52: packetyeeter.v1.AnalyzerService.StreamSignals:input_type -> packetyeeter.v1.Signal
+	35, // 53: packetyeeter.v1.AnalyzerService.LookupJA4H:input_type -> packetyeeter.v1.JA4HLookupRequest
+	37, // 54: packetyeeter.v1.AnalyzerService.LookupJA4T:input_type -> packetyeeter.v1.JA4TLookupRequest
+	39, // 55: packetyeeter.v1.AnalyzerService.VerifyBot:input_type -> packetyeeter.v1.BotVerifyRequest
+	41, // 56: packetyeeter.v1.AnalyzerService.VerifyAICrawler:input_type -> packetyeeter.v1.AICrawlerVerifyRequest
+	43, // 57: packetyeeter.v1.AnalyzerService.GetThreatIntel:input_type -> packetyeeter.v1.ThreatIntelRequest
+	45, // 58: packetyeeter.v1.AnalyzerService.GetReputation:input_type -> packetyeeter.v1.ReputationRequest
+	47, // 59: packetyeeter.v1.AnalyzerService.ReportBlock:input_type -> packetyeeter.v1.BlockReport
+	58, // 60: packetyeeter.v1.AnalyzerService.Health:input_type -> google.protobuf.Empty
+	17, // 61: packetyeeter.v1.AnalyzerService.PushRules:input_type -> packetyeeter.v1.RuleSet
+	19, // 62: packetyeeter.v1.AnalyzerService.ListRules:input_type -> packetyeeter.v1.ListRulesRequest
+	21, // 63: packetyeeter.v1.AnalyzerService.UpdateRules:input_type -> packetyeeter.v1.UpdateRulesRequest
+	29, // 64: packetyeeter.v1.AnalyzerService.GetScrubSettings:input_type -> packetyeeter.v1.GetScrubSettingsRequest
+	32, // 65: packetyeeter.v1.AnalyzerService.UpdateScrubSettings:input_type -> packetyeeter.v1.UpdateScrubSettingsRequest
+	50, // 66: packetyeeter.v1.AnalyzerService.WatchDecisions:input_type -> packetyeeter.v1.WatchRequest
+	14, // 67: packetyeeter.v1.AnalyzerService.StreamSignals:output_type -> packetyeeter.v1.Command
+	36, // 68: packetyeeter.v1.AnalyzerService.LookupJA4H:output_type -> packetyeeter.v1.JA4HLookupResponse
+	38, // 69: packetyeeter.v1.AnalyzerService.LookupJA4T:output_type -> packetyeeter.v1.JA4TLookupResponse
+	40, // 70: packetyeeter.v1.AnalyzerService.VerifyBot:output_type -> packetyeeter.v1.BotVerifyResponse
+	42, // 71: packetyeeter.v1.AnalyzerService.VerifyAICrawler:output_type -> packetyeeter.v1.AICrawlerVerifyResponse
+	44, // 72: packetyeeter.v1.AnalyzerService.GetThreatIntel:output_type -> packetyeeter.v1.ThreatIntelResponse
+	46, // 73: packetyeeter.v1.AnalyzerService.GetReputation:output_type -> packetyeeter.v1.ReputationResponse
+	58, // 74: packetyeeter.v1.AnalyzerService.ReportBlock:output_type -> google.protobuf.Empty
+	48, // 75: packetyeeter.v1.AnalyzerService.Health:output_type -> packetyeeter.v1.HealthResponse
+	18, // 76: packetyeeter.v1.AnalyzerService.PushRules:output_type -> packetyeeter.v1.PushRulesAck
+	20, // 77: packetyeeter.v1.AnalyzerService.ListRules:output_type -> packetyeeter.v1.ListRulesResponse
+	22, // 78: packetyeeter.v1.AnalyzerService.UpdateRules:output_type -> packetyeeter.v1.UpdateRulesResponse
+	30, // 79: packetyeeter.v1.AnalyzerService.GetScrubSettings:output_type -> packetyeeter.v1.GetScrubSettingsResponse
+	33, // 80: packetyeeter.v1.AnalyzerService.UpdateScrubSettings:output_type -> packetyeeter.v1.UpdateScrubSettingsResponse
+	51, // 81: packetyeeter.v1.AnalyzerService.WatchDecisions:output_type -> packetyeeter.v1.Decision
+	67, // [67:82] is the sub-list for method output_type
+	52, // [52:67] is the sub-list for method input_type
+	52, // [52:52] is the sub-list for extension type_name
+	52, // [52:52] is the sub-list for extension extendee
+	0,  // [0:52] is the sub-list for field type_name
 }
 
 func init() { file_v1_packetyeeter_proto_init() }
@@ -4613,7 +4679,7 @@ func file_v1_packetyeeter_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_v1_packetyeeter_proto_rawDesc), len(file_v1_packetyeeter_proto_rawDesc)),
 			NumEnums:      10,
-			NumMessages:   45,
+			NumMessages:   47,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

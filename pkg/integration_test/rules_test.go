@@ -27,6 +27,8 @@ func startRuleAnalyzer(t *testing.T, enableRuleAPI bool) *analyzer.Analyzer {
 		AIWorkers:      1,
 		AIQueueSize:    100,
 		EnableRuleAPI:  enableRuleAPI,
+		// No TLS here; TestAnalyzerRuleAPIControlClientNames covers access.
+		InsecureRuleAPI: enableRuleAPI,
 	})
 	if err != nil {
 		t.Fatalf("create analyzer: %v", err)

@@ -2,10 +2,12 @@ package scrubrules
 
 import (
 	"cmp"
+	"errors"
 	"fmt"
 	"net/netip"
 	"slices"
 	"strings"
+	"time"
 
 	apiv1 "PacketYeeter/api/proto/v1"
 
@@ -319,4 +321,67 @@ func BlocksSource(s *apiv1.ScrubSettings, addr netip.Addr) bool {
 		}
 	}
 	return policyAction(parsePolicy(s.GetPolicy()), netip.PrefixFrom(addr, addr.BitLen())) == apiv1.PolicyAction_POLICY_ACTION_BLOCK
+}
+
+const (
+	minBitsV4 = 8
+	minBitsV6 = 16
+)
+
+// CheckBroadPrefixes returns an error if the allowlist or policy of a
+// normalized s has an entry that covers much of the address space. Each kind
+// can switch off filtering, or all traffic, with one entry.
+func CheckBroadPrefixes(s *apiv1.ScrubSettings) error {
+	check := func(field, cidr string) error {
+		p, err := netip.ParsePrefix(cidr)
+		if err != nil {
+			return fmt.Errorf("%s: %w", field, err)
+		}
+		limit := minBitsV6
+		if p.Addr().Is4() {
+			limit = minBitsV4
+		}
+		if p.Bits() < limit {
+			return fmt.Errorf("%s: %s is broader than /%d", field, p, limit)
+		}
+		return nil
+	}
+	for _, c := range s.GetAllowlist().GetCidrs() {
+		if err := check("allowlist", c); err != nil {
+			return err
+		}
+	}
+	for _, e := range s.GetPolicy().GetEntries() {
+		if err := check("policy", e.GetCidr()); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// CheckSettingsUpdate validates req apart from what it is applied to.
+func CheckSettingsUpdate(req *apiv1.UpdateScrubSettingsRequest, now time.Time) error {
+	set, err := UpdateSettings(nil, req.GetSet(), req.GetClear())
+	if err != nil {
+		return err
+	}
+	if proto.Size(set) == 0 && len(req.GetClear()) == 0 {
+		return errors.New("nothing to change: set and clear are both empty")
+	}
+	expires := req.GetExpiresAt()
+	if expires != nil {
+		if err := expires.CheckValid(); err != nil {
+			return fmt.Errorf("expires_at: %w", err)
+		}
+		if !now.Before(expires.AsTime()) {
+			return errors.New("expires_at is in the past")
+		}
+		if proto.Size(set) == 0 {
+			return errors.New("expires_at needs a setting in set")
+		}
+	}
+	if err := CheckBroadPrefixes(set); err != nil && (!req.GetAllowBroadPrefixes() || expires == nil) {
+		return fmt.Errorf("%w; this needs both allow_broad_prefixes and expires_at", err)
+	}
+	return nil
 }

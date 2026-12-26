@@ -8,10 +8,21 @@
   scrub collectors' built-in filters at runtime: UDP/ICMP limits, fragment
   mode, bad TCP flags, slow path limit, SYN cookies, allowlist and policy.
   Collectors keep the values of their flags until something is overridden.
-- All four need `-enable-rule-api` (still off by default) and are restricted by
-  `-control-client-names`. **If the rule API is enabled without
-  `-control-client-names`, every client that can push rules today can now also
-  change these filters.**
+- All four need `-enable-rule-api` (still off by default) **and**
+  `-control-client-names` (mTLS); otherwise they are refused. The new flag
+  `-insecure-rule-api` lifts that for labs. `PushRules` works as before.
+- **If you use `-scrub-client-names`, check that it lists every scrub node
+  before upgrading the analyzer.** It now also decides who is sent rules and
+  filter settings: an unlisted scrub collector gets an empty rule set and loses
+  the rules it holds. Without the flag, any client that announces scrub mode
+  still gets them, and the analyzer warns at start.
+- Overrides can expire (`expires_at`, `yeetctl settings update -expires-in`).
+  Allowlist and policy prefixes shorter than /8 (IPv4) or /16 (IPv6) need an
+  expiry and `allow_broad_prefixes`. The kill switch does not undo an override
+  that lets more traffic through; clear it instead.
+- The analyzer refuses rules with an IPv4-mapped `dst_prefix`, which never
+  matched. Scrub collectors ignore a block of the address of the analyzer they
+  are connected to.
 - `-rule-state-dir` also keeps the overrides, in `scrub-settings.json`.
 - `yeetctl rules list|upsert|remove` and `yeetctl settings get|update`.
 - Scrub collectors report their settings and rule status to the analyzer. New

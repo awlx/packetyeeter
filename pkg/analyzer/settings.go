@@ -3,7 +3,9 @@ package analyzer
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"maps"
 	"net/netip"
 	"path/filepath"
 	"slices"
@@ -20,6 +22,7 @@ import (
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/reflect/protoreflect"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
@@ -28,69 +31,224 @@ const (
 	maxSettingsStateBytes = 4 << 20
 
 	// A status holds two sets of settings with up to 4096 prefixes each.
-	// The analyzer keeps one per collector stream, which may be
-	// unauthenticated, so larger ones are dropped.
+	// Streams may be unauthenticated, so the analyzer drops larger ones and
+	// those that would take all of them over maxScrubStatusTotal.
 	maxScrubStatusBytes = 512 << 10
+	maxScrubStatusTotal = 64 << 20
 	// One error per setting; leaves room for new ones.
 	maxScrubStatusErrors = 32
+	maxScrubStatusText   = 512 // bytes of an error or node name, cut if longer
 )
 
 // settingsStore holds the overrides of the scrub collectors' built-in
 // filters. The stored message is never modified, only replaced.
 type settingsStore struct {
-	mu  sync.Mutex
-	cur *apiv1.ScrubSettings
+	mu      sync.Mutex
+	cur     *apiv1.ScrubSettings
+	expires map[string]time.Time // by field name; missing: no expiry
 }
 
-func (s *settingsStore) get() *apiv1.ScrubSettings {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+// expireLocked drops the overrides that ended by now.
+func (s *settingsStore) expireLocked(now time.Time) {
 	if s.cur == nil {
 		s.cur = &apiv1.ScrubSettings{}
 	}
-	return s.cur
-}
-
-func (s *settingsStore) update(set *apiv1.ScrubSettings, unset []string) (*apiv1.ScrubSettings, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	next, err := scrubrules.UpdateSettings(s.cur, set, unset)
-	if err != nil {
-		return nil, err
+	var over []string
+	for name, t := range s.expires {
+		if !now.Before(t) {
+			over = append(over, name)
+		}
+	}
+	if len(over) == 0 {
+		return
+	}
+	next, err := scrubrules.UpdateSettings(s.cur, nil, over)
+	if err != nil { // names are checked on the way in
+		logrus.WithError(err).Error("Failed to expire scrub settings")
+		return
 	}
 	s.cur = next
-	return next, nil
+	for _, name := range over {
+		delete(s.expires, name)
+	}
+	slices.Sort(over)
+	logrus.WithField("settings", over).Info("Scrub setting overrides expired")
 }
 
+func (s *settingsStore) get() *apiv1.ScrubSettings {
+	cur, _ := s.snapshot(time.Now())
+	return cur
+}
+
+func (s *settingsStore) snapshot(now time.Time) (*apiv1.ScrubSettings, map[string]time.Time) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.expireLocked(now)
+	return s.cur, maps.Clone(s.expires)
+}
+
+// update applies set and unset. The fields in set end at expires, or never if
+// it is zero.
+func (s *settingsStore) update(set *apiv1.ScrubSettings, unset []string, expires, now time.Time) (*apiv1.ScrubSettings, map[string]time.Time, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.expireLocked(now)
+	next, err := scrubrules.UpdateSettings(s.cur, set, unset)
+	if err != nil {
+		return nil, nil, err
+	}
+	s.cur = next
+	for _, name := range unset {
+		delete(s.expires, name)
+	}
+	set.ProtoReflect().Range(func(fd protoreflect.FieldDescriptor, _ protoreflect.Value) bool {
+		if expires.IsZero() {
+			delete(s.expires, string(fd.Name()))
+			return true
+		}
+		if s.expires == nil {
+			s.expires = map[string]time.Time{}
+		}
+		s.expires[string(fd.Name())] = expires
+		return true
+	})
+	return next, maps.Clone(s.expires), nil
+}
+
+// restore replaces the store's content with a saved one, without what expired
+// since.
+func (s *settingsStore) restore(cur *apiv1.ScrubSettings, expires map[string]time.Time, now time.Time) error {
+	cur, err := scrubrules.NormalizeSettings(cur)
+	if err != nil {
+		return err
+	}
+	fields := cur.ProtoReflect().Descriptor().Fields()
+	for name := range expires {
+		if fields.ByName(protoreflect.Name(name)) == nil {
+			return fmt.Errorf("expiry of unknown setting %q", name)
+		}
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.cur, s.expires = cur, expires
+	s.expireLocked(now)
+	return nil
+}
+
+func wireExpiry(m map[string]time.Time) map[string]*timestamppb.Timestamp {
+	out := make(map[string]*timestamppb.Timestamp, len(m))
+	for name, t := range m {
+		out[name] = timestamppb.New(t)
+	}
+	return out
+}
+
+// scrubStatusReport keeps the status encoded, which takes about half the
+// memory.
 type scrubStatusReport struct {
-	status *apiv1.ScrubStatus
-	at     time.Time
+	encoded []byte
+	at      time.Time
 }
 
 // handleScrubStatus records what a scrub collector says it is running with.
 // It is only shown to API clients, never used for a decision.
 func (a *Analyzer) handleScrubStatus(collectorID string, cs *collectorStream, sig *apiv1.Signal) {
 	st := sig.GetScrubStatus()
-	if st == nil || !cs.isScrub() || !a.Config.EnableRuleAPI {
+	if st == nil || !a.receivesRules(cs) || !a.Config.EnableRuleAPI {
 		return
 	}
-	if size := proto.Size(st); size > maxScrubStatusBytes {
-		logrus.WithFields(logrus.Fields{"collector": collectorID, "bytes": size}).Warn("Dropping oversized scrub status")
+	log := logrus.WithField("collector", collectorID)
+	report, err := newScrubStatusReport(st)
+	if err == nil {
+		err = a.storeScrubStatus(cs, report)
+	}
+	if err != nil {
+		if a.statusLog.allow(time.Now()) {
+			log.WithError(err).Warn("Dropping scrub status")
+		}
 		return
+	}
+	problems := strings.Join(append(slices.Clone(st.GetSettingErrors()), st.GetRuleError()), "\n")
+	// Once per change: collectors report at least every minute.
+	if problems == cs.statusProblems {
+		return
+	}
+	cs.statusProblems = problems
+	if strings.TrimSpace(problems) != "" && a.statusLog.allow(time.Now()) {
+		log.WithFields(logrus.Fields{
+			"node":           st.GetNode(),
+			"setting_errors": st.GetSettingErrors(),
+			"rule_error":     st.GetRuleError(),
+		}).Warn("Scrub collector could not apply all rules or filter settings")
+	}
+}
+
+// newScrubStatusReport checks st and cuts long texts.
+func newScrubStatusReport(st *apiv1.ScrubStatus) (*scrubStatusReport, error) {
+	if size := proto.Size(st); size > maxScrubStatusBytes {
+		return nil, fmt.Errorf("%d bytes is too large", size)
 	}
 	if err := checkScrubStatus(st); err != nil {
-		logrus.WithFields(logrus.Fields{"collector": collectorID, "error": err}).Warn("Dropping invalid scrub status")
-		return
+		return nil, err
 	}
-	prev := cs.status.Swap(&scrubStatusReport{status: st, at: time.Now()})
-	log := logrus.WithFields(logrus.Fields{"collector": collectorID, "node": st.GetNode()})
-	// Once per change: collectors report at least every minute.
-	if errs := st.GetSettingErrors(); len(errs) > 0 && (prev == nil || !slices.Equal(prev.status.GetSettingErrors(), errs)) {
-		log.WithField("errors", errs).Warn("Scrub collector could not apply all filter settings")
+	st.Node = cutText(st.GetNode())
+	st.RuleError = cutText(st.GetRuleError())
+	for i, e := range st.GetSettingErrors() {
+		st.SettingErrors[i] = cutText(e)
 	}
-	if e := st.GetRuleError(); e != "" && (prev == nil || prev.status.GetRuleError() != e) {
-		log.WithField("error", e).Warn("Scrub collector rejected the rule set")
+	b, err := proto.Marshal(st)
+	if err != nil {
+		return nil, err
 	}
+	return &scrubStatusReport{encoded: b, at: time.Now()}, nil
+}
+
+func cutText(s string) string {
+	if len(s) <= maxScrubStatusText {
+		return s
+	}
+	return strings.ToValidUTF8(s[:maxScrubStatusText], "") + "..."
+}
+
+// storeScrubStatus keeps report as the last one of cs, unless the reports of
+// all streams would then take too much memory.
+func (a *Analyzer) storeScrubStatus(cs *collectorStream, report *scrubStatusReport) error {
+	a.statusMu.Lock()
+	defer a.statusMu.Unlock()
+	total := len(report.encoded)
+	a.collectorsMu.RLock()
+	for _, other := range a.collectors {
+		if r := other.status.Load(); r != nil && other != cs {
+			total += len(r.encoded)
+		}
+	}
+	a.collectorsMu.RUnlock()
+	if total > maxScrubStatusTotal {
+		return errors.New("the reports of all collectors take too much memory")
+	}
+	cs.status.Store(report)
+	return nil
+}
+
+// logBudget limits how often something clients can trigger is logged: 32
+// lines at once, then one per second.
+type logBudget struct {
+	mu   sync.Mutex
+	full time.Time // when the whole burst is available again
+}
+
+func (b *logBudget) allow(now time.Time) bool {
+	const burst = 32 * time.Second
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.full.Before(now) {
+		b.full = now
+	}
+	if b.full.Add(time.Second).Sub(now) > burst {
+		return false
+	}
+	b.full = b.full.Add(time.Second)
+	return true
 }
 
 // checkScrubStatus bounds the number of entries, since many tiny ones take far
@@ -106,12 +264,12 @@ func checkScrubStatus(st *apiv1.ScrubStatus) error {
 		}
 		for _, c := range allow {
 			if _, err := netip.ParsePrefix(c); err != nil {
-				return err
+				return errors.New("an allowlist entry is not a prefix") // err quotes it
 			}
 		}
 		for _, e := range policy {
 			if _, err := netip.ParsePrefix(e.GetCidr()); err != nil {
-				return err
+				return errors.New("a policy entry is not a prefix")
 			}
 		}
 	}
@@ -120,22 +278,31 @@ func checkScrubStatus(st *apiv1.ScrubStatus) error {
 
 // GetScrubSettings returns the overrides and what each scrub collector runs.
 func (a *Analyzer) GetScrubSettings(context.Context, *apiv1.GetScrubSettingsRequest) (*apiv1.GetScrubSettingsResponse, error) {
-	if err := a.checkRuleAPI(); err != nil {
+	if err := a.checkRuleAccess(); err != nil {
 		return nil, err
 	}
-	resp := &apiv1.GetScrubSettingsResponse{Overrides: a.settings.get(), Enforcing: a.Enforcing()}
+	overrides, expires := a.settings.snapshot(time.Now())
+	resp := &apiv1.GetScrubSettingsResponse{Overrides: overrides, ExpiresAt: wireExpiry(expires), Enforcing: a.Enforcing()}
+	reports := map[*apiv1.ScrubCollector][]byte{}
 	a.collectorsMu.RLock()
 	for id, cs := range a.collectors {
 		if !cs.isScrub() {
 			continue
 		}
-		c := &apiv1.ScrubCollector{Id: id}
+		c := &apiv1.ScrubCollector{Id: id, Trusted: cs.certTrusted}
 		if r := cs.status.Load(); r != nil {
-			c.Status, c.ReportedAt = r.status, timestamppb.New(r.at)
+			c.ReportedAt = timestamppb.New(r.at)
+			reports[c] = r.encoded
 		}
 		resp.Collectors = append(resp.Collectors, c)
 	}
 	a.collectorsMu.RUnlock()
+	for c, encoded := range reports {
+		c.Status = &apiv1.ScrubStatus{}
+		if err := proto.Unmarshal(encoded, c.Status); err != nil {
+			return nil, status.Errorf(codes.Internal, "decode status of %s: %v", c.GetId(), err)
+		}
+	}
 	slices.SortFunc(resp.Collectors, func(x, y *apiv1.ScrubCollector) int { return strings.Compare(x.GetId(), y.GetId()) })
 	return resp, nil
 }
@@ -143,25 +310,31 @@ func (a *Analyzer) GetScrubSettings(context.Context, *apiv1.GetScrubSettingsRequ
 // UpdateScrubSettings changes the overrides and sends them to every scrub
 // collector.
 func (a *Analyzer) UpdateScrubSettings(ctx context.Context, req *apiv1.UpdateScrubSettingsRequest) (*apiv1.UpdateScrubSettingsResponse, error) {
-	if err := a.checkRuleAPI(); err != nil {
+	if err := a.checkRuleAccess(); err != nil {
 		return nil, err
 	}
-	if (req.GetSet() == nil || proto.Size(req.GetSet()) == 0) && len(req.GetClear()) == 0 {
-		return nil, status.Error(codes.InvalidArgument, "nothing to change: set and clear are both empty")
+	now := time.Now()
+	if err := scrubrules.CheckSettingsUpdate(req, now); err != nil {
+		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
-	next, err := a.settings.update(req.GetSet(), req.GetClear())
+	var until time.Time
+	if req.GetExpiresAt() != nil {
+		until = req.GetExpiresAt().AsTime()
+	}
+	next, expires, err := a.settings.update(req.GetSet(), req.GetClear(), until, now)
 	if err != nil {
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
 	saveError := a.persistSettings()
-	n := a.distribute(ctx, logrus.Fields{"overrides": next.String()}, "Scrub settings updated")
-	return &apiv1.UpdateScrubSettingsResponse{Overrides: next, Collectors: n, SaveError: saveError}, nil
+	n := a.distribute(ctx, logrus.Fields{"overrides": next.String(), "expires": expires}, "Scrub settings updated")
+	return &apiv1.UpdateScrubSettingsResponse{Overrides: next, ExpiresAt: wireExpiry(expires), Collectors: n, SaveError: saveError}, nil
 }
 
 type persistedSettings struct {
-	Version  int             `json:"version"`
-	Saved    time.Time       `json:"saved"`
-	Settings json.RawMessage `json:"settings"` // protojson ScrubSettings
+	Version  int                  `json:"version"`
+	Saved    time.Time            `json:"saved"`
+	Settings json.RawMessage      `json:"settings"` // protojson ScrubSettings
+	Expires  map[string]time.Time `json:"expires,omitempty"`
 }
 
 // settingsPersister keeps the overrides across analyzer restarts, next to the
@@ -174,11 +347,13 @@ type settingsPersister struct {
 func (p *settingsPersister) save(store *settingsStore) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	raw, err := protojson.Marshal(store.get())
+	now := time.Now()
+	cur, expires := store.snapshot(now)
+	raw, err := protojson.Marshal(cur)
 	if err != nil {
 		return fmt.Errorf("encode settings: %w", err)
 	}
-	data, err := json.Marshal(persistedSettings{Version: 1, Saved: time.Now().UTC(), Settings: raw})
+	data, err := json.Marshal(persistedSettings{Version: 1, Saved: now.UTC(), Settings: raw, Expires: expires})
 	if err != nil {
 		return fmt.Errorf("encode settings: %w", err)
 	}
@@ -198,8 +373,7 @@ func (p *settingsPersister) load(store *settingsStore, now time.Time) error {
 		if err := protojson.Unmarshal(doc.Settings, &s); err != nil {
 			return fmt.Errorf("decode settings: %w", err)
 		}
-		_, err := store.update(&s, nil)
-		return err
+		return store.restore(&s, doc.Expires, now)
 	})
 	return err
 }
