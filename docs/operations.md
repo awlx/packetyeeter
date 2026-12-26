@@ -663,6 +663,23 @@ UDP/ICMP rate limit through until the analyzer blocks it, and a flood signal
 is only sent above 1000 pps per node, so a source below that on every node is
 never reported.
 
+In scrub mode a source enters the UDP/ICMP rate maps only once it sends more
+than an eighth of the limit within about a second (at most 64 packets, so 12
+ICMP and 64 UDP packets with the default limits), and again after a pause of one
+to two seconds. Until then it is counted in
+a fixed 8 MiB table, which keeps floods from random sources out of the LRU
+maps. The limit itself counts from there, so a new or returning source may get
+that many packets more through in its first second, and a flood signal for it misses
+them (a one-second burst must exceed 1000 pps by as much to be reported). It is
+never limited earlier than before. The maps hold 1M sources each in scrub mode
+instead of 3M.
+
+`xdp_scrub` skips the allowlist, `-policy`, block list and rule tables while
+they are empty. The collector handles this for everything added through it.
+Entries written straight into an empty map with `bpftool` only take effect at
+the next check, up to a minute later. To make them count at once, also
+run `bpftool map update id <config_map id> key 13 0 0 0 value 0 0 0 0`.
+
 Labs on veth pairs: the veth receiving redirected frames needs GRO enabled
 (`ethtool -K <peer> gro on`) on its peer, and locally generated test traffic
 needs tx checksum offload disabled on the sender. `make e2e-scrub-test` sets
@@ -800,6 +817,53 @@ decisions, and the gRPC listener is unauthenticated unless mTLS
 and [control-plane authorization](#control-plane-authorization)), or enable it
 only when `-listen-addr` is reachable from trusted networks alone.
 
+### Sampling
+
+Under a flood from random sources, most of the time `xdp_scrub` spends goes
+into recording packets it will never see a second one of. Two flags, both off
+by default (`1`), record only a sample and scale the reports up. Values are
+powers of two up to 1024. Neither changes what the node itself drops.
+
+- `-scrub-handshake-sample N` tracks one in N TCP handshakes, picked by a keyed
+  hash of addresses and ports, so a SYN and its ACK always agree. The reported
+  counts are multiplied by N once a source has at least 4 sampled handshakes
+  expiring in one `-poll-interval` (default `1s`); fewer are reported as they
+  are, so that one lost ACK does not read as N. Sources leaving fewer than
+  about 4N handshakes open per second are therefore under-reported. The
+  analyzer's default `-ddos-min-incomplete 400` (per 10 s) means 40 per second,
+  which N = 8 still sees; a higher N is cheaper but misses the slower sources
+  above that threshold.
+- `-fingerprint-sample N` counts one in N packets, picked at random. Buckets of
+  a few packets disappear or show up as N; totals and busy buckets stay close
+  (about 1% off at 10,000 sampled packets).
+
+Start with `-dry-run` and 8, and compare the incomplete-handshake signals and
+fingerprints with an unsampled node before raising it.
+
+### Route cache
+
+`xdp_scrub` asks the kernel for the route and the next hop's MAC address of
+every packet it forwards. With `-scrub-route-cache` (off by default) each CPU
+keeps the answers for up to 1024 destinations and reuses them until the current
+67 ms interval ends. This saves the most for traffic to few destinations.
+
+- Changes to routes, neighbours and MTUs, and turning forwarding off, take up
+  to 67 ms to apply. A next hop that goes away keeps receiving traffic for
+  that long.
+- The cache is keyed by destination, TOS or traffic class, and ingress port, and
+  one packet's route is used for all others that match. The collector does not
+  check whether that is safe. Leave the flag off if routing depends on anything
+  else:
+  - `ip rule` entries that match the source, protocol or ports, including
+    `blackhole` and `prohibit` rules: packets they should drop may be forwarded;
+  - IPv6 routes with a source prefix (`ip -6 route add ... from ...`);
+  - equal-cost next hops that keep state, such as firewalls, load balancers or
+    servers sharing an address. Each CPU sends all traffic for a destination to
+    one next hop per interval instead of choosing by flow, so an established
+    connection can move to another one every 67 ms.
+- Only successful lookups are kept. Packets for the kernel slow path, and
+  packets larger than the route's MTU, are looked up every time.
+
 ### Fingerprints
 
 Scrub collectors summarise what they see per destination so a controller can
@@ -824,7 +888,8 @@ skipped while the analyzer is disconnected. `-fingerprint-interval 0` turns
 fingerprinting off, including the per-packet work in XDP. Both flags only
 apply in scrub mode.
 
-Cost: one hash lookup per packet (an insert for a new bucket). The two maps
+Cost: one hash lookup per packet (an insert for a new bucket), less with
+`-fingerprint-sample`. The two maps
 hold 65,536 buckets each and preallocate their per-CPU counters, about 2 MiB
 per CPU in total (nothing with `-fingerprint-interval 0`).
 

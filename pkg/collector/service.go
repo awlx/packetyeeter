@@ -99,6 +99,14 @@ type Config struct {
 	// ScrubHandshakeLRU picks per-CPU or common LRU lists for the scrub
 	// handshake maps (zero value: auto).
 	ScrubHandshakeLRU ebpf.HandshakeLRU
+	// ScrubHandshakeSample and FingerprintSample make xdp_scrub track one in
+	// that many handshakes and count one in that many packets in the
+	// fingerprints; reports are scaled back up. Powers of two; 0 or 1 is all.
+	ScrubHandshakeSample uint32
+	FingerprintSample    uint32
+	// ScrubRouteCache lets xdp_scrub reuse a destination's route for up to
+	// 67 ms instead of looking it up for every packet.
+	ScrubRouteCache bool
 }
 
 // Collector is a thin relay layer that:
@@ -307,6 +315,11 @@ func (c *Collector) Start(ctx context.Context) error {
 		Fingerprints: scrub && c.Config.FingerprintInterval > 0,
 		SynCookies:   c.synCookiesEnabled(),
 		HandshakeLRU: c.Config.ScrubHandshakeLRU,
+
+		HandshakeSample:   c.Config.ScrubHandshakeSample,
+		FingerprintSample: c.Config.FingerprintSample,
+
+		RouteCache: c.Config.ScrubRouteCache,
 	})
 	if err := c.Loader.Load(); err != nil {
 		return fmt.Errorf("failed to load eBPF: %w", err)
@@ -424,6 +437,9 @@ func (c *Collector) Start(ctx context.Context) error {
 				return fmt.Errorf("failed to enable fingerprints: %w", err)
 			}
 		}
+	}
+	if scrub {
+		c.markEmptyTables()
 	}
 	if err := c.Loader.Attach(); err != nil {
 		return fmt.Errorf("failed to attach eBPF: %w", err)
@@ -1190,6 +1206,35 @@ func pendingHandshakeRate(count int, interval time.Duration) float64 {
 	return float64(count) / interval.Seconds()
 }
 
+// minSampledHandshakes is how many sampled handshakes of one source must be
+// pending before their number is scaled up. Scaling a single one would report
+// up to 1024 for one lost ACK, over the analyzer's default block threshold.
+const minSampledHandshakes = 4
+
+// estimatePending turns a source's tracked pending handshakes into the number
+// to report when XDP tracks one in sample.
+func estimatePending(tracked int, sample uint32) int {
+	if sample <= 1 || tracked < minSampledHandshakes {
+		return tracked
+	}
+	return tracked * int(sample)
+}
+
+func (c *Collector) handshakeSample() uint32 {
+	if c.Config.Mode != ebpf.ModeScrub {
+		return 1
+	}
+	return c.Config.ScrubHandshakeSample
+}
+
+// markEmptyTables is only an optimisation, so failures are not fatal: XDP
+// keeps looking the tables up.
+func (c *Collector) markEmptyTables() {
+	if err := c.Maps.MarkEmptyTables(); err != nil {
+		c.Logger.WithError(err).Warn("Failed to flag empty scrub tables; xdp_scrub keeps looking them up")
+	}
+}
+
 // sendPendingHandshakes sends incomplete TCP handshakes to analyzer
 // once they have remained incomplete for the handshake timeout. Consumed
 // entries are deleted so map polling cannot turn one missed final ACK into a
@@ -1284,7 +1329,8 @@ func (c *Collector) sendPendingHandshakes() {
 		if observationWindow <= 0 {
 			observationWindow = time.Second
 		}
-		weight := pendingHandshakeRate(stats.count, observationWindow)
+		pending := estimatePending(stats.count, c.handshakeSample())
+		weight := pendingHandshakeRate(pending, observationWindow)
 		if weight > 50000 {
 			weight = 50000
 		}
@@ -1298,14 +1344,14 @@ func (c *Collector) sendPendingHandshakes() {
 			Org:       org,
 			Weight:    weight, // Use weight to convey count (clamped)
 			TcpContext: &apiv1.TCPContext{
-				SynCount:       uint32(stats.count),
+				SynCount:       uint32(pending),
 				HandshakeRttNs: avgRTTNanos(stats.totalRTT, stats.rttCount), // Average RTT over completed handshakes
 			},
 			Metadata: map[string]string{
 				"aggregate_snapshot": "true",
 				"handshake_timeout":  timeout.String(),
 				"observation_window": observationWindow.String(),
-				"pending_count":      fmt.Sprintf("%d", stats.count),
+				"pending_count":      fmt.Sprintf("%d", pending),
 				"unique_ports":       fmt.Sprintf("%d", len(stats.ports)),
 			},
 		}
@@ -1382,7 +1428,8 @@ func (c *Collector) sendPendingHandshakes() {
 		if observationWindow <= 0 {
 			observationWindow = time.Second
 		}
-		weight := pendingHandshakeRate(stats.count, observationWindow)
+		pending := estimatePending(stats.count, c.handshakeSample())
+		weight := pendingHandshakeRate(pending, observationWindow)
 		if weight > 50000 {
 			weight = 50000
 		}
@@ -1396,14 +1443,14 @@ func (c *Collector) sendPendingHandshakes() {
 			Org:       org,
 			Weight:    weight,
 			TcpContext: &apiv1.TCPContext{
-				SynCount:       uint32(stats.count),
+				SynCount:       uint32(pending),
 				HandshakeRttNs: avgRTTNanos(stats.totalRTT, stats.rttCount),
 			},
 			Metadata: map[string]string{
 				"aggregate_snapshot": "true",
 				"handshake_timeout":  timeout.String(),
 				"observation_window": observationWindow.String(),
-				"pending_count":      fmt.Sprintf("%d", stats.count),
+				"pending_count":      fmt.Sprintf("%d", pending),
 				"unique_ports":       fmt.Sprintf("%d", len(stats.ports)),
 			},
 		}
@@ -1968,6 +2015,9 @@ func (c *Collector) runBlockGC() {
 			return
 		case <-ticker.C:
 			c.gcExpiredBlocks()
+			if c.Config.Mode == ebpf.ModeScrub {
+				c.markEmptyTables()
+			}
 		}
 	}
 }

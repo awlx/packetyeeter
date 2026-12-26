@@ -1,5 +1,63 @@
 # PacketYeeter Changelog
 
+## 2026-12-26 - Cheaper UDP/ICMP limiter and optional route cache in scrub mode
+
+Program time of `xdp_scrub` per packet, IPv4, on a Ryzen 7 3800X (Linux 6.12)
+without a NIC, best of 3 runs of `TestScrubRegressSpeed`. Floods run on 4 cores,
+the rest on 1:
+
+| Traffic | before | after | with `-scrub-route-cache` |
+| --- | --- | --- | --- |
+| UDP flood, random sources | 557 ns | 464 ns | 316 ns |
+| SYN flood, random sources | 1014 ns | 1046 ns | 881 ns |
+| SYN flood, `-scrub-handshake-sample 8` | 483 ns | – | 361 ns |
+| Clean UDP | 384 ns | 325 ns | 189 ns |
+| Clean TCP | 347 ns | 365 ns | 200 ns |
+
+Differences of up to about 10% are noise.
+
+- The UDP/ICMP rate maps are only looked up for sources that recently sent a
+  noticeable rate. A source that pauses for one to two seconds gets its
+  untracked share (at most 64 packets) again, like a new one.
+- New `-scrub-route-cache`, off by default, reuses a destination's route and
+  neighbour for up to 67 ms. Leave it off with source-based routing or several
+  stateful next hops; see
+  [docs/operations.md](docs/operations.md#route-cache).
+- `make scrub-regress` also compares verdicts with the route cache on, and no
+  longer counts router solicitations from its own test ports.
+
+## 2026-12-25 - Faster scrub mode under floods
+
+`xdp_scrub` spends less time per packet. Program time against the previous
+version, IPv4, 4 vCPU cloud VM without a NIC (`scripts/scrub_regress.sh`):
+
+| Traffic | before | after |
+| --- | --- | --- |
+| UDP flood, random sources | 1028 ns | 441 ns |
+| SYN flood, random sources | 1053 ns | 662 ns |
+| SYN flood, `-scrub-handshake-sample 16` | – | about 410 ns |
+| SYN flood, also `-fingerprint-sample 16` | – | about 240 ns |
+| Clean UDP / TCP | 310 / 310 ns | 229 / 210 ns |
+| 32 rules, port does not match | 420 ns | 220 ns |
+| 32 rules, only the source does not match | 650 ns | 710 ns |
+| Blocked source, 32 rules | 600 ns | 79 ns |
+
+- A source enters the UDP/ICMP rate maps only once it sends over an eighth of
+  the limit (at most 64 packets) in about a second. A new source may get that
+  many packets more through in its first second; nothing is limited earlier
+  than before. In scrub mode these maps hold 1M sources each instead of 3M.
+- New `-scrub-handshake-sample` and `-fingerprint-sample` record one in N
+  handshakes and packets and scale the reports up. Off by default. See
+  [docs/operations.md](docs/operations.md#sampling).
+- With more than 4 rules on a destination, the block list and `-policy` are
+  checked before the rules. `pass` rules still override both, but a packet from
+  a blocked source that also matches a `drop` or `rate_limit` rule now counts as
+  blocked, not as a rule match.
+- Lookups in empty tables (allowlist, policy, block list, rules) are skipped.
+- `make scrub-regress` compares the verdicts and speed of `xdp_scrub` with a
+  base commit; CI runs it on pull requests.
+- Host mode is unchanged.
+
 ## 2026-12-19 - Go 1.27.5 and module refresh
 
 - Build with Go 1.27.5 (go.mod, Dockerfile, `deploy.sh` with a pinned

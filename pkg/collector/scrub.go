@@ -87,6 +87,15 @@ func validateModeConfig(cfg Config) (warnings []string, err error) {
 		if cfg.ScrubHandshakeLRU != "" && cfg.ScrubHandshakeLRU != ebpf.HandshakeLRUAuto {
 			warnings = append(warnings, "-scrub-handshake-lru has no effect in host mode")
 		}
+		if cfg.ScrubHandshakeSample > 1 {
+			warnings = append(warnings, "-scrub-handshake-sample has no effect in host mode")
+		}
+		if cfg.FingerprintSample > 1 {
+			warnings = append(warnings, "-fingerprint-sample has no effect in host mode")
+		}
+		if cfg.ScrubRouteCache {
+			warnings = append(warnings, "-scrub-route-cache has no effect in host mode")
+		}
 		return warnings, nil
 	}
 	return nil, validateScrubConfig(cfg)
@@ -116,6 +125,12 @@ func validateScrubConfig(cfg Config) error {
 	}
 	if _, err := ebpf.ParseHandshakeLRU(string(cfg.ScrubHandshakeLRU)); err != nil {
 		return err
+	}
+	if err := ebpf.ValidateSample(cfg.ScrubHandshakeSample); err != nil {
+		return fmt.Errorf("-scrub-handshake-sample: %w", err)
+	}
+	if err := ebpf.ValidateSample(cfg.FingerprintSample); err != nil {
+		return fmt.Errorf("-fingerprint-sample: %w", err)
 	}
 	return nil
 }

@@ -166,8 +166,9 @@ In c2, each random-source SYN costs about 550 ns, against about 140 ns for a
 SYN of a known 4-tuple. The extra ~400 ns is the insert into the full,
 evicting LRU. With 3 CPUs inserting into the same map it rises to well over
 1 µs per packet. This is the most expensive traffic `xdp_scrub` handles, and
-spoofed-source UDP or ICMP floods hit the same shared-LRU insert in
-`udp_rates`/`icmp_rates`.
+`-scrub-handshake-sample` avoids most of it. Spoofed-source UDP or ICMP floods
+stay out of `udp_rates`/`icmp_rates`, because a source must first send a
+noticeable rate.
 
 Verifier size of `xdp_scrub` (`progstats`): 6080 translated instructions, 271k instructions
 verified (6155 and 272k before the redirect change below). Instruction counts
@@ -176,23 +177,32 @@ lookups, not in straight-line instructions.
 
 #### What each packet pays for
 
-Forwarded clean UDP pays for 10 map lookups or updates, one `bpf_fib_lookup`,
+Forwarded clean UDP pays for up to 11 map lookups or updates, one `bpf_fib_lookup`,
 one `bpf_ktime_get_ns` and one devmap redirect:
 
 | Map | Type |
 | --- | --- |
 | `config_map` | array |
 | `local_addrs` | hash |
-| allowlist | LPM |
-| rules | array of maps + LPM |
-| policy | LPM |
-| `blocked_ips` | hash |
-| `udp_rates` | shared LRU, atomic add |
+| allowlist | LPM, skipped while empty |
+| rules | array of maps + LPM, skipped while empty |
+| policy | LPM, skipped while empty |
+| `blocked_ips` | hash, skipped while empty |
+| `rate_gate` | array |
+| `udp_rates` | shared LRU, atomic add; skipped for sources that sent little in the last second |
 | fingerprint | per-CPU hash |
 | `scrub_stats` | per-CPU array |
 
+With `-scrub-route-cache`, a per-CPU array lookup replaces `bpf_fib_lookup` for
+most packets.
+
 The rule-heavy scenario adds the walk over the rules covering the
-destination: 32 rules × (8+8 port ranges + 8 source prefixes).
+destination: 32 rules × (8+8 port ranges + 8 source prefixes). A summary of each
+rule (protocol, port span, IPv4 source span) sits next to the rule list, so
+only rules whose summary matches are read in full.
+
+The measurements above predate the `rate_gate`, summaries and skipped lookups;
+the relative effect is in the [changelog](../CHANGELOG.md).
 
 #### Scaling to a server CPU
 
