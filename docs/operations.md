@@ -239,7 +239,7 @@ The collector is intentionally less restricted because it loads eBPF, attaches X
   enabling enforcement.
 - Collector `-udp-frag-mode` defaults to `rate` (rate-limit fragmented UDP / IPv6
   fragments instead of hard-dropping them). Use `drop` only when restoring the
-  legacy unconditional drop is intentional.
+  legacy unconditional drop is intentional. See [Fragments](#fragments).
 - Treat UDP reflection campaign labels as observability metadata. The analyzer can distinguish common vectors such as DNS, NTP, SSDP, CLDAP, Memcached, and QUIC Initial only when existing signal metadata carries useful port or protocol hints; ambiguous UDP campaigns remain labeled `udp_flood`.
 - Treat adaptive campaign baselines as rollout context, not enforcement. During analyzer startup or a new service/vector mix, `baseline_enough_samples=false` means the EWMA is still warming up; compare `baseline_current_rate`, `baseline_rate`, and `baseline_multiplier` only after enough samples have accumulated for that service key.
 - The adaptive baseline caps how fast it can rise per observation (`MaxGrowthPerObservation`, default 1.5x) to resist slow-ramp attacks that try to normalize themselves into the baseline; if legitimate traffic grows unusually fast, the baseline may lag for a few observation cycles before catching up. See `docs/observability.md` for details and tuning guidance.
@@ -383,6 +383,30 @@ curl -sS http://127.0.0.1:9092/api/enforcement
   restart, an unnoticed kill switch means the fleet has been silently
   detect-only, possibly for days. `packetyeeter_enforcement_suppressed_commands_total`
   shows how much enforcement is being withheld.
+
+## Fragments
+
+Both modes check fragments like this (`-udp-frag-mode rate`, the default):
+
+| Packet | Handling |
+|---|---|
+| First fragment, or IPv6 atomic fragment | Same checks as an unfragmented packet: rules, rate limits, bad TCP flags, SYN cookies |
+| Later fragment | Counts against the source's ICMP or UDP limit by protocol; ports and TCP flags are unknown, so rules on them do not match |
+| Later IPv6 fragment whose Next Header is an extension header | Counts against the UDP limit, since its protocol is unknown |
+| TCP fragment that splits the 20-byte TCP header | Dropped (`malformed`) |
+| IPv6 first fragment without all headers up to TCP or UDP, or two Fragment headers | Dropped (`malformed`) |
+
+Dropping a first fragment is enough to stop the packet: the receiver cannot
+reassemble it. `-udp-frag-mode drop` also drops every IPv6 fragment and every
+fragmented IPv4 UDP packet.
+
+Real senders do not split the TCP header, so the `malformed` drops should only
+hit attacks. To check a node before enforcing, run it with `-dry-run` and watch
+`packetyeeter_kernel_incidents_total{reason="malformed"}` and the logged sources.
+Sources that send large fragmented pings over IPv6 can now reach the ICMP limit
+(100 packets per second and source).
+Exempt a source with the allowlist, or on scrub nodes a destination's TCP
+fragments over IPv4 with a `PASS` rule for protocol 6 and `fragment: true`.
 
 ## Scrub mode
 
