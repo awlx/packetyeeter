@@ -150,18 +150,31 @@ to keep connections indefinitely.
 
 With `-control-client-names` set, only clients whose verified certificate has
 a matching DNS SAN (case-insensitive) or CommonName (exact) may call
-`PushRules` and `WatchDecisions`; others get `PermissionDenied` and the
+`PushRules`, `UpdateRules`, `ListRules`, `UpdateScrubSettings`,
+`GetScrubSettings` and `WatchDecisions`; others get `PermissionDenied` and the
 analyzer logs `Denied control-plane RPC`. `StreamSignals` and the lookup RPCs
 stay available to every client with a valid certificate, so collectors need no
 special names. Without it, any client trusted by `-tls-client-ca` can use the
-control-plane RPCs. Because a collector certificate can then push rules for
-the whole fleet, set `-control-client-names` whenever collectors run on hosts
-you trust less than your controller.
+`PushRules` and `WatchDecisions`, collectors included, so set it whenever
+collectors run on hosts you trust less than your controller.
+
+`UpdateRules`, `ListRules`, `UpdateScrubSettings` and `GetScrubSettings` do not
+work without it: they are refused with `PermissionDenied`, because they read
+back what is filtered and can change it with no expiry. For a lab without
+certificates, `-insecure-rule-api` serves them to every client that can
+connect. Do not use it where anyone else can reach `-listen-addr`.
+
+`-scrub-client-names` limits the other direction: with it, only the listed
+scrub collectors are sent rules and filter settings and can report a status.
+Without it, any client that can connect can announce itself as a scrub
+collector and receive them, including the allowlist; the analyzer warns about
+this at start. Set both lists in production. Certificates must be checked in
+both directions: a collector without `-analyzer-tls-ca` takes rules and
+settings from whatever answers at `-analyzer-addr`.
 
 ## Analyzer commands in `yeetctl`
 
-`yeetctl health`, `yeetctl rules push`, `yeetctl rules diff` and
-`yeetctl watch` talk to the analyzer's gRPC listener (`rules diff` only reads
+`yeetctl health`, `yeetctl rules`, `yeetctl settings` and `yeetctl watch` talk to the analyzer's gRPC listener (`rules diff` only reads
 a local file). The connection flags match the collector's and go after the
 subcommand:
 
@@ -169,9 +182,9 @@ subcommand:
 |---|---|---|
 | `-analyzer-addr` | `127.0.0.1:9090` | Analyzer `-listen-addr`. |
 | `-analyzer-tls-ca` | empty | CA bundle that verifies the analyzer; enables TLS. |
-| `-analyzer-tls-cert`, `-analyzer-tls-key` | empty | Client certificate for mTLS. Must carry a name in `-control-client-names` for `rules push` and `watch` when that is set. |
+| `-analyzer-tls-cert`, `-analyzer-tls-key` | empty | Client certificate for mTLS. Must carry a name in `-control-client-names` for every command except `health` and `rules diff` when that is set. |
 | `-analyzer-tls-server-name` | host of `-analyzer-addr` | Name to verify in the analyzer certificate. |
-| `-timeout` | `15s` | `health` and `rules push` only. |
+| `-timeout` | `15s` | Not for `watch`. |
 
 ```bash
 TLS="-analyzer-addr analyzer.example:9090 -analyzer-tls-ca /etc/packetyeeter/tls/ca.pem \
@@ -180,6 +193,12 @@ TLS="-analyzer-addr analyzer.example:9090 -analyzer-tls-ca /etc/packetyeeter/tls
 yeetctl health $TLS            # add -json for the HealthResponse
 yeetctl rules push $TLS -dry-run rules.json
 yeetctl rules push $TLS rules.json
+yeetctl rules list $TLS                       # -scope and -json too
+yeetctl rules upsert $TLS one-rule.json       # leaves the scope's other rules
+yeetctl rules remove $TLS -scope controller-1 rule-a rule-b
+yeetctl settings get $TLS
+echo '{"udpPpsPerSource": 5000}' | yeetctl settings update $TLS -
+yeetctl settings update $TLS -clear udp_pps_per_source
 sudo yeetctl rules diff -rule-state-dir /var/lib/packetyeeter rules.json
 yeetctl watch $TLS -json | jq .
 ```
@@ -202,13 +221,25 @@ yeetctl watch $TLS -json | jq .
   would be sent, without connecting. The reported collector count is the
   analyzer's `PushRulesAck.collectors`.
 - `rules diff <file|->` compares a rule file with `scrub-rules.json` in the
-  analyzer's `-rule-state-dir` (default `/var/lib/packetyeeter`): there is no
-  RPC that returns the live rules, and the state file is what the analyzer
-  last accepted. It exists only when the analyzer runs with `-rule-state-dir`
-  and has accepted a push. Run it on the analyzer host as a user that can read
+  analyzer's `-rule-state-dir` (default `/var/lib/packetyeeter`), without
+  contacting the analyzer; `rules list` asks it instead. The file exists only
+  when the analyzer runs with `-rule-state-dir` and has accepted a change. Run it on the analyzer host as a user that can read
   the file (mode 0600). Rules in the file that have expired are ignored,
   because the analyzer no longer sends them. It exits 0 when the scope matches,
   1 when it differs, 2 on errors; `-json` prints the difference as JSON.
+- `rules list` prints the unexpired rules the analyzer holds. `-scope X -json`
+  prints that scope as a `RuleSet` that `rules push` accepts.
+- `rules upsert <file|->` reads the same file as `rules push`, but adds or
+  replaces only the rules in it. `rules remove -scope X <id>...` removes
+  single rules. Both change everything or nothing.
+- `settings get` prints the overrides and, per scrub collector, the values in
+  force, its startup values where they differ, and what it could not apply.
+  `settings update [-clear name,...] [file|-]` reads a `ScrubSettings` as
+  protobuf JSON and changes only the settings in it; `-clear` ends an override.
+  `-expires-in 2h` limits how long the settings in the file last;
+  `-allow-broad-prefixes` is needed for very short prefixes.
+  `-dry-run` validates and prints the request without connecting. See
+  [Built-in filter settings](#built-in-filter-settings).
 - `watch` streams `WatchDecisions` until Ctrl-C (exit 0), one line per
   decision: receive time, kind (`command`, `campaign`, `fingerprint`) and
   fields. `-json` prints each `Decision` as one line of protobuf JSON
@@ -549,7 +580,7 @@ announced scrub mode; the announced role alone is not trusted. With the list
 empty the analyzer logs at start-up that fan-out is off, and each scrub node
 only gets the blocks decided from its own signals. A stream that announces
 scrub mode with an unlisted certificate is logged once and still gets its own
-blocks and runtime rules.
+blocks, but no runtime rules or filter settings: list every scrub node.
 
 What decides a block on a trusted scrub node: the analyzer keeps a second
 rate limiter (same limits) and a second reputation score that only trusted
@@ -682,12 +713,22 @@ ids are sent as `<scope>/<id>`). The analyzer validates the set, checks that
 all scopes together still fit the limits below, and sends every scrub
 collector the complete set of all scopes as a replacement
 (`COMMAND_SET_RULES` with `RuleSetDelta.replace`). It does this on every push,
-when a collector (re)connects and once a minute, because collectors do not
-acknowledge rules: a collector that rejected or missed a set converges within
+when a collector (re)connects and once a minute, because a send is
+not confirmed: a collector that rejected or missed a set converges within
 a minute, and rules a restarted analyzer no longer knows are removed.
+`UpdateRules` adds, replaces (by id) and removes single rules of one scope
+without resending the others. It is atomic: with an unknown id to remove
+(`NOT_FOUND`), an invalid rule or an exceeded limit, nothing changes. A
+controller that keeps pushing complete sets overwrites such edits in its own
+scope, so make manual edits in a scope of their own. `ListRules` returns the
+unexpired rules, of all scopes or one, including those not sent while the
+analyzer is not enforcing. Both need `-enable-rule-api` and
+[`-control-client-names`](#control-plane-authorization).
+
 `PushRulesAck.collectors` says how many scrub collectors were sent the set
-within 10 seconds; it does not confirm they applied it, so compare
-`packetyeeter_scrub_rules_active` on the collectors. At most one send runs
+within 10 seconds; it does not confirm they applied it. `GetScrubSettings`
+(`yeetctl settings get`) shows each collector's active rule count and why it
+rejected a set, and collectors export `packetyeeter_scrub_rules_active`. At most one send runs
 per collector; pushes and resyncs made meanwhile are folded into one more send
 of the then-current set. A collector that stops reading commands for 30
 seconds has its stream closed by the analyzer
@@ -699,11 +740,12 @@ not reject the whole set.
 
 Rules live in the analyzer's memory: after a restart it would send scrub
 collectors an empty set, clearing their rules until the controller pushes
-again. With `-rule-state-dir DIR` the analyzer writes every accepted push to
+again. With `-rule-state-dir DIR` the analyzer writes every accepted change to
 `DIR/scrub-rules.json` (mode 0600, written atomically) and restores the
 unexpired rules on start, before collectors connect. Restored rules are
 checked like pushed ones; invalid or expired entries are skipped. A file that
-cannot be read as rule state is renamed to `scrub-rules.json.corrupt-<time>`
+cannot be opened or read as rule state is renamed to
+`scrub-rules.json.corrupt-<time>`
 and the analyzer starts without rules. Failures are logged and counted in
 `packetyeeter_rule_state_errors_total{op}`. The file is as sensitive as the
 rule API itself: keep the directory writable by the analyzer only.
@@ -715,8 +757,8 @@ and `RATE_LIMIT` rules collectors already hold.
 The gRPC listener is unauthenticated unless mTLS (`-tls-client-ca`) is
 configured: without it, anyone who can reach `-listen-addr` can push rules
 once the API is enabled, and any client that announces itself as a scrub
-collector receives them. Run the analyzer with mTLS and restrict `PushRules`
-with `-control-client-names` (see [TLS and mTLS](#tls-and-mtls) and
+collector receives them. Run the analyzer with mTLS, `-control-client-names`
+and `-scrub-client-names` (see [TLS and mTLS](#tls-and-mtls) and
 [control-plane authorization](#control-plane-authorization)), or firewall the
 listener to the controllers and collectors.
 
@@ -742,9 +784,104 @@ is never matched against rules.
 Limits: 4096 rules per address family, 8 port ranges per direction, 8 source
 prefixes, and 32 rules covering any one destination. A delta that breaks a
 limit, or contains any invalid rule, is rejected whole and logged; the
-previous rules stay active. `expires_at` is required; expired rules are removed
+previous rules stay active. The analyzer also refuses an IPv4-mapped
+`dst_prefix` (`::ffff:192.0.2.0/120`), which would match nothing. `expires_at` is required; expired rules are removed
 within a second. Rules live in memory only: after a collector restart they are
 back once the analyzer resends them.
+
+### Built-in filter settings
+
+With `-enable-rule-api` and
+[`-control-client-names`](#control-plane-authorization), `GetScrubSettings` and `UpdateScrubSettings` read and
+change the scrub collectors' built-in filters at runtime, without a restart.
+A setting that is not overridden keeps the value of the collector's flags, so
+nothing changes until a client sets something:
+
+| Setting | Startup value | Notes |
+|---|---|---|
+| `udp_pps_per_source` | 2500 | UDP limit per source address. No flag. Above 0. |
+| `icmp_pps_per_source` | 100 | ICMP and ICMPv6 limit per source address. No flag. Above 0. |
+| `udp_fragment_mode` | `-udp-frag-mode` | `RATE` or `DROP`. |
+| `drop_bad_tcp_flags` | `true` | SYN+FIN, Xmas and NULL packets. No flag. |
+| `slow_path_pps` | `-scrub-slow-path-pps` | `0` = unlimited. |
+| `syn_cookie_mode`, `syn_cookie_style`, `syn_cookie_syn_pps`, `syn_cookie_max_pps`, `syn_cookie_ttl_seconds` | `-scrub-syn-cookie*` | See [SYN cookies](#syn-cookies). |
+| `allowlist` | `-allowlist` | Up to 1024 prefixes per address family. |
+| `policy` | `-policy` | Source prefixes to `BLOCK` or `MONITOR`; up to 1024 per address family. |
+
+- `UpdateScrubSettings` changes the settings present in `set` and stops
+  overriding those named in `clear`. An invalid value rejects the whole
+  request. `allowlist` and `policy` are replaced as a whole: include the flag's
+  entries you want to keep, or monitoring hosts lose their exemption. An empty
+  list removes every entry.
+- An override lasts until it is cleared, unless the request has `expires_at`
+  (`yeetctl settings update -expires-in 2h`). It applies to every field in
+  `set`; setting a field again without one makes it permanent. Collectors
+  return to their flags within about a minute of the expiry. One that cannot
+  reach the analyzer keeps the override until it reconnects or restarts.
+- `allowlist` and `policy` prefixes shorter than /8 (IPv4) or /16 (IPv6) are
+  refused, because one typo there passes or blocks much of the Internet on
+  every node. If you mean it, set both `allow_broad_prefixes` and `expires_at`
+  (`-allow-broad-prefixes -expires-in 30m`).
+- Overrides apply to every scrub collector; there are no per-node ones.
+  Host-mode collectors ignore them. They are sent with the rules, so a
+  collector that (re)connects gets them at once and one that missed them within
+  a minute. A collector keeps its overrides while the analyzer is unreachable,
+  and starts from its flags after a restart.
+- With `-rule-state-dir` they are saved in `scrub-settings.json` next to the
+  rules, with the same handling of unreadable files. Without it, an analyzer
+  restart returns every collector to its flags. If saving fails, the change is
+  live but a restart brings back the last saved state; `save_error` in the
+  response of `UpdateScrubSettings` and `UpdateRules` says so, and `yeetctl`
+  exits 1.
+- While the analyzer is not enforcing (`-dry-run` or the kill switch), a
+  collector applies an override only as far as it filters less than its flags:
+  a higher limit, a check turned off, an added allowlist or monitor entry, a
+  removed policy block. The kill switch does not turn off what the flags turned
+  on, and it does **not** undo an override that lets more traffic through. To
+  undo a wrong allowlist or policy, run
+  `yeetctl settings update -clear allowlist,policy`.
+- The overrides are sent like the rules: to every stream that announces itself
+  as a scrub collector, or with `-scrub-client-names` only to the listed ones.
+  An overridden allowlist tells which source addresses pass unfiltered, so set
+  that list.
+- Each scrub collector reports its startup and effective settings, what it
+  could not apply, its active rules and whether it runs with `-dry-run`.
+  `GetScrubSettings` returns the last report per collector; one of an older
+  release has none and ignores overrides. Reports are only displayed. `trusted`
+  is false for a collector that is not on `-scrub-client-names`; any client
+  could have sent its report. The analyzer drops reports over 512 KiB, or that
+  would take all of them over 64 MiB, and limits how often it logs them.
+- `packetyeeter_scrub_settings_overridden` and
+  `packetyeeter_scrub_settings_failed` on the collectors count overrides in
+  force and settings that failed.
+
+`policy` also applies to traffic for the node itself. A `BLOCK` entry that
+covers a management host, SSH client or BGP peer locks it out unless the
+allowlist exempts it, so check both lists first. Collectors protect only the
+analyzer: if the allowlist and policy together would block the address they
+are connected to, they keep the current two lists and report an error. They also ignore a block
+of that address from the analyzer. Behind a
+load balancer or DNS name with several addresses, allowlist all of them. If a
+node is cut off anyway, restarting the collector returns it to its flags.
+
+Stricter values can drop legitimate traffic: large resolvers, NAT gateways and
+VPN concentrators exceed low per-source limits. Try them on a scrub collector
+with `-dry-run` first (it counts what it would drop), or set them while the
+analyzer runs with `-dry-run`, look at `settings get`, and then enforce. Return
+to the flags with `settings update -clear`.
+
+What the API does not change:
+
+- SYN cookies cannot be turned on in a collector started with
+  `-scrub-syn-cookies off`: the program is then loaded without that code, so
+  that it also loads on kernels before 6.0. The collector reports an error and
+  applies the rest. To switch at runtime, start it with `auto` and set
+  `syn_cookie_mode` to `OFF` until needed.
+- The blocked sources the analyzer decides on are not listed or edited here
+  (the maps hold up to millions). Follow them with `WatchDecisions`; to drop or
+  pass a source yourself use a rule with `src_prefixes`, `policy` or
+  `allowlist`.
+- `-dry-run`, interfaces and map sizes are fixed at start.
 
 ### Decision stream for controllers
 
@@ -761,6 +898,8 @@ Each `Decision` is one of:
   sent are published: commands suppressed by `-dry-run`, by the enforcement
   kill switch, or as a duplicate block within the dedup window are not, so the
   stream reflects enforcement. With `-dry-run` the stream carries no blocks.
+  Without `-control-client-names`, rule commands are published without the
+  filter settings.
   Today the analyzer issues `BLOCK_IP` (not `BLOCK_CIDR`), unblock and
   allowlist commands.
 - `campaign`: each campaign observation the campaign engine logs as

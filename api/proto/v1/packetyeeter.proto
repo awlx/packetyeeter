@@ -55,6 +55,22 @@ service AnalyzerService {
   // runs with -enable-rule-api.
   rpc PushRules(RuleSet) returns (PushRulesAck);
 
+  // Return the runtime rules the analyzer holds, by scope. Needs
+  // -enable-rule-api, like the three RPCs below.
+  rpc ListRules(ListRulesRequest) returns (ListRulesResponse);
+
+  // Add, replace or remove single rules of one scope, leaving its other rules
+  // alone. All changes of one request take effect, or none does.
+  rpc UpdateRules(UpdateRulesRequest) returns (UpdateRulesResponse);
+
+  // Return the overrides of the scrub collectors' built-in filters, and what
+  // each connected scrub collector reports it is running with.
+  rpc GetScrubSettings(GetScrubSettingsRequest) returns (GetScrubSettingsResponse);
+
+  // Override built-in filter settings on every scrub collector, or drop
+  // overrides so collectors return to their startup flags.
+  rpc UpdateScrubSettings(UpdateScrubSettingsRequest) returns (UpdateScrubSettingsResponse);
+
   // Stream of what the analyzer decides and sees, for a controller: every
   // command sent to collectors, campaign observations and scrub fingerprints.
   rpc WatchDecisions(WatchRequest) returns (stream Decision);
@@ -97,6 +113,9 @@ message Signal {
 
   // SIGNAL_SCRUB_FINGERPRINT: traffic seen by a scrub collector, per bucket.
   ScrubFingerprint fingerprint = 17;
+
+  // SIGNAL_SCRUB_STATUS: what a scrub collector is running with.
+  ScrubStatus scrub_status = 18;
 }
 
 enum SignalType {
@@ -145,6 +164,7 @@ enum SignalType {
 
   // Scrub-mode signals
   SIGNAL_SCRUB_FINGERPRINT = 60; // per-destination traffic buckets, not scored
+  SIGNAL_SCRUB_STATUS = 61; // settings and rule state after each COMMAND_SET_RULES, not scored
 }
 
 enum SignalSource {
@@ -237,6 +257,10 @@ message Command {
 
   // COMMAND_SET_RULES: runtime match rules for scrub collectors.
   RuleSetDelta rules = 10;
+
+  // COMMAND_SET_RULES: built-in filter settings, sent with every rule set.
+  // Unset means no overrides.
+  ScrubSettingsUpdate settings = 11;
 }
 
 enum CommandType {
@@ -290,6 +314,141 @@ message RuleSet {
 
 message PushRulesAck {
   uint32 collectors = 1; // scrub collectors that received the resulting changes
+}
+
+message ListRulesRequest {
+  string scope = 1; // empty: all scopes
+}
+
+message ListRulesResponse {
+  // Unexpired rules by scope, with the ids they were pushed with, so a set
+  // can be edited and pushed back.
+  repeated RuleSet rule_sets = 1;
+  // false: -dry-run or the kill switch is on and collectors only get PASS rules.
+  bool enforcing = 2;
+}
+
+message UpdateRulesRequest {
+  string scope = 1;
+  repeated Rule upsert = 2;   // added, or replacing the rule with the same id
+  repeated string remove = 3; // rule ids; an unknown id fails the request
+}
+
+message UpdateRulesResponse {
+  uint32 collectors = 1; // scrub collectors that were sent the resulting rules
+  // The change is live but could not be saved in -rule-state-dir: a restarted
+  // analyzer goes back to the last saved rules.
+  string save_error = 2;
+}
+
+// ScrubSettings are the built-in filters of scrub collectors, normally set by
+// startup flags. As an override, unset fields keep the collector's own value.
+message ScrubSettings {
+  optional uint32 udp_pps_per_source = 1;  // above 0
+  optional uint32 icmp_pps_per_source = 2; // ICMP and ICMPv6, above 0
+  optional UdpFragmentMode udp_fragment_mode = 3;
+  optional bool drop_bad_tcp_flags = 4;    // SYN+FIN, Xmas and NULL packets
+  optional uint32 slow_path_pps = 5;       // 0: unlimited
+  // Collectors started with -scrub-syn-cookies off cannot turn SYN cookies on.
+  optional SynCookieMode syn_cookie_mode = 6;
+  optional SynCookieStyle syn_cookie_style = 7;
+  optional uint32 syn_cookie_syn_pps = 8;  // auto mode threshold, above 0
+  optional uint32 syn_cookie_max_pps = 9;  // 0: unlimited
+  optional uint32 syn_cookie_ttl_seconds = 10; // above 0
+  CidrList allowlist = 11; // replaces -allowlist; an empty list allows nothing
+  PolicyList policy = 12;  // replaces -policy
+}
+
+message CidrList {
+  repeated string cidrs = 1;
+}
+
+message PolicyList {
+  repeated PolicyEntry entries = 1;
+}
+
+message PolicyEntry {
+  string cidr = 1; // source prefix
+  PolicyAction action = 2;
+}
+
+enum PolicyAction {
+  POLICY_ACTION_UNSPECIFIED = 0;
+  POLICY_ACTION_BLOCK = 1;
+  POLICY_ACTION_MONITOR = 2; // count and log, never drop
+}
+
+enum UdpFragmentMode {
+  UDP_FRAGMENT_MODE_UNSPECIFIED = 0;
+  UDP_FRAGMENT_MODE_RATE = 1;
+  UDP_FRAGMENT_MODE_DROP = 2;
+}
+
+enum SynCookieMode {
+  SYN_COOKIE_MODE_UNSPECIFIED = 0;
+  SYN_COOKIE_MODE_OFF = 1;
+  SYN_COOKIE_MODE_AUTO = 2;
+  SYN_COOKIE_MODE_ON = 3;
+}
+
+enum SynCookieStyle {
+  SYN_COOKIE_STYLE_UNSPECIFIED = 0;
+  SYN_COOKIE_STYLE_OOS = 1;
+  SYN_COOKIE_STYLE_RESET = 2;
+}
+
+message ScrubSettingsUpdate {
+  ScrubSettings overrides = 1;
+  // The analyzer is not enforcing: apply an override only as far as it
+  // filters less than the collector's startup value.
+  bool relax_only = 2;
+}
+
+// ScrubStatus is what a scrub collector reports about itself.
+message ScrubStatus {
+  string node = 1;
+  ScrubSettings startup = 2;   // from the collector's flags
+  ScrubSettings effective = 3; // in force now
+  repeated string setting_errors = 4; // overrides it could not apply
+  bool dry_run = 5;            // the collector's own -dry-run: nothing is dropped
+  uint32 active_rules_ipv4 = 6;
+  uint32 active_rules_ipv6 = 7;
+  string rule_error = 8; // why the last rule set was rejected; empty: applied
+}
+
+message GetScrubSettingsRequest {}
+
+message GetScrubSettingsResponse {
+  ScrubSettings overrides = 1;
+  bool enforcing = 2; // false: collectors only apply overrides that filter less
+  repeated ScrubCollector collectors = 3;
+  map<string, google.protobuf.Timestamp> expires_at = 4; // by override name; missing: no expiry
+}
+
+message ScrubCollector {
+  string id = 1; // the analyzer's id for the collector stream
+  ScrubStatus status = 2; // unset: nothing reported yet, or an older collector
+  google.protobuf.Timestamp reported_at = 3;
+  // The stream's certificate is on -scrub-client-names. If that list is set,
+  // other streams get no rules or settings and their reports are ignored.
+  bool trusted = 4;
+}
+
+message UpdateScrubSettingsRequest {
+  ScrubSettings set = 1;     // fields to override; the others are left alone
+  repeated string clear = 2; // ScrubSettings field names to stop overriding
+  // When the overrides in set end; unset: when cleared.
+  google.protobuf.Timestamp expires_at = 3;
+  // Accept allowlist and policy prefixes shorter than /8 (IPv4) or /16 (IPv6).
+  // They need expires_at too.
+  bool allow_broad_prefixes = 4;
+}
+
+message UpdateScrubSettingsResponse {
+  ScrubSettings overrides = 1; // after the update
+  uint32 collectors = 2;       // scrub collectors that were sent them
+  string save_error = 3;       // as in UpdateRulesResponse
+  map<string, google.protobuf.Timestamp> expires_at = 4; // as in GetScrubSettingsResponse
 }
 
 // RuleSetDelta is applied atomically: either every change takes effect or

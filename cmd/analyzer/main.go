@@ -46,8 +46,9 @@ func main() {
 		aiWorkers      = flag.Int("ai-workers", 16, "AI engine worker count")
 		aiQueueSize    = flag.Int("ai-queue-size", 10000, "AI engine signal queue size")
 		maxCollectors  = flag.Int("max-collectors", 1024, "Maximum concurrent collector streams (bounds fan-out/goroutines on the unauthenticated signal plane)")
-		ruleStateDir   = flag.String("rule-state-dir", "", "With -enable-rule-api: directory to persist pushed scrub rules in, so they survive an analyzer restart (empty disables)")
-		enableRuleAPI  = flag.Bool("enable-rule-api", false, "Accept PushRules and send runtime rules to scrub collectors. The gRPC listener is unauthenticated unless mTLS (-tls-client-ca) is configured; restrict PushRules with -control-client-names")
+		ruleStateDir   = flag.String("rule-state-dir", "", "With -enable-rule-api: directory to persist scrub rules and filter settings in, so they survive an analyzer restart (empty disables)")
+		enableRuleAPI  = flag.Bool("enable-rule-api", false, "Let clients push runtime rules to scrub collectors. Listing and editing rules and built-in filter settings also needs mTLS (-tls-client-ca) and -control-client-names; without them PushRules is open to any client that can connect")
+		insecureRules  = flag.Bool("insecure-rule-api", false, "Lab use only: with -enable-rule-api, let every client that can connect list and edit rules and filter settings, without -control-client-names")
 		mlModelPath    = flag.String("ml-model", "", "Path to ONNX ML model file (optional, enables ML-based confidence adjustment)")
 		dryRun         = flag.Bool("dry-run", false, "Monitor mode - log detections but don't send BLOCK commands")
 		enableWatch    = flag.Bool("enable-watch-api", false, "Serve the WatchDecisions stream (commands, campaign observations, scrub fingerprints) on the gRPC listener, which is unauthenticated unless mTLS (-tls-client-ca) is configured; restrict WatchDecisions with -control-client-names")
@@ -58,8 +59,8 @@ func main() {
 		tlsClientCA    = flag.String("tls-client-ca", "", "PEM CA bundle; require and verify client certificates signed by it (mTLS). Re-read on change")
 		maxConnAge     = flag.Duration("grpc-max-connection-age", analyzer.DefaultGRPCMaxConnectionAge, "Close gRPC connections after this long (±10%) so clients re-handshake against the current certificates and CA bundle; 0 = never")
 		maxConnGrace   = flag.Duration("grpc-max-connection-age-grace", analyzer.DefaultGRPCMaxConnectionAgeGrace, "How long open streams may continue after -grpc-max-connection-age before the connection is cut")
-		controlClients = flag.String("control-client-names", "", "Comma-separated client certificate DNS SANs/CommonNames allowed to call PushRules and WatchDecisions (requires -tls-client-ca; empty = any authenticated client)")
-		scrubClients   = flag.String("scrub-client-names", "", "Comma-separated client certificate DNS SANs/CommonNames of trusted scrub collectors (requires -tls-client-ca; empty = no cross-node fan-out). Listed scrub collectors get rate-limit and reputation blocks only when evidence from listed scrub collectors alone crosses the threshold, and such a block goes to all of them; their signals are analyzed in full whatever the shared state says. Other collectors feed shared per-source state and are blocked on it themselves, but cannot get a source blocked on, or exempted from analysis on, a listed scrub collector through it. AI/Broadcast blocks reach every collector, see -scrub-broadcast-requires-trusted-evidence")
+		controlClients = flag.String("control-client-names", "", "Comma-separated client certificate DNS SANs/CommonNames allowed to call the rule and filter settings RPCs and WatchDecisions (requires -tls-client-ca; empty = any authenticated client)")
+		scrubClients   = flag.String("scrub-client-names", "", "Comma-separated client certificate DNS SANs/CommonNames of trusted scrub collectors (requires -tls-client-ca; empty = no cross-node fan-out, and rules go to any client that announces scrub mode). Only listed scrub collectors get rules and filter settings. Listed scrub collectors get rate-limit and reputation blocks only when evidence from listed scrub collectors alone crosses the threshold, and such a block goes to all of them; their signals are analyzed in full whatever the shared state says. Other collectors feed shared per-source state and are blocked on it themselves, but cannot get a source blocked on, or exempted from analysis on, a listed scrub collector through it. AI/Broadcast blocks reach every collector, see -scrub-broadcast-requires-trusted-evidence")
 		scrubBcastGate = flag.Bool("scrub-broadcast-requires-trusted-evidence", false, "With -scrub-client-names: send AI/sustained-download (Broadcast) blocks to listed scrub collectors only for sources one of them reported in the last 10 minutes. Off by default: scrub collectors report few L7/AI or sustained-download sources, so this keeps most such blocks off the scrub layer")
 
 		sustainedDefaults = sustained.DefaultConfig()
@@ -135,6 +136,7 @@ func main() {
 		WatchMaxSubscribers:          *watchMaxSubs,
 		WatchBufferSize:              *watchBuffer,
 		EnableRuleAPI:                *enableRuleAPI,
+		InsecureRuleAPI:              *insecureRules,
 		RuleStateDir:                 *ruleStateDir,
 		TLS: grpctls.ServerConfig{
 			CertFile:     *tlsCert,

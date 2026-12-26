@@ -1,5 +1,38 @@
 # PacketYeeter Changelog
 
+## 2026-12-25 - Read and edit scrub rules and built-in filters over the API
+
+- New analyzer RPCs `ListRules` and `UpdateRules` list the runtime rules and
+  add, replace or remove single ones; `PushRules` still replaces a scope.
+- New RPCs `GetScrubSettings` and `UpdateScrubSettings` read and override the
+  scrub collectors' built-in filters at runtime: UDP/ICMP limits, fragment
+  mode, bad TCP flags, slow path limit, SYN cookies, allowlist and policy.
+  Collectors keep the values of their flags until something is overridden.
+- All four need `-enable-rule-api` (still off by default) **and**
+  `-control-client-names` (mTLS); otherwise they are refused. The new flag
+  `-insecure-rule-api` lifts that for labs. `PushRules` works as before.
+- **If you use `-scrub-client-names`, check that it lists every scrub node
+  before upgrading the analyzer.** It now also decides who is sent rules and
+  filter settings: an unlisted scrub collector gets an empty rule set and loses
+  the rules it holds. Without the flag, any client that announces scrub mode
+  still gets them, and the analyzer warns at start.
+- Overrides can expire (`expires_at`, `yeetctl settings update -expires-in`).
+  Allowlist and policy prefixes shorter than /8 (IPv4) or /16 (IPv6) need an
+  expiry and `allow_broad_prefixes`. The kill switch does not undo an override
+  that lets more traffic through; clear it instead.
+- The analyzer refuses rules with an IPv4-mapped `dst_prefix`, which never
+  matched. Scrub collectors ignore a block of the address of the analyzer they
+  are connected to.
+- `-rule-state-dir` also keeps the overrides, in `scrub-settings.json`.
+- `yeetctl rules list|upsert|remove` and `yeetctl settings get|update`.
+- Scrub collectors report their settings and rule status to the analyzer. New
+  collector gauges `packetyeeter_scrub_settings_overridden` and
+  `packetyeeter_scrub_settings_failed`.
+- Upgrade analyzer and collectors in any order: older collectors ignore the
+  settings, older analyzers ignore the reports.
+- See [docs/operations.md](docs/operations.md#built-in-filter-settings) for
+  tuning and for what cannot be changed at runtime.
+
 ## 2026-12-19 - Go 1.27.5 and module refresh
 
 - Build with Go 1.27.5 (go.mod, Dockerfile, `deploy.sh` with a pinned
