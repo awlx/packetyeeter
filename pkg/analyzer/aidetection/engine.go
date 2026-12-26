@@ -1271,7 +1271,7 @@ func (e *Engine) processSignal(signal Signal, windowSignals map[string][]Signal,
 	now := start
 
 	// Capture pre-detection event for potential session recording
-	if signal.IP != nil {
+	if signal.IP != nil && !signal.ObserveOnly {
 		// Check if IP is in learning window before acquiring pre-detection lock
 		if e.feedback != nil && e.feedback.IsInLearningWindow(ipStr) {
 			e.capturePreDetectionEvent(ipStr, signal)
@@ -1298,6 +1298,12 @@ func (e *Engine) processSignal(signal Signal, windowSignals map[string][]Signal,
 
 	if e.campaigns != nil {
 		e.campaigns.Record(signal)
+	}
+	if signal.ObserveOnly {
+		metrics.AISignalsTotal.Inc()
+		metrics.AISignalsByType.WithLabelValues(string(signal.Type)).Inc()
+		metrics.AISignalsBySource.WithLabelValues(string(signal.Source)).Inc()
+		return
 	}
 
 	// Add signal to event history for advanced feature extraction

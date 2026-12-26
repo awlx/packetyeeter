@@ -428,7 +428,7 @@ func TestStreamSignalsDoesNotScoreRoleSignals(t *testing.T) {
 		recv:                make(chan *apiv1.Signal, 2),
 	}
 	s.recv <- &apiv1.Signal{Ip: roleIP, TcpContext: tcp, Metadata: map[string]string{"role": "scrub"}}
-	s.recv <- &apiv1.Signal{Ip: controlIP, TcpContext: tcp, Metadata: map[string]string{"node": "n1"}}
+	s.recv <- &apiv1.Signal{Ip: controlIP, TcpContext: tcp, Metadata: map[string]string{"node": "n1"}, SourceVerified: true}
 
 	done := make(chan error, 1)
 	go func() { done <- a.StreamSignals(s) }()

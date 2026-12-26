@@ -361,6 +361,8 @@ func tcpSignal(ip string) *apiv1.Signal {
 		Type:   apiv1.SignalType_SIGNAL_TCP_METADATA,
 		Source: apiv1.SignalSource_SOURCE_EBPF,
 		Ip:     net.ParseIP(ip).To4(),
+		// What a scrub node reports for a source that answered its SYN cookie.
+		SourceVerified: true,
 	}
 }
 
@@ -519,6 +521,8 @@ func TestSplitSourceAcrossScrubNodesJudgedOnTotal(t *testing.T) {
 			Type:   apiv1.SignalType_SIGNAL_TCP_METADATA,
 			Source: apiv1.SignalSource_SOURCE_EBPF,
 			Ip:     net.ParseIP(ip).To4(),
+
+			SourceVerified: true,
 		}
 	}
 

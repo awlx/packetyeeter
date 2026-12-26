@@ -232,9 +232,19 @@ Analyzer-side, for `PushRules`:
   `packetyeeter_rate_limit_exceeded_total` or the currently-blocked gauges. A
   steady rise means collectors outside `-scrub-client-names` are driving a
   source the scrub nodes see little of. Zero without `-scrub-client-names`.
+- `packetyeeter_scrub_unproven_signals_total{type}` (counter): signals from
+  scrub collectors about a source that had not answered their SYN cookie, by
+  signal type (`other` for types this version does not know). They count in
+  metrics and campaigns but never lead to a block; see
+  [Blocks need proof of the source address](operations.md#blocks-need-proof-of-the-source-address).
+- `packetyeeter_scrub_unproven_blocks_withheld_total` (counter): how many of those
+  signals would have tripped the analyzer's rate limit and blocked their
+  source. Counts signals, not sources, and also counts in `-dry-run`. A spoofed
+  flood raises it too, so a rise does not mean that real attackers get
+  through. Would-be reputation and AI blocks are not estimated.
 - `packetyeeter_scrub_evidence_entries` (gauge): only with
   `-scrub-broadcast-requires-trusted-evidence`; sources a trusted scrub
-  collector reported in the last 10 minutes, which admit `Broadcast` blocks
+  collector reported, with proof of the address, in the last 10 minutes, which admit `Broadcast` blocks
   to trusted scrub collectors. Capped at 200000. Zero without the flag.
 - `packetyeeter_scrub_evidence_evictions_total` (counter): only with
   `-scrub-broadcast-requires-trusted-evidence`; entries evicted from that set

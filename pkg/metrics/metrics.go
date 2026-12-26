@@ -144,9 +144,19 @@ var (
 		Help: "Rate-limit or reputation blocks not sent to a trusted scrub collector because only the shared per-source state (fed by every collector) crossed the threshold, not the trusted scrub evidence, by kind: rate_limit or reputation",
 	}, []string{"kind"})
 
+	ScrubUnprovenSignals = promauto.NewCounterVec(prometheus.CounterOpts{
+		Name: "packetyeeter_scrub_unproven_signals_total",
+		Help: "Signals from scrub collectors about a source that did not answer their SYN cookie, by signal type; they count in metrics and campaigns but never lead to a block",
+	}, []string{"type"})
+
+	ScrubUnprovenBlocksWithheld = promauto.NewCounter(prometheus.CounterOpts{
+		Name: "packetyeeter_scrub_unproven_blocks_withheld_total",
+		Help: "Scrub collector signals that would have tripped the analyzer's rate limit and blocked their source, had the source answered a SYN cookie. Also counted in dry-run",
+	})
+
 	ScrubEvidenceEntries = promauto.NewGauge(prometheus.GaugeOpts{
 		Name: "packetyeeter_scrub_evidence_entries",
-		Help: "Sources a trusted scrub collector reported in the last 10 minutes, which admits Broadcast blocks of them to trusted scrub collectors (capped at 200000)",
+		Help: "Sources that answered a trusted scrub collector's SYN cookie and that it reported in the last 10 minutes, which admits Broadcast blocks of them to trusted scrub collectors (capped at 200000)",
 	})
 
 	ScrubEvidenceEvictions = promauto.NewCounter(prometheus.CounterOpts{

@@ -420,3 +420,17 @@ packetyeeter_scrub_ttl_expired_total 3
 		t.Errorf("scrub_slow_path_total series = %d, want %d", got, len(ebpf.ScrubSlowReasonNames))
 	}
 }
+
+func TestReportBudgetWithoutSynCookies(t *testing.T) {
+	c := &Collector{Config: Config{Mode: ebpf.ModeHost}}
+	b := c.newReportBudget(2)
+	ip := net.IPv4(192, 0, 2, 1).To4()
+	for i, want := range []bool{true, true, false} {
+		if verified, ok := b.admit(c, ip, 1); verified || ok != want {
+			t.Fatalf("report %d: verified=%v ok=%v, want ok=%v", i, verified, ok, want)
+		}
+	}
+	if !b.spent() {
+		t.Fatal("budget not spent; the walk would go on for nothing")
+	}
+}
