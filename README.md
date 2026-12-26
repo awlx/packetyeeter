@@ -226,7 +226,7 @@ The `AnalyzerService` gRPC contract (`api/proto/v1/packetyeeter.proto`) exposes 
     **Testing tiers**:
     - `make portable-test` — unit/integration tests that don't need Linux/eBPF; runs anywhere.
     - `make e2e-test` — spins up a real `haproxy` binary (must be on `PATH`) and drives it against the collector's HAProxy peer-protocol listener and SPOE agent to validate wire compatibility. Portable to any OS with `haproxy` installed; no kernel/eBPF required.
-    - `make e2e-ebpf-test` — loads and attaches the real eBPF/XDP program to a scratch dummy interface and verifies that a block command from the analyzer is written to and readable from the real kernel map. Requires Linux, root, and the compiled BPF object (`make bpf`); not portable.
+    - `make e2e-ebpf-test` — loads and attaches the real eBPF/XDP program to a scratch dummy interface and verifies that a block command from the analyzer is written to and readable from the real kernel map, then runs crafted and fragmented packets through the real XDP programs and checks the verdicts. Requires Linux, root, and the compiled BPF object (`make bpf`); not portable.
 
 3.  **Remote deployment** with `deploy.sh`:
     ```bash
@@ -331,7 +331,7 @@ sudo ./packetyeeter-collector -i eth0 -analyzer-addr 127.0.0.1:9090
 | `-signal-queue-size` | `10000` | Collector → analyzer signal queue size. |
 | `-egress-accounting` | `false` | Enable per-client eBPF TC egress byte counters. Required for the analyzer's sustained-download **volume** path; off by default because it adds two per-client maps and a counter update per egress packet. |
 | `-egress-min-bytes` | `1048576` | Minimum bytes accumulated in one poll interval before a client is reported to the analyzer. Keeps ordinary browsing out of the signal stream. |
-| `-udp-frag-mode` | `rate` | Fragmented UDP / IPv6 Fragment policy: `rate` (default) rate-limits instead of hard-dropping solely for fragmentation; `drop` restores the legacy unconditional drop. |
+| `-udp-frag-mode` | `rate` | Fragmented UDP / IPv6 Fragment policy: `rate` (default) rate-limits instead of hard-dropping solely for fragmentation; `drop` restores the legacy unconditional drop. See [Fragments](docs/operations.md#fragments). |
 | `-dry-run` | `false` | Monitor mode: the collector's own kernel-space detections (bad flags, SYN-flood blocklist, ICMP/UDP rate limits) log/count but never drop traffic. Independent of the analyzer's `-dry-run`, which only suppresses BLOCK commands sent back over gRPC. |
 | `-v` | `false` | Verbose logging. |
 

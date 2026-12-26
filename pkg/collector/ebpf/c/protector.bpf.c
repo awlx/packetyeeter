@@ -109,7 +109,7 @@ struct bad_flags_info {
 #define INCIDENT_UDP_RATE     4 // UDP rate limit exceeded
 #define INCIDENT_UDP_FRAG     5 // Fragmented UDP/IPv6 fragment extension header
 #define INCIDENT_BAD_FLAGS    6 // SYN+FIN / Xmas / NULL scan TCP flags
-#define INCIDENT_MALFORMED    7 // Unparseable/over-limit headers (fail-closed drop)
+#define INCIDENT_MALFORMED    7 // Unparseable/over-limit headers, TCP header split by fragmentation (fail-closed drop)
 #define INCIDENT_RULE_MATCH   8 // Scrub-mode runtime rule (DROP, or RATE_LIMIT over its rate)
 
 struct incident_event {
@@ -470,6 +470,22 @@ static __always_inline struct tcphdr *ipv4_tcp_header(struct iphdr *ip, void *da
     return tcp;
 }
 
+// ipv4_tiny_tcp_frag reports a TCP fragment that splits the 20-byte TCP header:
+// a first fragment that ends inside it, or a later one that starts inside it
+// (RFC 1858, RFC 3128). Real senders do not produce these: it would take a
+// link with an MTU below 100 bytes. But the receiver reassembles them into a segment whose ports
+// and flags no check has seen. The declared length decides, not the frame's:
+// bytes behind the IP packet (Ethernet padding) are the sender's to choose and
+// must not pass for the rest of the header.
+static __always_inline int ipv4_tiny_tcp_frag(struct iphdr *ip) {
+    __u16 frag = bpf_ntohs(ip->frag_off);
+    if (ip->protocol != IPPROTO_TCP || !(frag & (IP_MF | IP_OFFSET)))
+        return 0;
+    if (frag & IP_OFFSET)
+        return (frag & IP_OFFSET) * 8 < sizeof(struct tcphdr);
+    return bpf_ntohs(ip->tot_len) < ip->ihl * 4 + sizeof(struct tcphdr);
+}
+
 // Per-CPU emission budgets. Under a multi-Mpps flood the program would
 // otherwise call bpf_perf_event_output once per dropped packet (incidents) and
 // once per SYN (events), saturating the perf ring - which drops events for
@@ -548,14 +564,15 @@ static __always_inline __u32 udp_frag_mode(void) {
     return UDP_FRAG_MODE_RATE;
 }
 
-// IPv6 Fragment header (fixed 8 bytes). Used when parse_ipv6_l4 stops on a
-// Fragment extension so RATE mode can still rate-limit first-fragment UDP.
+// IPv6 Fragment header (fixed 8 bytes).
 struct ip6_frag_hdr {
     __u8 nexthdr;
     __u8 reserved;
     __be16 frag_off;
     __be32 identification;
 };
+
+#define IP6_FRAG_OFFSET 0xFFF8 // in bytes, after bpf_ntohs
 
 // account_egress_v4/v6 add this packet's length to the client's cumulative
 // counter. The add is atomic because the same client can be transmitted to from
@@ -792,60 +809,110 @@ static __always_inline __u8 estimate_payload_entropy(void *payload_start, void *
 // Count IPv6 extension headers
 // Generic IPv6 extension header: next-header byte + length in 8-octet units
 // (excluding the first 8 octets), matching Hop-by-Hop/Routing/Destination
-// Options. The Fragment header is a fixed 8 bytes and is reported to the caller
-// rather than skipped, so the fragment-drop policy still applies.
+// Options. The Fragment header is a fixed 8 bytes; its second byte is
+// reserved, not a length.
 struct ipv6_ext_hdr {
     __u8 next_hdr;
     __u8 hdr_ext_len;
 };
 
-// parse_ipv6_l4 walks the IPv6 extension-header chain to find the true
+// ipv6_l4_walk walks the IPv6 extension-header chain at l3_off to find the true
 // upper-layer protocol and the offset of its header. Dispatching on
 // ip6->nexthdr directly lets a single extension header hide the L4 protocol and
 // bypass every IPv6 check, so every L4 decision must run off this result.
 //
-// Returns 0 on success, setting *l4_proto, *l4_hdr, *ext_count. Success
-// includes the case of exactly MAX_IPV6_EXT_HEADERS extension headers followed
-// by a valid upper-layer protocol: the L4 discovered at the supported limit is
-// still dispatched. A Fragment header stops the walk and is returned as the
-// protocol.
+// Returns the L4 offset from the IPv6 header, with the protocol and
+// IPV6_L4_FRAG packed above it (see parse_ipv6_l4). Success includes the case
+// of exactly MAX_IPV6_EXT_HEADERS extension headers followed by a valid
+// upper-layer protocol: the L4 discovered at the supported limit is still
+// dispatched.
+//
+// A Fragment header sets IPV6_L4_FRAG. At offset 0 (a first fragment, or an
+// atomic one that is the whole packet) the walk continues behind it, as the
+// receiver does. A later fragment has no headers to walk: the protocol is then
+// IP6_EXT_FRAGMENT and the offset that of the Fragment header.
 //
 // Returns -1 only when the chain cannot be inspected: it is truncated (a header
-// runs past data_end) or it still carries an extension header after
-// MAX_IPV6_EXT_HEADERS have been walked (over-limit). The caller treats -1 as
+// runs past data_end), it still carries an extension header after
+// MAX_IPV6_EXT_HEADERS have been walked (over-limit), it has a second Fragment
+// header, or a first fragment ends before its TCP or UDP header does. RFC 7112
+// requires the whole chain in the first fragment. The caller treats -1 as
 // "cannot inspect" and fails closed in enforcement mode while honoring
 // monitor/dry-run mode.
-static __always_inline int parse_ipv6_l4(struct ipv6hdr *ip6, void *data_end,
-                                         __u8 *l4_proto, void **l4_hdr, __u8 *ext_count) {
+//
+// Global, returning a plain number, so the verifier checks the walk once and
+// the code behind it once instead of once per possible chain length.
+#define IPV6_L4_OFF_MASK    0x7FFF
+#define IPV6_L4_PROTO_SHIFT 16
+#define IPV6_L4_FRAG        (1 << 24)
+
+__attribute__((noinline)) int ipv6_l4_walk(struct xdp_md *ctx, __u32 l3_off) {
+    if (!ctx)
+        return -1;
+    void *data = (void *)(long)ctx->data;
+    void *data_end = (void *)(long)ctx->data_end;
+    // In asm for the reason given in scrub_ipv6_entry.
+    __u64 off = l3_off;
+    asm volatile("%0 &= 0x1f" : "+r"(off));
+    struct ipv6hdr *ip6 = data + off;
+    if ((void *)(ip6 + 1) > data_end)
+        return -1;
+
     __u8 next = ip6->nexthdr;
     void *cur = (void *)(ip6 + 1);
-    __u8 count = 0;
+    __u32 l4_off = sizeof(*ip6);
+    int frag = 0;
 
     // Iterate one extra time (<= MAX) so that a chain of exactly
     // MAX_IPV6_EXT_HEADERS extension headers still gets its trailing L4
     // protocol dispatched instead of being rejected.
     #pragma unroll
     for (int i = 0; i <= MAX_IPV6_EXT_HEADERS; i++) {
-        if (next != IP6_EXT_HOPOPTS && next != IP6_EXT_ROUTING && next != IP6_EXT_DSTOPTS) {
-            // Fragment header or a real upper-layer protocol: stop here.
-            *l4_proto = next;
-            *l4_hdr = cur;
-            *ext_count = count;
-            return 0;
+        __u32 hdr_len = 8;
+        if (next == IP6_EXT_FRAGMENT) {
+            struct ip6_frag_hdr *fh = cur;
+            if (frag || (void *)(fh + 1) > data_end)
+                return -1;
+            frag = IPV6_L4_FRAG;
+            if (bpf_ntohs(fh->frag_off) & IP6_FRAG_OFFSET)
+                return l4_off | (IP6_EXT_FRAGMENT << IPV6_L4_PROTO_SHIFT) | frag;
+        } else if (next == IP6_EXT_HOPOPTS || next == IP6_EXT_ROUTING || next == IP6_EXT_DSTOPTS) {
+            struct ipv6_ext_hdr *eh = cur;
+            if ((void *)(eh + 1) > data_end)
+                return -1;
+            hdr_len = ((__u32)eh->hdr_ext_len + 1) * 8;
+        } else {
+            // The upper layer. A first fragment is judged by its declared
+            // length, not the frame's, as in ipv4_tiny_tcp_frag.
+            __u32 need = next == IPPROTO_TCP ? sizeof(struct tcphdr)
+                       : next == IPPROTO_UDP ? sizeof(struct udphdr) : 0;
+            if (frag && l4_off + need > sizeof(*ip6) + bpf_ntohs(ip6->payload_len))
+                return -1;
+            return l4_off | ((__u32)next << IPV6_L4_PROTO_SHIFT) | frag;
         }
-        if (count >= MAX_IPV6_EXT_HEADERS)
+        if (i == MAX_IPV6_EXT_HEADERS)
             return -1; // still an extension header past the limit: over-limit
-        struct ipv6_ext_hdr *eh = cur;
-        if ((void *)(eh + 1) > data_end)
-            return -1;
-        __u32 hdr_len = ((__u32)eh->hdr_ext_len + 1) * 8;
-        next = eh->next_hdr;
+        next = ((struct ipv6_ext_hdr *)cur)->next_hdr;
         cur += hdr_len;
+        l4_off += hdr_len;
         if (cur > data_end)
             return -1;
-        count++;
     }
     return -1; // unreachable, but keeps the verifier and compiler happy
+}
+
+// parse_ipv6_l4 unpacks ipv6_l4_walk; returns 0, or -1 if the chain cannot be
+// inspected. For a later fragment *l4_proto is IP6_EXT_FRAGMENT and *l4_hdr
+// its Fragment header; *is_frag is set for every fragment.
+static __always_inline int parse_ipv6_l4(struct xdp_md *ctx, struct ipv6hdr *ip6, __u32 l3_off,
+                                         __u8 *l4_proto, void **l4_hdr, __u8 *is_frag) {
+    int l4 = ipv6_l4_walk(ctx, l3_off);
+    if (l4 < 0)
+        return -1;
+    *l4_proto = (l4 >> IPV6_L4_PROTO_SHIFT) & 0xFF;
+    *l4_hdr = (void *)ip6 + (l4 & IPV6_L4_OFF_MASK);
+    *is_frag = (l4 & IPV6_L4_FRAG) != 0;
+    return 0;
 }
 
 // --- Shared XDP stages ---
@@ -1016,6 +1083,11 @@ static __always_inline int check_l4_v4(struct xdp_md *ctx, struct iphdr *ip, voi
         }
     }
 
+    if (ipv4_tiny_tcp_frag(ip)) {
+        emit_incident_v4(ctx, saddr, INCIDENT_MALFORMED, now);
+        return is_monitor ? CHECK_STOP : CHECK_DROP;
+    }
+
     if (ip->protocol == IPPROTO_TCP) {
         if (ip->frag_off & bpf_htons(IP_OFFSET))
             return CHECK_STOP;
@@ -1048,9 +1120,37 @@ static __always_inline int check_l4_v4(struct xdp_md *ctx, struct iphdr *ip, voi
     return CHECK_CONTINUE;
 }
 
-static __always_inline int check_l4_v6(struct xdp_md *ctx, __u8 l4_proto, void *l4_hdr, void *data_end,
+// l4_proto, l4_hdr and is_frag come from parse_ipv6_l4.
+static __always_inline int check_l4_v6(struct xdp_md *ctx, __u8 l4_proto, void *l4_hdr, int is_frag, void *data_end,
                                        struct in6_addr *saddr, __u64 now, int is_monitor) {
-    if (l4_proto == IPPROTO_ICMPV6) {
+    // DROP mode hard-drops every IPv6 fragment. RATE mode checks fragments like
+    // any other packet, so low-MTU paths are not unconditionally blackholed.
+    if (is_frag && udp_frag_mode() == UDP_FRAG_MODE_DROP) {
+        emit_incident_v6(ctx, saddr, INCIDENT_UDP_FRAG, now);
+        if (!is_monitor) return CHECK_DROP;
+    }
+
+    // A later fragment carries no L4 header, only the first header behind its
+    // Fragment header, which is a hint: the receiver uses the first fragment's.
+    __u8 rate_proto = l4_proto;
+    if (l4_proto == IP6_EXT_FRAGMENT) {
+        struct ip6_frag_hdr *fh = l4_hdr;
+        if ((void *)(fh + 1) > data_end) return CHECK_STOP;
+        rate_proto = fh->nexthdr;
+        // Starts inside the TCP header; see ipv4_tiny_tcp_frag.
+        if (rate_proto == IPPROTO_TCP &&
+            (bpf_ntohs(fh->frag_off) & IP6_FRAG_OFFSET) < sizeof(struct tcphdr)) {
+            emit_incident_v6(ctx, saddr, INCIDENT_MALFORMED, now);
+            return is_monitor ? CHECK_STOP : CHECK_DROP;
+        }
+        // The protocol sits behind headers only the first fragment has. Hold
+        // it to the UDP limit rather than let it pass uncounted.
+        if (rate_proto == IP6_EXT_HOPOPTS || rate_proto == IP6_EXT_ROUTING ||
+            rate_proto == IP6_EXT_DSTOPTS || rate_proto == IP6_EXT_FRAGMENT)
+            rate_proto = IPPROTO_UDP;
+    }
+
+    if (rate_proto == IPPROTO_ICMPV6) {
         __u32 limit = config_limit(CONFIG_KEY_ICMP_LIMIT, DEFAULT_ICMP_LIMIT); // Shared threshold
         __u8 first_trip = 0;
         if (check_rate_limit(&icmp_rates_v6, saddr, limit, now, &first_trip)) {
@@ -1060,37 +1160,13 @@ static __always_inline int check_l4_v6(struct xdp_md *ctx, __u8 l4_proto, void *
         }
     }
 
-    if (l4_proto == IPPROTO_UDP) {
+    if (rate_proto == IPPROTO_UDP) {
         __u32 limit = config_limit(CONFIG_KEY_UDP_LIMIT, DEFAULT_UDP_LIMIT); // Shared threshold
         __u8 first_trip = 0;
         if (check_rate_limit(&udp_rates_v6, saddr, limit, now, &first_trip)) {
             if (first_trip)
-                emit_incident_v6(ctx, saddr, INCIDENT_UDP_RATE, now);
+                emit_incident_v6(ctx, saddr, is_frag ? INCIDENT_UDP_FRAG : INCIDENT_UDP_RATE, now);
             if (!is_monitor) return CHECK_DROP;
-        }
-    }
-
-    // IPv6 Fragment extension header. DROP mode keeps the legacy hard drop.
-    // RATE mode rate-limits every UDP fragment and otherwise passes so
-    // low-MTU paths are not unconditionally blackholed.
-    if (l4_proto == IP6_EXT_FRAGMENT) {
-        if (udp_frag_mode() == UDP_FRAG_MODE_DROP) {
-            emit_incident_v6(ctx, saddr, INCIDENT_UDP_FRAG, now);
-            if (!is_monitor) return CHECK_DROP;
-        } else {
-            struct ip6_frag_hdr *fh = l4_hdr;
-            if ((void *)(fh + 1) <= data_end) {
-                // RFC 8200 4.5: every fragment of one packet carries the same Next Header.
-                if (fh->nexthdr == IPPROTO_UDP) {
-                    __u32 limit = config_limit(CONFIG_KEY_UDP_LIMIT, DEFAULT_UDP_LIMIT);
-                    __u8 first_trip = 0;
-                    if (check_rate_limit(&udp_rates_v6, saddr, limit, now, &first_trip)) {
-                        if (first_trip)
-                            emit_incident_v6(ctx, saddr, INCIDENT_UDP_FRAG, now);
-                        if (!is_monitor) return CHECK_DROP;
-                    }
-                }
-            }
         }
     }
 
@@ -1193,8 +1269,8 @@ int xdp_filter(struct xdp_md *ctx) {
         // check below, so all L4 decisions run off this walk.
         __u8 l4_proto = 0;
         void *l4_hdr = (void *)(ip6 + 1);
-        __u8 ext_count = 0;
-        if (parse_ipv6_l4(ip6, data_end, &l4_proto, &l4_hdr, &ext_count) < 0) {
+        __u8 is_frag = 0;
+        if (parse_ipv6_l4(ctx, ip6, cursor - data, &l4_proto, &l4_hdr, &is_frag) < 0) {
             // Extension-header chain truncated or longer than we walk: we
             // cannot locate L4 to enforce on it. Fail closed in enforcement
             // (drop) rather than fail open, mirroring the deep-VLAN policy
@@ -1204,7 +1280,7 @@ int xdp_filter(struct xdp_md *ctx) {
             return XDP_PASS;
         }
 
-        if (check_l4_v6(ctx, l4_proto, l4_hdr, data_end, &saddr, now, is_monitor) == CHECK_DROP)
+        if (check_l4_v6(ctx, l4_proto, l4_hdr, is_frag, data_end, &saddr, now, is_monitor) == CHECK_DROP)
             return XDP_DROP;
     }
 
@@ -1720,8 +1796,9 @@ static __always_inline void rule_pkt_v4(struct rule_pkt *p, struct iphdr *ip, vo
     p->len = bpf_ntohs(ip->tot_len);
     p->proto = ip->protocol;
     p->is_frag = (ip->frag_off & bpf_htons(IP_MF | IP_OFFSET)) != 0;
-    // Later fragments carry payload where the L4 header would be.
-    if (ip->frag_off & bpf_htons(IP_OFFSET))
+    // Later fragments carry payload where the L4 header would be, and tiny
+    // ones only part of it.
+    if ((ip->frag_off & bpf_htons(IP_OFFSET)) || ipv4_tiny_tcp_frag(ip))
         return;
     __u32 ihl = ip->ihl;
     if (ihl < 5 || ihl > 15)
@@ -1730,22 +1807,19 @@ static __always_inline void rule_pkt_v4(struct rule_pkt *p, struct iphdr *ip, vo
 }
 
 static __always_inline void rule_pkt_v6(struct rule_pkt *p, struct ipv6hdr *ip6, __u8 l4_proto,
-                                        void *l4_hdr, void *data_end) {
+                                        void *l4_hdr, int is_frag, void *data_end) {
     __builtin_memcpy(p->src, &ip6->saddr, 16);
     __builtin_memcpy(p->dst, &ip6->daddr, 16);
     p->v6 = 1;
     p->len = bpf_ntohs(ip6->payload_len) + sizeof(struct ipv6hdr);
     p->proto = l4_proto;
+    p->is_frag = is_frag;
     if (l4_proto == IP6_EXT_FRAGMENT) {
+        // Later fragment: no L4 header, so no ports or flags.
         struct ip6_frag_hdr *fh = l4_hdr;
-        p->is_frag = 1;
-        if ((void *)(fh + 1) > data_end)
-            return;
-        p->proto = fh->nexthdr;
-        if (bpf_ntohs(fh->frag_off) & 0xFFF8)
-            return;
-        l4_proto = fh->nexthdr;
-        l4_hdr = fh + 1;
+        if ((void *)(fh + 1) <= data_end)
+            p->proto = fh->nexthdr;
+        return;
     }
     rule_pkt_ports(p, l4_proto, l4_hdr, data_end);
 }
@@ -2511,9 +2585,9 @@ static __always_inline int scrub_ipv4(struct xdp_md *ctx, struct ethhdr *eth, vo
         int rv = scrub_eval_rules(ctx, &rp, now, is_monitor);
         if (rv == RULE_VERDICT_DROP)
             return scrub_drop(ctx, &rp, SCRUB_FAMILY_V4, 1);
-        // CHECK_STOP (TCP header not locatable) forwards, as host mode passes
-        // it: dropping would break fragmented TCP whose later fragments carry
-        // no header.
+        // CHECK_STOP (no TCP header in this packet) forwards, as host mode
+        // passes it: dropping would break fragmented TCP, whose later fragments
+        // carry no header. Fragments that split the header are dropped.
         if (rv != RULE_VERDICT_PASS &&
             (check_policy_v4(ctx, saddr, now, &is_monitor) == CHECK_DROP ||
              check_blocked_v4(ctx, saddr, now, is_monitor) == CHECK_DROP ||
@@ -2557,13 +2631,13 @@ static __always_inline int scrub_ipv6(struct xdp_md *ctx, struct ethhdr *eth, vo
     struct scrub_hs hs = {};
     __u8 l4_proto = 0;
     void *l4_hdr = (void *)(ip6 + 1);
-    __u8 ext_count = 0;
-    int l4_ok = parse_ipv6_l4(ip6, data_end, &l4_proto, &l4_hdr, &ext_count) == 0;
+    __u8 is_frag = 0;
+    int l4_ok = parse_ipv6_l4(ctx, ip6, l3_off, &l4_proto, &l4_hdr, &is_frag) == 0;
     // Rules and fingerprints use L4 fields, so they only see packets whose
     // header chain parsed; a malformed chain keeps its host-mode handling.
     struct rule_pkt rp = {};
     if (l4_ok) {
-        rule_pkt_v6(&rp, ip6, l4_proto, l4_hdr, data_end);
+        rule_pkt_v6(&rp, ip6, l4_proto, l4_hdr, is_frag, data_end);
         rp.ttl = ip6->hop_limit;
     }
     if (!source_allowlisted_v6(&saddr)) {
@@ -2580,7 +2654,7 @@ static __always_inline int scrub_ipv6(struct xdp_md *ctx, struct ethhdr *eth, vo
                 emit_incident_v6(ctx, &saddr, INCIDENT_MALFORMED, now);
                 return scrub_malformed(ctx, SCRUB_FAMILY_V6, is_monitor);
             }
-            if (check_l4_v6(ctx, l4_proto, l4_hdr, data_end, &saddr, now, is_monitor) == CHECK_DROP)
+            if (check_l4_v6(ctx, l4_proto, l4_hdr, is_frag, data_end, &saddr, now, is_monitor) == CHECK_DROP)
                 return scrub_drop(ctx, &rp, SCRUB_FAMILY_V6, 1);
         }
         if (scrub_syncookies && rv != RULE_VERDICT_PASS && rp.has_tcp) {

@@ -1,5 +1,26 @@
 # PacketYeeter Changelog
 
+## 2026-12-26 - Security: fragments no longer bypass the XDP filters
+
+Upgrade collectors in both modes. A sender could hide a packet from the filters
+by fragmenting it, or by marking it as a fragment:
+
+- IPv6: the headers behind a Fragment header were not inspected, except for UDP
+  directly behind it. ICMPv6 floods and bad TCP flags passed with a Fragment
+  header alone; with a Destination Options header after it, so did the UDP rate
+  limit, runtime rules and SYN cookies. First and atomic fragments now go
+  through the same checks as unfragmented packets.
+- IPv4: TCP split so that the first fragment ends inside the 20-byte TCP header
+  passed port and flag rules, the bad-flags check and SYN cookies.
+
+**Stricter by default.** These are now dropped as incident `malformed`,
+whatever `-udp-frag-mode` says: TCP fragments that split the TCP header (IPv4
+and IPv6), IPv6 first fragments without the complete header chain (RFC 7112),
+and IPv6 packets with two Fragment headers. ICMPv6 fragments now count against
+the ICMP limit, as IPv4 ones already did. Ordinary fragmented traffic is not
+affected. See [Fragments](docs/operations.md#fragments) for checking a node in
+`-dry-run` first.
+
 ## 2026-12-19 - Go 1.27.5 and module refresh
 
 - Build with Go 1.27.5 (go.mod, Dockerfile, `deploy.sh` with a pinned
