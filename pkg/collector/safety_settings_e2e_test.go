@@ -1,9 +1,9 @@
 //go:build linux && e2e_ebpf
 
 // Checks against the real kernel maps that a collector whose safety settings
-// do not apply never attaches. Needs root and `make bpf`:
+// do not apply never attaches. Needs root:
 //
-//	sudo -E go test -tags e2e_ebpf -run TestSafetySettings -v ./pkg/collector/
+//	make e2e-startup-test
 package collector
 
 import (
