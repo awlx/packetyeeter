@@ -2,7 +2,8 @@
 
 // Runs xdp_scrub through BPF_PROG_TEST_RUN to check what it refuses to forward
 // or trust: declared lengths, impossible sources, IPv4 options and neighbour
-// discovery from off link. Requires root and `make bpf`:
+// discovery from off link; and that it still fits the stack of older kernels.
+// Requires root and `make bpf`:
 //
 //	sudo -E go test -tags e2e_ebpf -run ScrubChecks -v ./pkg/collector/
 package collector
@@ -10,6 +11,7 @@ package collector
 import (
 	"bytes"
 	"net"
+	"strings"
 	"testing"
 	"time"
 
@@ -17,6 +19,7 @@ import (
 	"PacketYeeter/pkg/collector/ebpf"
 
 	cebpf "github.com/cilium/ebpf"
+	"github.com/cilium/ebpf/asm"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
@@ -230,5 +233,56 @@ func TestScrubChecksNeighbourDiscoveryHopLimit(t *testing.T) {
 	}
 	if got := runProg(t, coll.Programs["xdp_scrub"], icmp(vBlocked6, 128, 255), 1); got != xdpDrop {
 		t.Errorf("echo from a blocked source, hop limit 255: verdict %d, want XDP_DROP", got)
+	}
+}
+
+// With SYN cookies on, xdp_scrub calls deep enough that older kernels (6.8 and
+// before) reject it if a function on the way gains a little stack: they round
+// each one up to 32 bytes and allow 512 in total. Newer kernels round to 16, so
+// loading the program there does not show it.
+func TestScrubChecksStackFitsOldKernels(t *testing.T) {
+	spec, err := cebpf.LoadCollectionSpec(bpfObjPath())
+	if err != nil {
+		t.Fatalf("load spec %s (run make bpf): %v", bpfObjPath(), err)
+	}
+	for _, prog := range []string{"xdp_filter", "xdp_scrub"} {
+		stack := map[string]int{}
+		calls := map[string][]string{}
+		var fn string
+		var prev asm.Instruction
+		for _, ins := range spec.Programs[prog].Instructions {
+			if ins.Symbol() != "" && !strings.HasPrefix(ins.Symbol(), "LBB") {
+				fn = ins.Symbol()
+				stack[fn] = 0
+			}
+			depth := 0
+			switch class := ins.OpCode.Class(); {
+			case class.IsStore() && ins.Dst == asm.RFP, class.IsLoad() && ins.Src == asm.RFP:
+				depth = -int(ins.Offset)
+			case class.IsALU() && ins.OpCode.ALUOp() == asm.Add && prev.OpCode.ALUOp() == asm.Mov &&
+				prev.Src == asm.RFP && prev.Dst == ins.Dst:
+				depth = -int(ins.Constant)
+			case ins.IsFunctionReference():
+				calls[fn] = append(calls[fn], ins.Reference())
+			}
+			stack[fn] = max(stack[fn], depth)
+			prev = ins
+		}
+		var deepest func(fn string) int
+		deepest = func(fn string) int {
+			below := 0
+			for _, c := range calls[fn] {
+				if _, ok := stack[c]; !ok {
+					t.Fatalf("%s calls unknown function %q", fn, c)
+				}
+				below = max(below, deepest(c))
+			}
+			return (max(stack[fn], 1)+31)/32*32 + below
+		}
+		total := deepest(prog)
+		t.Logf("%s: %d bytes, per function %v", prog, total, stack)
+		if total > 512 {
+			t.Errorf("%s needs %d bytes of stack, over the 512 that older kernels allow: %v", prog, total, stack)
+		}
 	}
 }

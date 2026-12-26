@@ -2668,22 +2668,24 @@ static __always_inline int scrub_ipv6(struct xdp_md *ctx, struct ethhdr *eth, vo
     if ((void *)(ip6 + 1) > data_end || ip6->version != 6)
         return scrub_malformed(ctx, SCRUB_FAMILY_V6, is_monitor);
 
-    struct in6_addr daddr = ip6->daddr;
-    if (scrub_link_scope_v6(&daddr))
+    // Pointers into the packet, not copies: with SYN cookies on, this function,
+    // xdp_scrub and scrub_syncookie share 512 bytes of stack, and older
+    // verifiers (Linux 6.8 and before) round each up to 32 bytes.
+    struct in6_addr *saddr = &ip6->saddr, *daddr = &ip6->daddr;
+    if (scrub_link_scope_v6(daddr))
         return scrub_verdict(ctx, SCRUB_VERDICT_LOCAL, SCRUB_FAMILY_V6, XDP_PASS);
 
     __u64 now = bpf_ktime_get_ns();
-    struct in6_addr saddr = ip6->saddr;
-    if (bpf_map_lookup_elem(&local_addrs_v6, &daddr)) {
-        if (!scrub_is_nd(ip6, data_end) && !source_allowlisted_v6(&saddr) &&
-            (check_policy_v6(ctx, &saddr, now, &is_monitor) == CHECK_DROP ||
-             check_blocked_v6(ctx, &saddr, now, is_monitor) == CHECK_DROP))
+    if (bpf_map_lookup_elem(&local_addrs_v6, daddr)) {
+        if (!scrub_is_nd(ip6, data_end) && !source_allowlisted_v6(saddr) &&
+            (check_policy_v6(ctx, saddr, now, &is_monitor) == CHECK_DROP ||
+             check_blocked_v6(ctx, saddr, now, is_monitor) == CHECK_DROP))
             return scrub_verdict(ctx, SCRUB_VERDICT_DROP, SCRUB_FAMILY_V6, XDP_DROP);
         return scrub_verdict(ctx, SCRUB_VERDICT_LOCAL, SCRUB_FAMILY_V6, XDP_PASS);
     }
 
-    if (scrub_bogus_src_v6(&saddr, &daddr)) { // see scrub_ipv4
-        emit_incident_v6(ctx, &saddr, INCIDENT_MALFORMED, now);
+    if (scrub_bogus_src_v6(saddr, daddr)) { // see scrub_ipv4
+        emit_incident_v6(ctx, saddr, INCIDENT_MALFORMED, now);
         if (!is_monitor)
             return scrub_verdict(ctx, SCRUB_VERDICT_DROP, SCRUB_FAMILY_V6, XDP_DROP);
     }
@@ -2700,21 +2702,21 @@ static __always_inline int scrub_ipv6(struct xdp_md *ctx, struct ethhdr *eth, vo
         rule_pkt_v6(&rp, ip6, l4_proto, l4_hdr, is_frag, data_end);
         rp.ttl = ip6->hop_limit;
     }
-    if (!source_allowlisted_v6(&saddr)) {
+    if (!source_allowlisted_v6(saddr)) {
         int rv = RULE_VERDICT_NONE;
         if (l4_ok)
             rv = scrub_eval_rules(ctx, &rp, now, is_monitor);
         if (rv == RULE_VERDICT_DROP)
             return scrub_drop(ctx, &rp, SCRUB_FAMILY_V6, 1);
         if (rv != RULE_VERDICT_PASS) {
-            if (check_policy_v6(ctx, &saddr, now, &is_monitor) == CHECK_DROP ||
-                check_blocked_v6(ctx, &saddr, now, is_monitor) == CHECK_DROP)
+            if (check_policy_v6(ctx, saddr, now, &is_monitor) == CHECK_DROP ||
+                check_blocked_v6(ctx, saddr, now, is_monitor) == CHECK_DROP)
                 return scrub_drop(ctx, &rp, SCRUB_FAMILY_V6, l4_ok);
             if (!l4_ok) {
-                emit_incident_v6(ctx, &saddr, INCIDENT_MALFORMED, now);
+                emit_incident_v6(ctx, saddr, INCIDENT_MALFORMED, now);
                 return scrub_malformed(ctx, SCRUB_FAMILY_V6, is_monitor);
             }
-            if (check_l4_v6(ctx, l4_proto, l4_hdr, is_frag, data_end, &saddr, now, is_monitor) == CHECK_DROP)
+            if (check_l4_v6(ctx, l4_proto, l4_hdr, is_frag, data_end, saddr, now, is_monitor) == CHECK_DROP)
                 return scrub_drop(ctx, &rp, SCRUB_FAMILY_V6, 1);
         }
         if (scrub_syncookies && rv != RULE_VERDICT_PASS && rp.has_tcp) {
