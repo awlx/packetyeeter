@@ -188,10 +188,13 @@ one `bpf_ktime_get_ns` and one devmap redirect:
 | rules | array of maps + LPM, skipped while empty |
 | policy | LPM, skipped while empty |
 | `blocked_ips` | hash, skipped while empty |
-| `udp_rates` | shared LRU, atomic add |
-| `rate_gate` | array, only for sources not in `udp_rates` |
+| `rate_gate` | array |
+| `udp_rates` | shared LRU, atomic add; skipped for sources that sent little in the last second |
 | fingerprint | per-CPU hash |
 | `scrub_stats` | per-CPU array |
+
+With `-scrub-route-cache`, a per-CPU array lookup replaces `bpf_fib_lookup` for
+most packets.
 
 The rule-heavy scenario adds the walk over the rules covering the
 destination: 32 rules × (8+8 port ranges + 8 source prefixes). A summary of each

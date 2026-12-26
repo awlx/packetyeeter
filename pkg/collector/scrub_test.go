@@ -87,6 +87,8 @@ func TestValidateModeConfig(t *testing.T) {
 		"fingerprint sample 12":   {func(c *Config) { c.FingerprintSample = 12 }, false, 0},
 		"host with sample of 1":   {func(c *Config) { host(c); c.ScrubHandshakeSample = 1; c.FingerprintSample = 1 }, true, 0},
 		"host with sampling":      {func(c *Config) { host(c); c.ScrubHandshakeSample = 8; c.FingerprintSample = 8 }, true, 2},
+		"route cache":             {func(c *Config) { c.ScrubRouteCache = true }, true, 0},
+		"host with route cache":   {func(c *Config) { host(c); c.ScrubRouteCache = true }, true, 1},
 	} {
 		cfg := scrub
 		tc.mutate(&cfg)
