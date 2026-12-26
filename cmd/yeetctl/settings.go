@@ -16,6 +16,7 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/reflect/protoreflect"
+	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
 // Every scrub collector's settings come in one message, which can pass gRPC's
@@ -78,7 +79,7 @@ func writeSettings(w io.Writer, resp *apiv1.GetScrubSettingsResponse) {
 	n := 0
 	eachSetting(resp.GetOverrides(), func(name, value string) {
 		n++
-		fmt.Fprintf(w, "  %-24s %s\n", name, value)
+		fmt.Fprintf(w, "  %-24s %s%s\n", name, value, untilText(resp.GetExpiresAt()[name]))
 	})
 	if n == 0 {
 		fmt.Fprintln(w, "  none")
@@ -86,10 +87,13 @@ func writeSettings(w io.Writer, resp *apiv1.GetScrubSettingsResponse) {
 	for _, c := range resp.GetCollectors() {
 		st := c.GetStatus()
 		if st == nil {
-			fmt.Fprintf(w, "\nCollector %s: no status reported (starting, or an older release)\n", c.GetId())
+			fmt.Fprintf(w, "\nCollector %s: no status reported (starting, an older release, or not on a -scrub-client-names that is set)\n", c.GetId())
 			continue
 		}
 		fmt.Fprintf(w, "\nCollector %s (node %q, reported %s)\n", c.GetId(), st.GetNode(), c.GetReportedAt().AsTime().UTC().Format(time.RFC3339))
+		if !c.GetTrusted() {
+			fmt.Fprintln(w, "  its certificate is not on -scrub-client-names, so this report may be made up")
+		}
 		if st.GetDryRun() {
 			fmt.Fprintln(w, "  dry-run: nothing is dropped")
 		}
@@ -109,6 +113,13 @@ func writeSettings(w io.Writer, resp *apiv1.GetScrubSettingsResponse) {
 			fmt.Fprintf(w, "  rule set rejected: %q\n", e)
 		}
 	}
+}
+
+func untilText(t *timestamppb.Timestamp) string {
+	if t == nil {
+		return ""
+	}
+	return " (until " + t.AsTime().UTC().Format(time.RFC3339) + ")"
 }
 
 // eachSetting calls f for every field present in s, in field order.
@@ -170,12 +181,18 @@ func settingsUpdateCmd(args []string, stdout, stderr io.Writer) int {
 	fs.SetOutput(stderr)
 	af := addAnalyzerFlags(fs, true)
 	unset := fs.String("clear", "", "Comma-separated settings to stop overriding, so collectors return to their startup flags")
+	expiresIn := fs.Duration("expires-in", 0, "End the settings in the file after this long, e.g. 2h (0: when cleared)")
+	broad := fs.Bool("allow-broad-prefixes", false, "Accept allowlist and policy prefixes shorter than /8 (IPv4) or /16 (IPv6); needs -expires-in")
 	dryRun := fs.Bool("dry-run", false, "Validate locally and print the request, without calling the analyzer")
 	jsonOut := fs.Bool("json", false, "Print the UpdateScrubSettingsResponse as JSON")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
-	req := &apiv1.UpdateScrubSettingsRequest{Clear: grpctls.ParseNames(*unset)}
+	now := time.Now()
+	req := &apiv1.UpdateScrubSettingsRequest{Clear: grpctls.ParseNames(*unset), AllowBroadPrefixes: *broad}
+	if *expiresIn != 0 {
+		req.ExpiresAt = timestamppb.New(now.Add(*expiresIn))
+	}
 	if fs.NArg() > 1 || (fs.NArg() == 0 && len(req.Clear) == 0) {
 		fmt.Fprintln(stderr, "usage: yeetctl settings update [flags] [-clear name,...] [file|-]")
 		return 2
@@ -190,7 +207,7 @@ func settingsUpdateCmd(args []string, stdout, stderr io.Writer) int {
 			return exitCode(stderr, cmd, fmt.Errorf("parse %s as ScrubSettings: %w", fs.Arg(0), err))
 		}
 	}
-	if _, err := scrubrules.UpdateSettings(nil, req.Set, req.Clear); err != nil {
+	if err := scrubrules.CheckSettingsUpdate(req, now); err != nil {
 		return exitCode(stderr, cmd, err)
 	}
 	if *dryRun {
@@ -223,7 +240,7 @@ func settingsUpdateCmd(args []string, stdout, stderr io.Writer) int {
 	n := 0
 	eachSetting(resp.GetOverrides(), func(name, value string) {
 		n++
-		fmt.Fprintf(stdout, "  %-24s %s\n", name, value)
+		fmt.Fprintf(stdout, "  %-24s %s%s\n", name, value, untilText(resp.GetExpiresAt()[name]))
 	})
 	if n == 0 {
 		fmt.Fprintln(stdout, "  none")

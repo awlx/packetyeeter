@@ -346,3 +346,22 @@ func TestSettingsKeepExemptionsUntilPolicyIsGone(t *testing.T) {
 		t.Fatalf("failed exemption: errs = %v, prefixes = %v", errs, f.prefixes)
 	}
 }
+
+func TestAnalyzerAddressIsNotBlocked(t *testing.T) {
+	c := scrubTestCollector(t)
+	e, _ := testSettings(t)
+	c.settings = e
+	e.setAnalyzer(&net.TCPAddr{IP: net.IPv4(198, 51, 100, 7)})
+	for ip, want := range map[string]bool{"198.51.100.7": true, "198.51.100.8": false, "::1": false} {
+		if got := e.isAnalyzer(net.ParseIP(ip)); got != want {
+			t.Errorf("isAnalyzer(%s) = %v", ip, got)
+		}
+	}
+	// Reaching the maps, which are not loaded here, would log an error.
+	var out strings.Builder
+	c.Logger.SetOutput(&out)
+	c.executeCommand(&apiv1.Command{Type: apiv1.CommandType_COMMAND_BLOCK_IP, Ip: net.ParseIP("198.51.100.7").To4()})
+	if !strings.Contains(out.String(), "Ignoring a block") {
+		t.Errorf("log = %q", out.String())
+	}
+}

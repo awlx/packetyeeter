@@ -824,6 +824,10 @@ func (c *Collector) executeCommand(cmd *apiv1.Command) {
 
 	switch cmd.Type {
 	case apiv1.CommandType_COMMAND_BLOCK_IP:
+		if c.settings != nil && c.settings.isAnalyzer(ip) {
+			logger.Warn("Ignoring a block of the analyzer's own address")
+			return
+		}
 		if err := c.Maps.BlockIP(ip, cmd.Reason, logrus.Fields{
 			"source":   cmd.Source,
 			"duration": cmd.DurationSeconds,

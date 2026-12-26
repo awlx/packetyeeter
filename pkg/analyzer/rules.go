@@ -201,7 +201,7 @@ func (a *Analyzer) PushRules(ctx context.Context, rs *apiv1.RuleSet) (*apiv1.Pus
 
 // ListRules returns the rules held for scrub collectors.
 func (a *Analyzer) ListRules(_ context.Context, req *apiv1.ListRulesRequest) (*apiv1.ListRulesResponse, error) {
-	if err := a.checkRuleAPI(); err != nil {
+	if err := a.checkRuleAccess(); err != nil {
 		return nil, err
 	}
 	return &apiv1.ListRulesResponse{
@@ -212,7 +212,7 @@ func (a *Analyzer) ListRules(_ context.Context, req *apiv1.ListRulesRequest) (*a
 
 // UpdateRules changes single rules of one scope.
 func (a *Analyzer) UpdateRules(ctx context.Context, req *apiv1.UpdateRulesRequest) (*apiv1.UpdateRulesResponse, error) {
-	if err := a.checkRuleAPI(); err != nil {
+	if err := a.checkRuleAccess(); err != nil {
 		return nil, err
 	}
 	scope, now := req.GetScope(), time.Now()
@@ -250,6 +250,44 @@ func (a *Analyzer) checkRuleAPI() error {
 	return nil
 }
 
+// restrictedAccess reports whether only clients the operator named may call
+// the RPCs of checkRuleAccess, or the operator gave that up.
+func (a *Analyzer) restrictedAccess() bool {
+	return len(a.Config.ControlClientNames) > 0 || a.Config.InsecureRuleAPI
+}
+
+// checkRuleAccess guards the RPCs that read rules back or change filters
+// without an expiry. PushRules only needs checkRuleAPI, so that controllers
+// in use before these RPCs keep working.
+func (a *Analyzer) checkRuleAccess() error {
+	if err := a.checkRuleAPI(); err != nil {
+		return err
+	}
+	if !a.restrictedAccess() {
+		return status.Error(codes.PermissionDenied, "this call needs an analyzer with mTLS (-tls-client-ca) and -control-client-names (or, in a lab, -insecure-rule-api)")
+	}
+	return nil
+}
+
+func (a *Analyzer) logRuleAPIAccess() {
+	if len(a.Config.ControlClientNames) == 0 {
+		if a.Config.InsecureRuleAPI {
+			logrus.Warn("-insecure-rule-api: any client that can connect may read and change all rules and scrub filter settings")
+		} else {
+			logrus.Warn("PushRules is open to any client that can connect, and the other rule and settings calls are refused; set -tls-client-ca and -control-client-names")
+		}
+	}
+	if len(a.Config.ScrubClientNames) == 0 {
+		logrus.Warn("Rules and filter settings are sent to any client that announces itself as a scrub collector; restrict them with -scrub-client-names")
+	}
+}
+
+// receivesRules reports whether cs is sent the rules and settings and may report
+// a status: a scrub collector, on -scrub-client-names if that is set.
+func (a *Analyzer) receivesRules(cs *collectorStream) bool {
+	return cs.isScrub() && (cs.certTrusted || len(a.Config.ScrubClientNames) == 0)
+}
+
 // wireRules validates rules pushed for scope and returns copies keyed by
 // their wire id. Errors are gRPC status errors.
 func wireRules(scope string, rules []*apiv1.Rule, now time.Time) (map[string]*apiv1.Rule, error) {
@@ -258,8 +296,12 @@ func wireRules(scope string, rules []*apiv1.Rule, now time.Time) (map[string]*ap
 	}
 	wire := make(map[string]*apiv1.Rule, len(rules))
 	for _, r := range rules {
-		if _, err := scrubrules.Parse(r, now); err != nil {
+		parsed, err := scrubrules.Parse(r, now)
+		if err != nil {
 			return nil, status.Error(codes.InvalidArgument, err.Error())
+		}
+		if parsed.Dst.Addr().Is4In6() {
+			return nil, status.Errorf(codes.InvalidArgument, "rule %q: dst_prefix %s is an IPv4-mapped IPv6 prefix, which matches no traffic; use the IPv4 form", r.GetId(), r.GetDstPrefix())
 		}
 		w := proto.Clone(r).(*apiv1.Rule)
 		w.Id = scope + ruleScopeSep + r.GetId()
@@ -283,7 +325,11 @@ func (a *Analyzer) rulesChanged(ctx context.Context, fields logrus.Fields, msg s
 // change rather than per collector or resync since the stream reports
 // decisions, and sends them to every scrub collector.
 func (a *Analyzer) distribute(ctx context.Context, fields logrus.Fields, msg string) uint32 {
-	a.publishCommand(a.ruleSetCommand())
+	cmd := a.ruleSetCommand()
+	if !a.restrictedAccess() {
+		cmd.Settings = nil // GetScrubSettings would refuse them too
+	}
+	a.publishCommand(cmd)
 	n := a.syncScrubCollectors(ctx)
 	logrus.WithFields(fields).WithFields(logrus.Fields{
 		"collectors": n,
@@ -298,7 +344,7 @@ func (a *Analyzer) syncScrubCollectors(ctx context.Context) int {
 	a.collectorsMu.RLock()
 	var scrub []*collectorStream
 	for _, cs := range a.collectors {
-		if cs.isScrub() {
+		if a.receivesRules(cs) {
 			scrub = append(scrub, cs)
 		}
 	}
@@ -369,7 +415,13 @@ func (a *Analyzer) runRuleSyncs(cs *collectorStream) {
 		}
 		cs.syncMu.Unlock()
 
-		err := a.sendLocked(cs, a.ruleSetCommand())
+		cmd := a.ruleSetCommand()
+		if !a.receivesRules(cs) {
+			// An empty set tells it nothing, but puts it on its startup flags
+			// and lets its -readyz-analyzer-grace check pass.
+			cmd.Rules.Upsert, cmd.Settings = nil, nil
+		}
+		err := a.sendLocked(cs, cmd)
 		if err == nil {
 			metrics.RuleDeltasSent.Inc()
 		}
@@ -428,7 +480,7 @@ func (a *Analyzer) handleRoleSignal(collectorID string, cs *collectorStream, sig
 		"node":      sig.GetMetadata()["node"],
 	}).Info("Collector announced its role")
 	if role == "scrub" && !cs.certTrusted && len(a.Config.ScrubClientNames) > 0 && cs.warnedUntrusted.CompareAndSwap(false, true) {
-		logrus.WithField("collector", collectorID).Warn("Collector announced scrub mode but its certificate is not on -scrub-client-names; its blocks are not fanned out to other scrub collectors and it receives none")
+		logrus.WithField("collector", collectorID).Warn("Collector announced scrub mode but its certificate is not on -scrub-client-names; its blocks are not fanned out to other scrub collectors, and it receives none and no rules or filter settings")
 	}
 	// Only on becoming scrub: repeated announcements must not pile up
 	// goroutines behind a send that blocks.

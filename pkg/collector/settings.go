@@ -152,6 +152,15 @@ func (e *settingsEngine) setAnalyzer(a net.Addr) {
 	e.analyzer = tcp.AddrPort().Addr().Unmap().WithZone("")
 }
 
+func (e *settingsEngine) isAnalyzer(ip net.IP) bool {
+	a, ok := netip.AddrFromSlice(ip)
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return ok && e.analyzer.IsValid() && a.Unmap() == e.analyzer
+}
+
+func (e *settingsEngine) addAllowed(n *net.IPNet, _ bool) error { return e.allow(n) }
+
 func (e *settingsEngine) applySynCookies(want *apiv1.ScrubSettings) error {
 	cur := e.effective
 	if want.GetSynCookieMode() == cur.GetSynCookieMode() &&
@@ -189,12 +198,11 @@ func (e *settingsEngine) applySynCookies(want *apiv1.ScrubSettings) error {
 func (e *settingsEngine) applySources(want *apiv1.ScrubSettings, fail func(string, error)) {
 	cur, target := prefixSet(e.effective.GetAllowlist()), prefixSet(want.GetAllowlist())
 	defer func() { e.effective.Allowlist = &apiv1.CidrList{Cidrs: sortedPrefixes(cur)} }()
-	add := func(n *net.IPNet, _ bool) error { return e.allow(n) }
 
-	full := addPrefixes(cur, target, add) != nil
+	full := addPrefixes(cur, target, e.addAllowed) != nil
 	if full {
 		// Most likely the map is full: make room first after all.
-		err := errors.Join(removePrefixes(cur, target, e.disallow), addPrefixes(cur, target, add))
+		err := errors.Join(removePrefixes(cur, target, e.disallow), addPrefixes(cur, target, e.addAllowed))
 		if err != nil {
 			fail("allowlist", err)
 			fail("policy", errors.New("not changed, because the allowlist could not be"))

@@ -205,3 +205,19 @@ func TestRelaxedListsFitTheMaps(t *testing.T) {
 		t.Errorf("%d policy entries, startup entry %v", len(p), p["192.0.2.0/24"])
 	}
 }
+
+func TestCheckBroadPrefixes(t *testing.T) {
+	for cidr, ok := range map[string]bool{
+		"10.0.0.0/8": true, "8.0.0.0/7": false, "0.0.0.0/0": false, "2001:db8::/32": true, "2000::/16": true, "2000::/3": false, "::/0": false,
+	} {
+		for name, s := range map[string]*apiv1.ScrubSettings{
+			"allowlist": {Allowlist: &apiv1.CidrList{Cidrs: []string{cidr}}},
+			"block":     {Policy: policy(cidr, block)},
+			"monitor":   {Policy: policy(cidr, monitor)},
+		} {
+			if err := CheckBroadPrefixes(s); (err == nil) != ok {
+				t.Errorf("%s %s: err = %v", name, cidr, err)
+			}
+		}
+	}
+}

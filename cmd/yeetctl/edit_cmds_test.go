@@ -210,3 +210,19 @@ func TestEditsReportFailedSave(t *testing.T) {
 		t.Errorf("rules: exit %d, output %q, stderr %q", code, out, errOut)
 	}
 }
+
+func TestSettingsUpdateBroadAndExpiry(t *testing.T) {
+	f := &editAnalyzer{}
+	serve(t, f)
+	file := writeFile(t, "settings.json", `{"allowlist":{"cidrs":["0.0.0.0/0"]}}`)
+	for _, args := range [][]string{{file}, {"-allow-broad-prefixes", file}, {"-expires-in", "1h", file}, {"-expires-in", "-1h", file}} {
+		if code, _, errOut := run(settingsCLI, sub("update", args...)...); code != 1 || f.setReq != nil {
+			t.Errorf("%v: exit %d, stderr %q", args, code, errOut)
+		}
+	}
+	code, _, errOut := run(settingsCLI, sub("update", "-allow-broad-prefixes", "-expires-in", "1h", file)...)
+	left := time.Until(f.setReq.GetExpiresAt().AsTime())
+	if code != 0 || !f.setReq.GetAllowBroadPrefixes() || left > time.Hour || left < 59*time.Minute {
+		t.Fatalf("exit %d, stderr %q, request %v", code, errOut, f.setReq)
+	}
+}

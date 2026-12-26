@@ -105,6 +105,7 @@ func TestUpdateRulesIsAllOrNothing(t *testing.T) {
 		"removed twice":      {&apiv1.UpdateRulesRequest{Scope: "a", Remove: []string{"x", "x"}}, codes.InvalidArgument},
 		"upsert and remove":  {&apiv1.UpdateRulesRequest{Scope: "a", Upsert: []*apiv1.Rule{dropRule("x")}, Remove: []string{"x"}}, codes.InvalidArgument},
 		"upserted twice":     {&apiv1.UpdateRulesRequest{Scope: "a", Upsert: []*apiv1.Rule{dropRule("n"), dropRule("n")}}, codes.InvalidArgument},
+		"mapped prefix":      {&apiv1.UpdateRulesRequest{Scope: "a", Upsert: []*apiv1.Rule{testRule("n", "::ffff:192.0.2.0/120", apiv1.RuleAction_RULE_ACTION_DROP)}}, codes.InvalidArgument},
 		"invalid rule":       {&apiv1.UpdateRulesRequest{Scope: "a", Upsert: []*apiv1.Rule{testRule("n", "bad", apiv1.RuleAction_RULE_ACTION_DROP)}, Remove: []string{"x"}}, codes.InvalidArgument},
 	} {
 		if _, err := a.UpdateRules(context.Background(), tc.req); status.Code(err) != tc.want {
