@@ -87,7 +87,8 @@ fi
 run() { # NAME TEST [ENV=VALUE...]
   in_ns env "${@:3}" YEET_REGRESS_OUTSIDE=outside YEET_REGRESS_INSIDE=inside YEET_REGRESS_PKTGEN="$WORK/pktgen.o" \
     YEET_REGRESS_TRACE="$WORK/$1.trace" YEET_REGRESS_SPEED="$WORK/$1.speed" \
-    "$WORK/$1.test" -test.run "^$2\$" >"$WORK/$1.log" 2>&1 || { tail -40 "$WORK/$1.log" >&2; echo "$2 failed on $1" >&2; exit 1; }
+    "$WORK/$1.test" -test.v -test.run "^$2\$" >"$WORK/$1.log" 2>&1 || { tail -40 "$WORK/$1.log" >&2; echo "$2 failed on $1" >&2; exit 1; }
+  grep -q "^--- PASS: $2 " "$WORK/$1.log" || { tail -40 "$WORK/$1.log" >&2; echo "$2 did not run on $1" >&2; exit 1; }
 }
 
 compare_traces() { # LABEL
@@ -106,7 +107,9 @@ status=0
 if [[ $WHAT != speed ]]; then
   log "checking handshake sampling and the route cache"
   run new TestScrubHandshakeSample
+  grep -E '^ *--- ' "$WORK/new.log"
   run new TestScrubRouteCache
+  grep -E '^ *--- ' "$WORK/new.log"
   log "comparing verdicts"
   run base TestScrubRegressTrace
   run new TestScrubRegressTrace
