@@ -63,11 +63,11 @@ type AnalyzerServiceClient interface {
 	// Health check
 	Health(ctx context.Context, in *emptypb.Empty, opts ...grpc.CallOption) (*HealthResponse, error)
 	// Replace the runtime rules of one scope (a controller identity) and send
-	// the resulting changes to scrub collectors. Disabled unless the analyzer
-	// runs with -enable-rule-api.
+	// the resulting changes to scrub collectors. Like the four RPCs below, it is
+	// refused unless the analyzer runs with -enable-rule-api and
+	// -control-client-names (or, in a lab, -insecure-rule-api).
 	PushRules(ctx context.Context, in *RuleSet, opts ...grpc.CallOption) (*PushRulesAck, error)
-	// Return the runtime rules the analyzer holds, by scope. Needs
-	// -enable-rule-api, like the three RPCs below.
+	// Return the runtime rules the analyzer holds, by scope.
 	ListRules(ctx context.Context, in *ListRulesRequest, opts ...grpc.CallOption) (*ListRulesResponse, error)
 	// Add, replace or remove single rules of one scope, leaving its other rules
 	// alone. All changes of one request take effect, or none does.
@@ -279,11 +279,11 @@ type AnalyzerServiceServer interface {
 	// Health check
 	Health(context.Context, *emptypb.Empty) (*HealthResponse, error)
 	// Replace the runtime rules of one scope (a controller identity) and send
-	// the resulting changes to scrub collectors. Disabled unless the analyzer
-	// runs with -enable-rule-api.
+	// the resulting changes to scrub collectors. Like the four RPCs below, it is
+	// refused unless the analyzer runs with -enable-rule-api and
+	// -control-client-names (or, in a lab, -insecure-rule-api).
 	PushRules(context.Context, *RuleSet) (*PushRulesAck, error)
-	// Return the runtime rules the analyzer holds, by scope. Needs
-	// -enable-rule-api, like the three RPCs below.
+	// Return the runtime rules the analyzer holds, by scope.
 	ListRules(context.Context, *ListRulesRequest) (*ListRulesResponse, error)
 	// Add, replace or remove single rules of one scope, leaving its other rules
 	// alone. All changes of one request take effect, or none does.

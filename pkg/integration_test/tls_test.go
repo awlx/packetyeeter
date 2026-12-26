@@ -3,6 +3,7 @@ package integration_test
 import (
 	"context"
 	"net"
+	"strings"
 	"testing"
 	"time"
 
@@ -103,6 +104,13 @@ func TestAnalyzerRejectsInconsistentTLSConfig(t *testing.T) {
 	_, err = analyzer.New(analyzer.Config{ControlClientNames: []string{"controller"}})
 	if err == nil {
 		t.Fatal("analyzer.New accepted -control-client-names without -tls-client-ca")
+	}
+	// Every client, or with mTLS every collector, could push rules.
+	mTLS := grpctls.ServerConfig{CertFile: "/nonexistent.crt", KeyFile: "/nonexistent.key", ClientCAFile: "/nonexistent.ca"}
+	for _, cfg := range []analyzer.Config{{EnableRuleAPI: true}, {EnableRuleAPI: true, TLS: mTLS}} {
+		if _, err = analyzer.New(cfg); err == nil || !strings.Contains(err.Error(), "-enable-rule-api requires -control-client-names") {
+			t.Fatalf("analyzer.New(-enable-rule-api without -control-client-names) = %v", err)
+		}
 	}
 }
 

@@ -104,7 +104,8 @@ in one run; run each size separately.
 ### Loading 4096 rules
 
 Rules arrive as `COMMAND_SET_RULES` on the analyzer stream. Push them through
-the analyzer's rule API (`-enable-rule-api`, `yeetctl rules push`) or, in a lab
+the analyzer's rule API (`-enable-rule-api` with `-control-client-names`, or
+`-insecure-rule-api` in a lab; `yeetctl rules push`) or, in a lab
 without an analyzer, run the stand-in `scripts/xdp_veth_sink <listen-addr> <fifo>` and point the
 collector at it with `-analyzer-addr`; every protojson `Command` line written
 to the FIFO is sent to connected collectors. `scripts/xdp_scrub_bench.sh`

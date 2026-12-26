@@ -60,17 +60,16 @@ GEOIP_ASN_PATH=/var/lib/GeoIP/GeoLite2-ASN.mmdb
 # EXTRA_ARGS=-v
 #
 # Runtime rules and built-in filter settings of scrub collectors, readable and
-# editable over gRPC (yeetctl rules, yeetctl settings). Off by default. Listing
-# and editing needs mTLS and -control-client-names (see above). PushRules alone
-# also works without them, for any client that can connect, so firewall
-# -listen-addr then. Also set -scrub-client-names, so that only your scrub
+# editable over gRPC (yeetctl rules, yeetctl settings). Off by default. Needs
+# mTLS and -control-client-names (see above); without them the analyzer does not
+# start. Also set -scrub-client-names, so that only your scrub
 # nodes are sent the rules and settings.
 # EXTRA_ARGS=... -enable-rule-api -control-client-names controller.example.net -scrub-client-names scrub-1.example.net,scrub-2.example.net
 #
 # Keep rules and filter settings across analyzer restarts (otherwise a restart
 # clears them on the scrub collectors until a client sends them again). The unit can
 # write /var/lib/packetyeeter.
-# EXTRA_ARGS=-enable-rule-api -rule-state-dir /var/lib/packetyeeter
+# EXTRA_ARGS=... -enable-rule-api -control-client-names controller.example.net -rule-state-dir /var/lib/packetyeeter
 
 # Runtime enforcement kill switch: POST /api/enforcement/stop on the inspector
 # suppresses every enforcing command from every detector, immediately, without a

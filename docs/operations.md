@@ -17,7 +17,7 @@ Default listeners are convenient for labs but should be deliberately bound in pr
 
 | Component | Listener | Default | Guidance |
 | :--- | :--- | :--- | :--- |
-| Analyzer gRPC | `-listen-addr` | `0.0.0.0:9090` | Plaintext and unauthenticated by default: anyone who can reach it can stream signals and, with `-enable-rule-api` or `-enable-watch-api`, push rules or read the decision stream. Turn on [mTLS](#tls-and-mtls), restrict the control-plane RPCs with `-control-client-names`, and firewall it to collectors and controllers. |
+| Analyzer gRPC | `-listen-addr` | `0.0.0.0:9090` | Plaintext and unauthenticated by default: anyone who can reach it can stream signals and, with `-enable-watch-api`, read the decision stream. The rule and filter settings calls (`-enable-rule-api`) need `-control-client-names`, unless `-insecure-rule-api` opens them to everyone. Turn on [mTLS](#tls-and-mtls), restrict the control-plane RPCs with `-control-client-names`, and firewall it to collectors and controllers. |
 | Analyzer metrics | `-metrics-addr` | `:9091` | Bind to loopback/management networks or restrict with firewall/VPN. |
 | Analyzer inspector | `-inspect-addr` | `127.0.0.1:9092` | Keep loopback unless placed behind trusted access controls. State-mutating routes are protected by a same-origin/DNS-rebinding guard; behind a reverse proxy, add the proxy hostname to `-inspect-trusted-hosts` so mutating requests are accepted. Read-only GETs are never gated. |
 | Analyzer pprof | `-pprof-addr` | `:6060` when enabled | Enable only temporarily for diagnostics and bind securely. |
@@ -112,7 +112,8 @@ service user). The analyzer unit's `ProtectSystem=strict` still allows reading
    `Connecting to analyzer...` shows `tls=true` and the stream stays up.
 3. Add client certificates to every collector, then `-tls-client-ca` on the
    analyzer. Clients without a valid certificate fail the TLS handshake.
-4. Optionally add `-control-client-names`.
+4. Add `-control-client-names`. It is required with `-enable-rule-api` and
+   optional otherwise.
 
 ### Rotation
 
@@ -154,15 +155,38 @@ a matching DNS SAN (case-insensitive) or CommonName (exact) may call
 `GetScrubSettings` and `WatchDecisions`; others get `PermissionDenied` and the
 analyzer logs `Denied control-plane RPC`. `StreamSignals` and the lookup RPCs
 stay available to every client with a valid certificate, so collectors need no
-special names. Without it, any client trusted by `-tls-client-ca` can use the
-`PushRules` and `WatchDecisions`, collectors included, so set it whenever
-collectors run on hosts you trust less than your controller.
+special names. Without it, every client that can connect can use
+`WatchDecisions`, collectors included, so set it whenever collectors run on
+hosts you trust less than your controller.
 
-`UpdateRules`, `ListRules`, `UpdateScrubSettings` and `GetScrubSettings` do not
-work without it: they are refused with `PermissionDenied`, because they read
-back what is filtered and can change it with no expiry. For a lab without
-certificates, `-insecure-rule-api` serves them to every client that can
-connect. Do not use it where anyone else can reach `-listen-addr`.
+The rule and filter settings calls (`PushRules`, `UpdateRules`, `ListRules`,
+`UpdateScrubSettings`, `GetScrubSettings`) are never open to all of them,
+because whoever can call them decides what every scrub node drops or passes: an
+analyzer with `-enable-rule-api` but no `-control-client-names` does not start.
+For a lab without certificates, `-insecure-rule-api` serves them to every
+client that can connect. Do not use it where anyone else can reach
+`-listen-addr`.
+
+#### Upgrading a controller that pushes rules without a client name
+
+Older analyzers accepted `PushRules` from any client that could connect. An
+upgraded one does not start with `-enable-rule-api` alone, and says so in its
+log. Until it runs again, collectors keep the rules they hold up to their
+`expires_at`, but nothing is analyzed and no new blocks or rules are sent. So
+set up access before you upgrade:
+
+1. Turn on mTLS on the analyzer, the collectors and the controller, as in
+   [Rollout](#rollout).
+2. Start the analyzer with `-control-client-names` listing the controller's
+   certificate name, and check that a push from the controller succeeds. This
+   works with the old version if it already has the flag.
+3. Upgrade the analyzer and check a push again.
+4. With `-rule-state-dir`, saved rules are restored whoever pushed them. Look
+   for scopes you don't know with `yeetctl rules list`, and remove their rules
+   with `yeetctl rules remove`.
+
+If you cannot do this yet, remove `-enable-rule-api` to run without pushed
+rules, or stay on the old version.
 
 `-scrub-client-names` limits the other direction: with it, only the listed
 scrub collectors are sent rules and filter settings and can report a status.
@@ -706,7 +730,8 @@ reference numbers (`make bench-scrub-veth`).
 ### Runtime rules
 
 A controller pushes rules with the analyzer's `PushRules(RuleSet)` RPC, which
-is refused unless the analyzer runs with `-enable-rule-api`. Each `RuleSet`
+is refused unless the analyzer runs with `-enable-rule-api`, which requires
+[`-control-client-names`](#control-plane-authorization). Each `RuleSet`
 is the complete set for one `scope` (a controller identity); pushing an empty
 set removes the scope's rules, and scopes never overwrite each other (rule
 ids are sent as `<scope>/<id>`). The analyzer validates the set, checks that
@@ -722,8 +747,7 @@ without resending the others. It is atomic: with an unknown id to remove
 controller that keeps pushing complete sets overwrites such edits in its own
 scope, so make manual edits in a scope of their own. `ListRules` returns the
 unexpired rules, of all scopes or one, including those not sent while the
-analyzer is not enforcing. Both need `-enable-rule-api` and
-[`-control-client-names`](#control-plane-authorization).
+analyzer is not enforcing. Both need the same flags as `PushRules`.
 
 `PushRulesAck.collectors` says how many scrub collectors were sent the set
 within 10 seconds; it does not confirm they applied it. `GetScrubSettings`
@@ -755,10 +779,10 @@ only `PASS` rules are sent, and pulling the kill switch withdraws the `DROP`
 and `RATE_LIMIT` rules collectors already hold.
 
 The gRPC listener is unauthenticated unless mTLS (`-tls-client-ca`) is
-configured: without it, anyone who can reach `-listen-addr` can push rules
-once the API is enabled, and any client that announces itself as a scrub
-collector receives them. Run the analyzer with mTLS, `-control-client-names`
-and `-scrub-client-names` (see [TLS and mTLS](#tls-and-mtls) and
+configured. With `-insecure-rule-api`, anyone who can then reach `-listen-addr`
+can push rules. Without `-scrub-client-names`, any client that can connect and
+announces itself as a scrub collector is sent the rules, also with mTLS. Run the analyzer with mTLS, `-control-client-names` and
+`-scrub-client-names` (see [TLS and mTLS](#tls-and-mtls) and
 [control-plane authorization](#control-plane-authorization)), or firewall the
 listener to the controllers and collectors.
 
@@ -898,8 +922,6 @@ Each `Decision` is one of:
   sent are published: commands suppressed by `-dry-run`, by the enforcement
   kill switch, or as a duplicate block within the dedup window are not, so the
   stream reflects enforcement. With `-dry-run` the stream carries no blocks.
-  Without `-control-client-names`, rule commands are published without the
-  filter settings.
   Today the analyzer issues `BLOCK_IP` (not `BLOCK_CIDR`), unblock and
   allowlist commands.
 - `campaign`: each campaign observation the campaign engine logs as

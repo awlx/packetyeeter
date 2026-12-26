@@ -51,12 +51,12 @@ service AnalyzerService {
   rpc Health(google.protobuf.Empty) returns (HealthResponse);
 
   // Replace the runtime rules of one scope (a controller identity) and send
-  // the resulting changes to scrub collectors. Disabled unless the analyzer
-  // runs with -enable-rule-api.
+  // the resulting changes to scrub collectors. Like the four RPCs below, it is
+  // refused unless the analyzer runs with -enable-rule-api and
+  // -control-client-names (or, in a lab, -insecure-rule-api).
   rpc PushRules(RuleSet) returns (PushRulesAck);
 
-  // Return the runtime rules the analyzer holds, by scope. Needs
-  // -enable-rule-api, like the three RPCs below.
+  // Return the runtime rules the analyzer holds, by scope.
   rpc ListRules(ListRulesRequest) returns (ListRulesResponse);
 
   // Add, replace or remove single rules of one scope, leaving its other rules

@@ -98,7 +98,7 @@ type Config struct {
 	EnableWatchAPI               bool     // Serve WatchDecisions (off by default)
 	WatchMaxSubscribers          int      // Max concurrent WatchDecisions subscribers (default 16)
 	WatchBufferSize              int      // Per-subscriber decision buffer, drop-oldest (default 10000)
-	EnableRuleAPI                bool     // Accept PushRules; off because the gRPC listener is unauthenticated without mTLS
+	EnableRuleAPI                bool     // Serve the RPCs of checkRuleAccess; also needs ControlClientNames or InsecureRuleAPI
 	// InsecureRuleAPI serves the RPCs of checkRuleAccess without
 	// ControlClientNames, to every client that can connect. For labs.
 	InsecureRuleAPI bool
@@ -481,6 +481,11 @@ func New(cfg Config) (*Analyzer, error) {
 	}
 	if cfg.InsecureRuleAPI && !cfg.EnableRuleAPI {
 		return nil, errors.New("-insecure-rule-api requires -enable-rule-api")
+	}
+	// Fail instead of refusing the calls later: a running analyzer replaces
+	// the collectors' rules with its own, which nobody could push again.
+	if cfg.EnableRuleAPI && len(cfg.ControlClientNames) == 0 && !cfg.InsecureRuleAPI {
+		return nil, errors.New("-enable-rule-api requires -control-client-names and -tls-client-ca, so that only named clients can push rules (or, in a lab, -insecure-rule-api)")
 	}
 	if cfg.ScrubBroadcastRequiresTrustedEvidence && len(cfg.ScrubClientNames) == 0 {
 		return nil, errors.New("-scrub-broadcast-requires-trusted-evidence requires -scrub-client-names (it gates Broadcast to trusted scrub collectors)")

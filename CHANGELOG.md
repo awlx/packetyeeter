@@ -1,5 +1,21 @@
 # PacketYeeter Changelog
 
+## 2026-12-26 - `PushRules` needs a named client
+
+- **Breaking: an analyzer with `-enable-rule-api` but no
+  `-control-client-names` no longer starts.** `PushRules` now needs mTLS
+  (`-tls-client-ca`) and a client on that list, like the other rule and filter
+  settings calls, so controllers without a client certificate stop working.
+  Before, anyone who could reach the gRPC port of an analyzer with
+  `-enable-rule-api` could push rules, `DROP` rules included.
+- **Set this up before you upgrade.** While the analyzer is down, nothing is
+  analyzed and no new blocks or rules reach the collectors. Steps:
+  [docs/operations.md](docs/operations.md#upgrading-a-controller-that-pushes-rules-without-a-client-name).
+- Labs without certificates can add `-insecure-rule-api`, which now covers
+  `PushRules` too.
+- Analyzers without `-enable-rule-api`, or that already have
+  `-control-client-names`, behave as before.
+
 ## 2026-12-25 - Read and edit scrub rules and built-in filters over the API
 
 - New analyzer RPCs `ListRules` and `UpdateRules` list the runtime rules and

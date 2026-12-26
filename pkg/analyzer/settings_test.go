@@ -270,6 +270,10 @@ func TestSettingsExpire(t *testing.T) {
 func TestRuleAccessNeedsNamedClients(t *testing.T) {
 	ctx := context.Background()
 	calls := map[string]func(*Analyzer) error{
+		"PushRules": func(a *Analyzer) error {
+			_, err := a.PushRules(ctx, &apiv1.RuleSet{Scope: "a", Rules: []*apiv1.Rule{dropRule("x")}})
+			return err
+		},
 		"ListRules": func(a *Analyzer) error { _, err := a.ListRules(ctx, nil); return err },
 		"UpdateRules": func(a *Analyzer) error {
 			_, err := a.UpdateRules(ctx, &apiv1.UpdateRulesRequest{Scope: "a", Upsert: []*apiv1.Rule{dropRule("x")}})
@@ -287,16 +291,20 @@ func TestRuleAccessNeedsNamedClients(t *testing.T) {
 		if err := call(a); status.Code(err) != codes.PermissionDenied || !strings.Contains(err.Error(), "-control-client-names") {
 			t.Errorf("%s on an open listener: err = %v, want PermissionDenied", name, err)
 		}
+		if len(a.rules.scopes) != 0 {
+			t.Errorf("%s was refused but stored rules: %v", name, a.rules.scopes)
+		}
 		a.Config.ControlClientNames = []string{"controller"} // the interceptor checks the name
 		if err := call(a); err != nil {
 			t.Errorf("%s with named clients: %v", name, err)
 		}
-	}
 
-	// Controllers in use before these calls keep working.
-	a := newTestAnalyzer(t)
-	a.Config.EnableRuleAPI = true
-	push(t, a, "a", dropRule("x"))
+		lab := newTestAnalyzer(t)
+		lab.Config.EnableRuleAPI, lab.Config.InsecureRuleAPI = true, true
+		if err := call(lab); err != nil {
+			t.Errorf("%s with -insecure-rule-api: %v", name, err)
+		}
+	}
 }
 
 func TestUnlistedScrubCollectorLearnsNothing(t *testing.T) {
@@ -378,17 +386,5 @@ func TestLogBudget(t *testing.T) {
 	}
 	if !b.allow(now.Add(time.Second)) || b.allow(now.Add(time.Second)) {
 		t.Error("want one more line per second")
-	}
-}
-
-func TestWatchHidesSettingsOnOpenListener(t *testing.T) {
-	a := newWatchAnalyzer(t, Config{EnableRuleAPI: true})
-	if _, _, err := a.settings.update(&apiv1.ScrubSettings{UdpPpsPerSource: proto.Uint32(7)}, nil, time.Time{}, time.Now()); err != nil {
-		t.Fatal(err)
-	}
-	w := startWatch(t, a, "ctl", nil, 8)
-	push(t, a, "a", dropRule("x"))
-	if cmd := w.next(t).GetCommand(); len(cmd.GetRules().GetUpsert()) != 1 || cmd.GetSettings() != nil {
-		t.Fatalf("published %v, want the rules without settings", cmd)
 	}
 }
