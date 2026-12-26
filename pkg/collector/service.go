@@ -333,16 +333,8 @@ func (c *Collector) Start(ctx context.Context) error {
 		}).Info("Scrub handshake maps sized")
 	}
 
-	// Enable kernel-space monitor/dry-run mode if requested. This is
-	// independent of the analyzer's own -dry-run flag: it governs whether
-	// the collector's own kernel-level detections (bad flags, SYN-flood
-	// blocklist, ICMP/UDP rate limits) actually drop traffic.
-	if c.Config.DryRun {
-		if err := c.Maps.SetMonitorMode(true); err != nil {
-			c.Logger.WithError(err).Warn("Failed to enable kernel-space monitor mode; enforcement may still drop traffic")
-		} else {
-			c.Logger.Warn("Collector running in DRY-RUN / monitor mode: kernel-space detections will log but not drop traffic")
-		}
+	if err := c.applySafetySettings(); err != nil {
+		return err
 	}
 
 	// Enable per-client egress byte accounting on the TC egress path. This
@@ -370,25 +362,6 @@ func (c *Collector) Start(ctx context.Context) error {
 			modeName = "drop"
 		}
 		c.Logger.WithField("udp_frag_mode", modeName).Info("UDP fragment policy configured")
-	}
-
-	// Populate the kernel-space allowlist maps so XDP/TC can bypass
-	// allowlisted CIDRs directly, instead of relying solely on the
-	// userspace block-decision path.
-	if len(c.allowedNets) > 0 {
-		if err := c.Maps.SyncAllowlist(c.allowedNets); err != nil {
-			c.Logger.WithError(err).Warn("Failed to fully populate kernel-space allowlist maps")
-		}
-	}
-
-	// Populate the kernel-space per-CIDR policy engine maps (operator
-	// block/monitor overrides configured via -policy).
-	if len(c.policyRules) > 0 {
-		if err := c.Maps.SetPolicies(c.policyRules); err != nil {
-			c.Logger.WithError(err).Warn("Failed to fully populate kernel-space policy engine maps")
-		} else {
-			c.Logger.WithField("count", len(c.policyRules)).Info("Kernel-space policy engine rules active")
-		}
 	}
 
 	// Attach only once the maps hold the configuration, so no packet is ever
@@ -523,6 +496,38 @@ func (c *Collector) Start(ctx context.Context) error {
 	}()
 
 	c.Logger.Info("Collector started")
+	return nil
+}
+
+// applySafetySettings writes -dry-run, -allowlist and -policy to the kernel
+// maps. The caller must not attach if it fails: the node would drop traffic the
+// operator exempted, or enforce while believed to be in dry-run.
+func (c *Collector) applySafetySettings() error {
+	// This is independent of the analyzer's own -dry-run flag: it governs
+	// whether the collector's own kernel-level detections (bad flags, SYN-flood
+	// blocklist, ICMP/UDP rate limits) actually drop traffic.
+	if c.Config.DryRun {
+		if err := c.Maps.SetMonitorMode(true); err != nil {
+			return fmt.Errorf("failed to apply -dry-run: %w", err)
+		}
+		c.Logger.Warn("Collector running in DRY-RUN / monitor mode: kernel-space detections will log but not drop traffic")
+	}
+
+	// XDP/TC bypass allowlisted CIDRs directly, instead of relying solely on
+	// the userspace block-decision path.
+	if len(c.allowedNets) > 0 {
+		if err := c.Maps.SyncAllowlist(c.allowedNets); err != nil {
+			return fmt.Errorf("failed to apply -allowlist (%d CIDRs): %w", len(c.allowedNets), err)
+		}
+	}
+
+	// Operator block/monitor overrides per CIDR.
+	if len(c.policyRules) > 0 {
+		if err := c.Maps.SetPolicies(c.policyRules); err != nil {
+			return fmt.Errorf("failed to apply -policy (%d rules): %w", len(c.policyRules), err)
+		}
+		c.Logger.WithField("count", len(c.policyRules)).Info("Kernel-space policy engine rules active")
+	}
 	return nil
 }
 

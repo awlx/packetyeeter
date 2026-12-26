@@ -111,6 +111,15 @@ e2e-test: proto
 e2e-ebpf-test: proto bpf
 	sudo -E env "PATH=$$PATH" $(GO) test -tags e2e_ebpf -run TestKernelBlockEnforcement -v ./pkg/collector/...
 
+# Check against the real kernel maps that a collector whose -dry-run,
+# -allowlist or -policy cannot be applied does not attach. Same requirements as
+# e2e-ebpf-test, which runs it too.
+.PHONY: e2e-startup-test
+e2e-startup-test: proto bpf
+	sudo -E env "PATH=$$PATH" $(GO) test -tags e2e_ebpf -run TestSafetySettings -v ./pkg/collector/
+
+e2e-ebpf-test: e2e-startup-test
+
 # Run the scrub-mode end-to-end test across three network namespaces. Requires
 # root, Linux 5.15+, curl, python3, ethtool and bpftool; the SYN cookie checks
 # need Linux 6.0+, and trafgen (netsniff-ng) for the spoofed-flood part.
