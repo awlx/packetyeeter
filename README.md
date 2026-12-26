@@ -226,6 +226,8 @@ The `AnalyzerService` gRPC contract (`api/proto/v1/packetyeeter.proto`) exposes 
     **Testing tiers**:
     - `make portable-test` — unit/integration tests that don't need Linux/eBPF; runs anywhere.
     - `make e2e-test` — spins up a real `haproxy` binary (must be on `PATH`) and drives it against the collector's HAProxy peer-protocol listener and SPOE agent to validate wire compatibility. Portable to any OS with `haproxy` installed; no kernel/eBPF required.
+    - `make e2e-scrub-kernel-test` — runs `xdp_scrub` on generated packets in the kernel: rules, SYN cookies, rate limits, sampling. Requires Linux 6.0+ and root.
+    - `make scrub-regress` — compares the verdicts and speed of `xdp_scrub` with a base commit (default `origin/main`). Requires Linux, root and `iproute2`; see [docs/scrub-throughput.md](docs/scrub-throughput.md#regression-check).
     - `make e2e-ebpf-test` — loads and attaches the real eBPF/XDP program to a scratch dummy interface and verifies that a block command from the analyzer is written to and readable from the real kernel map. Requires Linux, root, and the compiled BPF object (`make bpf`); not portable.
 
 3.  **Remote deployment** with `deploy.sh`:
@@ -315,6 +317,8 @@ sudo ./packetyeeter-collector -i eth0 -analyzer-addr 127.0.0.1:9090
 | `-scrub-syn-cookie-max-pps` | `0` | Scrub mode: max challenges sent per second across all CPUs; unverified SYNs over it are dropped unanswered and counted as `suppressed`. `0` = unlimited. |
 | `-scrub-syn-cookie-ttl` | `10m` | Scrub mode: how long a source that answered a challenge stays verified. |
 | `-scrub-handshake-lru` | `auto` | Scrub mode: LRU lists of the handshake maps. `auto` uses per-CPU lists sized for the online CPUs, or one common list when that would need over 1M entries per family; `percpu` or `common` force one. See [scrub handshakes](docs/operations.md#scrub-mode). |
+| `-scrub-handshake-sample` | `1` | Scrub mode: track one in this many TCP handshakes (a power of two up to 1024) and scale the incomplete-handshake reports up. `1` = all. Cheaper under SYN floods, but slow sources go unnoticed; see [sampling](docs/operations.md#sampling). |
+| `-fingerprint-sample` | `1` | Scrub mode: count one in this many packets (a power of two up to 1024) in the fingerprints and scale the counts up. `1` = all. |
 | `-analyzer-addr` | `127.0.0.1:9090` | Analyzer gRPC address to connect to. |
 | `-analyzer-tls-ca` | `""` | PEM CA bundle that verifies the analyzer's certificate. Enables TLS to the analyzer; unset = plaintext. See [TLS and mTLS](docs/operations.md#tls-and-mtls). |
 | `-analyzer-tls-cert` | `""` | PEM client certificate for mTLS. Requires `-analyzer-tls-key` and `-analyzer-tls-ca`. |

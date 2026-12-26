@@ -120,7 +120,7 @@ func (m *Maps) addPolicyRule(rule PolicyRule) error {
 		if m.PolicyV4 == nil {
 			return nil
 		}
-		if err := m.PolicyV4.Put(v4, value); err != nil {
+		if err := m.insertInto(emptyPolicyV4, func() error { return m.PolicyV4.Put(v4, value) }); err != nil {
 			return fmt.Errorf("failed to add policy rule %s (%s) to kernel IPv4 policy map: %w", rule.Net, rule.Action, err)
 		}
 		return nil
@@ -129,7 +129,7 @@ func (m *Maps) addPolicyRule(rule PolicyRule) error {
 	if m.PolicyV6 == nil {
 		return nil
 	}
-	if err := m.PolicyV6.Put(v6, value); err != nil {
+	if err := m.insertInto(emptyPolicyV6, func() error { return m.PolicyV6.Put(v6, value) }); err != nil {
 		return fmt.Errorf("failed to add policy rule %s (%s) to kernel IPv6 policy map: %w", rule.Net, rule.Action, err)
 	}
 	return nil

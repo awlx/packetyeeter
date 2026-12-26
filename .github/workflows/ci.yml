@@ -178,6 +178,48 @@ jobs:
       - name: Run kernel eBPF/XDP block-enforcement e2e test
         run: make e2e-ebpf-test
 
+  scrub-regress:
+    # xdp_scrub must decide every packet of a fixed corpus like the PR base
+    # does. A change that alters verdicts on purpose turns this red; the PR
+    # should then explain the listed packets. Speed on shared runners is too
+    # noisy to block on, so that step only reports.
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang llvm libbpf-dev linux-libc-dev iproute2
+
+      - name: Run the xdp_scrub kernel tests
+        run: make e2e-scrub-kernel-test
+
+      - name: Fetch the base commit
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: git fetch --no-tags --depth=1 origin "$BASE_SHA"
+
+      - name: Compare verdicts
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: sudo -E env "PATH=$PATH" ./scripts/scrub_regress.sh verdicts "$BASE_SHA"
+
+      - name: Compare speed
+        continue-on-error: true
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: sudo -E env "PATH=$PATH" ./scripts/scrub_regress.sh speed "$BASE_SHA"
+
   # Builds and publishes release artifacts (binaries, .deb packages,
   # Docker images) on every push to main and on version tags. Gated on
   # build-test so nothing broken gets published. Binaries/images are

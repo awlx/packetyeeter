@@ -1,0 +1,47 @@
+//go:build ignore
+
+// Test-only packet source for scrub_regress_e2e_test.go. BPF_PROG_TEST_RUN
+// repeats one frame, which would measure a single flow from a warm cache and
+// expire its TTL. This program gives each repetition a fresh source and TTL and
+// tail-calls the program under test, so any build of xdp_scrub can be measured
+// unmodified.
+#include <linux/bpf.h>
+#include <linux/if_ether.h>
+#include <linux/in.h>
+#include <linux/ip.h>
+#include <linux/tcp.h>
+#include <bpf/bpf_endian.h>
+#include <bpf/bpf_helpers.h>
+
+volatile const __u32 src_base = 0; // host byte order
+volatile const __u32 src_mask = 0; // random source bits; 0 keeps the frame's source
+volatile const __u32 dst_base = 0;
+volatile const __u32 dst_mask = 0;
+volatile const __u32 no_call = 0; // 1: drop here, to measure this program alone
+
+struct {
+    __uint(type, BPF_MAP_TYPE_PROG_ARRAY);
+    __uint(max_entries, 1);
+    __type(key, __u32);
+    __type(value, __u32);
+} target SEC(".maps");
+
+SEC("xdp")
+int pktgen(struct xdp_md *ctx) {
+    void *data = (void *)(long)ctx->data;
+    void *data_end = (void *)(long)ctx->data_end;
+    struct iphdr *ip = data + sizeof(struct ethhdr);
+    if ((void *)(ip + 1) > data_end)
+        return XDP_ABORTED;
+    ip->ttl = 64;
+    if (src_mask)
+        ip->saddr = bpf_htonl(src_base | (bpf_get_prandom_u32() & src_mask));
+    if (dst_mask)
+        ip->daddr = bpf_htonl(dst_base | (bpf_get_prandom_u32() & dst_mask));
+    if (no_call)
+        return XDP_DROP;
+    bpf_tail_call(ctx, &target, 0);
+    return XDP_ABORTED;
+}
+
+char _license[] SEC("license") = "GPL";
