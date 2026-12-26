@@ -15,12 +15,12 @@ import (
 var (
 	ScrubVerdictNames    = []string{"forward", "drop", "slow_path", "local"}
 	ScrubFamilyNames     = []string{"ipv4", "ipv6", "other"}
-	ScrubSlowReasonNames = []string{"no_neigh", "ttl", "mtu", "fib_fail", "egress_other", "vlan", "malformed", "not_fwded"}
+	ScrubSlowReasonNames = []string{"no_neigh", "ttl", "mtu", "fib_fail", "egress_other", "vlan", "malformed", "not_fwded", "ip_options"}
 )
 
 const (
 	scrubSlowBase     = 4 * 3
-	scrubSlowReasons  = 8
+	scrubSlowReasons  = 9
 	scrubSlowLimited  = scrubSlowBase + scrubSlowReasons
 	scrubStatsSize    = scrubSlowLimited + 1
 	ScrubSlowTTL      = 1

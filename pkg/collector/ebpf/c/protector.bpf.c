@@ -109,7 +109,7 @@ struct bad_flags_info {
 #define INCIDENT_UDP_RATE     4 // UDP rate limit exceeded
 #define INCIDENT_UDP_FRAG     5 // Fragmented UDP/IPv6 fragment extension header
 #define INCIDENT_BAD_FLAGS    6 // SYN+FIN / Xmas / NULL scan TCP flags
-#define INCIDENT_MALFORMED    7 // Unparseable/over-limit headers, TCP header split by fragmentation (fail-closed drop)
+#define INCIDENT_MALFORMED    7 // Unparseable/over-limit headers, TCP header split by fragmentation, impossible source (fail-closed drop)
 #define INCIDENT_RULE_MATCH   8 // Scrub-mode runtime rule (DROP, or RATE_LIMIT over its rate)
 
 struct incident_event {
@@ -1321,7 +1321,8 @@ int xdp_filter(struct xdp_md *ctx) {
 #define SCRUB_SLOW_VLAN         5
 #define SCRUB_SLOW_MALFORMED    6
 #define SCRUB_SLOW_NOT_FWDED    7
-#define SCRUB_SLOW_REASONS      8
+#define SCRUB_SLOW_IP_OPTIONS   8
+#define SCRUB_SLOW_REASONS      9
 
 #define SCRUB_SLOW_BASE    (SCRUB_VERDICTS * SCRUB_FAMILIES)
 #define SCRUB_SLOW_LIMITED (SCRUB_SLOW_BASE + SCRUB_SLOW_REASONS)
@@ -1559,6 +1560,10 @@ static __always_inline int scrub_forward_v4(struct xdp_md *ctx, struct ethhdr *e
         return scrub_slow_path(ctx, SCRUB_SLOW_VLAN, SCRUB_FAMILY_V4, is_monitor);
     if (ip->ttl <= 1)
         return scrub_slow_path(ctx, SCRUB_SLOW_TTL, SCRUB_FAMILY_V4, is_monitor);
+    // Options such as source routing or router alert need the kernel, which
+    // applies its own policy (accept_source_route) to them.
+    if (ip->ihl > 5)
+        return scrub_slow_path(ctx, SCRUB_SLOW_IP_OPTIONS, SCRUB_FAMILY_V4, is_monitor);
 
     struct bpf_fib_lookup fib = {};
     fib.family = AF_INET;
@@ -1621,10 +1626,33 @@ static __always_inline int scrub_link_scope_v6(struct in6_addr *daddr) {
     return b0 == 0xFF || (b0 == 0xFE && (b1 & 0xC0) == 0x80);
 }
 
+// Sources no real packet from another host can have. The kernel refuses them
+// when it routes or receives a packet, but a redirected packet never gets
+// there. 240.0.0.0/4 is not listed because the kernel accepts it as unicast.
+static __always_inline int scrub_bogus_src_v4(__u32 saddr, __u32 daddr) {
+    __u32 net = saddr & bpf_htonl(0xFF000000);
+    return net == 0 || net == bpf_htonl(0x7F000000) ||      // 0/8, 127/8
+           (saddr & bpf_htonl(0xF0000000)) == bpf_htonl(0xE0000000) || // 224/4
+           saddr == 0xFFFFFFFF || saddr == daddr;
+}
+
+static __always_inline int scrub_bogus_src_v6(struct in6_addr *saddr, struct in6_addr *daddr) {
+    __u32 *s = saddr->in6_u.u6_addr32;
+    __u32 *d = daddr->in6_u.u6_addr32;
+    if ((s[0] & bpf_htonl(0xFF000000)) == bpf_htonl(0xFF000000)) // ff00::/8
+        return 1;
+    if (s[0] == 0 && s[1] == 0 &&
+        (s[2] == bpf_htonl(0xFFFF) ||                          // ::ffff:0:0/96
+         (s[2] == 0 && (s[3] == 0 || s[3] == bpf_htonl(1)))))  // ::, ::1
+        return 1;
+    return s[0] == d[0] && s[1] == d[1] && s[2] == d[2] && s[3] == d[3];
+}
+
 // Neighbour discovery (ICMPv6 133-137) may be unicast to a global address,
-// e.g. NUD probes from the edge router.
+// e.g. NUD probes from the edge router. Hop limit 255 proves it was sent on
+// this link (RFC 4861); anything else gets the checks other packets get.
 static __always_inline int scrub_is_nd(struct ipv6hdr *ip6, void *data_end) {
-    if (ip6->nexthdr != IPPROTO_ICMPV6)
+    if (ip6->nexthdr != IPPROTO_ICMPV6 || ip6->hop_limit != 255)
         return 0;
     __u8 *type = (void *)(ip6 + 1);
     if ((void *)(type + 1) > data_end)
@@ -1790,10 +1818,23 @@ static __always_inline void rule_pkt_ports(struct rule_pkt *p, __u8 proto, void 
     }
 }
 
+// Shorter frames are padded, so up to this many bytes from the IP header on may
+// be padding. With a VLAN tag it can be 4 bytes less, never more.
+#define ETH_MIN_PAYLOAD 46
+
+// The sender chooses the declared length, so the frame's counts when it is
+// larger: otherwise a flood of large frames passes a rule on packet length by
+// declaring a small one. A frame shorter than declared keeps the declared
+// length, since data_end only covers the first buffer of a multi-buffer frame.
+static __always_inline __u16 rule_pkt_len(void *l3, void *data_end, __u32 declared) {
+    __u32 len = data_end - l3;
+    return len > declared && len > ETH_MIN_PAYLOAD ? len : declared;
+}
+
 static __always_inline void rule_pkt_v4(struct rule_pkt *p, struct iphdr *ip, void *data_end) {
     p->src[0] = ip->saddr;
     p->dst[0] = ip->daddr;
-    p->len = bpf_ntohs(ip->tot_len);
+    p->len = rule_pkt_len(ip, data_end, bpf_ntohs(ip->tot_len));
     p->proto = ip->protocol;
     p->is_frag = (ip->frag_off & bpf_htons(IP_MF | IP_OFFSET)) != 0;
     // Later fragments carry payload where the L4 header would be, and tiny
@@ -1811,7 +1852,7 @@ static __always_inline void rule_pkt_v6(struct rule_pkt *p, struct ipv6hdr *ip6,
     __builtin_memcpy(p->src, &ip6->saddr, 16);
     __builtin_memcpy(p->dst, &ip6->daddr, 16);
     p->v6 = 1;
-    p->len = bpf_ntohs(ip6->payload_len) + sizeof(struct ipv6hdr);
+    p->len = rule_pkt_len(ip6, data_end, bpf_ntohs(ip6->payload_len) + sizeof(struct ipv6hdr));
     p->proto = l4_proto;
     p->is_frag = is_frag;
     if (l4_proto == IP6_EXT_FRAGMENT) {
@@ -2558,6 +2599,11 @@ static __always_inline int scrub_ipv4(struct xdp_md *ctx, struct ethhdr *eth, vo
     struct iphdr *ip = l3;
     if ((void *)(ip + 1) > data_end || ip->version != 4 || ip->ihl < 5)
         return scrub_malformed(ctx, SCRUB_FAMILY_V4, is_monitor);
+    // Its ports and flags are outside the frame, so no rule on them can match.
+    if ((void *)ip + ip->ihl * 4 > data_end) {
+        emit_incident_v4(ctx, ip->saddr, INCIDENT_MALFORMED, bpf_ktime_get_ns());
+        return scrub_malformed(ctx, SCRUB_FAMILY_V4, is_monitor);
+    }
 
     __u32 daddr = ip->daddr;
     if (scrub_link_scope_v4(daddr))
@@ -2576,6 +2622,14 @@ static __always_inline int scrub_ipv4(struct xdp_md *ctx, struct ethhdr *eth, vo
              check_blocked_v4(ctx, saddr, now, is_monitor) == CHECK_DROP))
             return scrub_verdict(ctx, SCRUB_VERDICT_DROP, SCRUB_FAMILY_V4, XDP_DROP);
         return scrub_verdict(ctx, SCRUB_VERDICT_LOCAL, SCRUB_FAMILY_V4, XDP_PASS);
+    }
+
+    // Before the allowlist and rules: neither can make such a source real.
+    // Monitor mode keeps forwarding, since the kernel would drop the packet.
+    if (scrub_bogus_src_v4(saddr, daddr)) {
+        emit_incident_v4(ctx, saddr, INCIDENT_MALFORMED, now);
+        if (!is_monitor)
+            return scrub_verdict(ctx, SCRUB_VERDICT_DROP, SCRUB_FAMILY_V4, XDP_DROP);
     }
 
     struct rule_pkt rp = {};
@@ -2626,6 +2680,12 @@ static __always_inline int scrub_ipv6(struct xdp_md *ctx, struct ethhdr *eth, vo
              check_blocked_v6(ctx, &saddr, now, is_monitor) == CHECK_DROP))
             return scrub_verdict(ctx, SCRUB_VERDICT_DROP, SCRUB_FAMILY_V6, XDP_DROP);
         return scrub_verdict(ctx, SCRUB_VERDICT_LOCAL, SCRUB_FAMILY_V6, XDP_PASS);
+    }
+
+    if (scrub_bogus_src_v6(&saddr, &daddr)) { // see scrub_ipv4
+        emit_incident_v6(ctx, &saddr, INCIDENT_MALFORMED, now);
+        if (!is_monitor)
+            return scrub_verdict(ctx, SCRUB_VERDICT_DROP, SCRUB_FAMILY_V6, XDP_DROP);
     }
 
     struct scrub_hs hs = {};

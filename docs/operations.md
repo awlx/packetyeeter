@@ -449,8 +449,8 @@ Routing:
   loops back to the edge; `packetyeeter_scrub_ttl_expired_total` rising is the
   symptom.
 - Multicast and link-local destinations, ARP and IPv6 neighbour discovery
-  always reach the local stack unchecked, so routing protocols and neighbour
-  resolution keep working.
+  (ICMPv6 133-137 with hop limit 255) always reach the local stack unchecked, so
+  routing protocols and neighbour resolution keep working.
 - Unicast traffic to the node's own addresses (BGP and management addresses,
   VIPs on `lo`, port addresses) is checked against `blocked_ips` and `-policy`
   (honouring the allowlist and monitor mode) and otherwise passed to the local
@@ -490,9 +490,9 @@ Readiness and failure:
   unscrubbed traffic: the node fails open, never blackholes.
 
 Slow-path limit: packets that need the kernel (TTL <= 1, oversize with DF,
-destinations without a neighbour entry, routes out of other ports, forwarding
-disabled) are capped at `-scrub-slow-path-pps` (default 100000, 0 = unlimited)
-across all CPUs, so floods aimed at the slow path cannot exhaust the kernel or
+destinations without a neighbour entry, routes out of other ports, IPv4
+options, forwarding disabled) are capped at `-scrub-slow-path-pps` (default
+100000, 0 = unlimited) across all CPUs, so floods aimed at the slow path cannot exhaust the kernel or
 its neighbour table (a random-destination flood into a connected IPv6 /64).
 The budget is split evenly over CPUs, so traffic concentrated on one RX queue
 hits its share sooner. The tradeoff: while the cap is reached, legitimate
@@ -696,6 +696,27 @@ Throughput: measure on the target hardware before relying on a node; see
 [docs/scrub-throughput.md](scrub-throughput.md) for the procedure and the veth
 reference numbers (`make bench-scrub-veth`).
 
+### Packets scrub mode refuses
+
+Forwarding in XDP skips the kernel's own checks, so `xdp_scrub` makes these
+itself, for traffic it would forward:
+
+| Packet | Handling |
+|---|---|
+| Source in `0.0.0.0/8`, `127.0.0.0/8` or `224.0.0.0/4`, or `255.255.255.255` | Dropped (`malformed`) |
+| Source `::`, `::1`, in `ff00::/8` or in `::ffff:0:0/96` | Dropped (`malformed`) |
+| Source equal to the destination | Dropped (`malformed`) |
+| IPv4 header longer than the frame | Dropped (`malformed`), also when sent to the node itself |
+| IPv4 options | Filtered as usual, then forwarded by the kernel |
+
+The allowlist, `PASS` rules and `monitor` policies do not exempt a packet from
+the drops. With `-dry-run` a packet with such a source is logged and forwarded.
+To check a node first, run it that way and watch
+`packetyeeter_kernel_incidents_total{reason="malformed"}` and the logged sources.
+
+The kernel decides what to do with source-routing options: set
+`net.ipv4.conf.all.accept_source_route=0` on scrub nodes to drop them.
+
 ### Runtime rules
 
 A controller pushes rules with the analyzer's `PushRules(RuleSet)` RPC, which
@@ -762,6 +783,11 @@ prefix lengths. `-dry-run` counts and logs rule drops but forwards. A
 per-source `-policy` `monitor` entry does not exempt a source from rules; the
 allowlist does. Traffic to the node's own, multicast and link-local addresses
 is never matched against rules.
+
+`pkt_len` compares the larger of the length in the IP header and what the frame
+holds, so a sender cannot pass a length rule by declaring a smaller packet.
+Frames of the Ethernet minimum size may be padded, so there the declared length
+counts.
 
 Limits: 4096 rules per address family, 8 port ranges per direction, 8 source
 prefixes, and 32 rules covering any one destination. A delta that breaks a
@@ -836,7 +862,8 @@ limit bucket (TTL / 32), source /24 (IPv4) or /48 (IPv6), and whether it was
 dropped. Traffic to the node's own, multicast and link-local addresses, and
 frames that cannot be parsed, are not counted. `dropped` is the filtering
 verdict: in `-dry-run` nothing is dropped, and slow-path packets over
-`-scrub-slow-path-pps` count as not dropped. Bytes are IP total lengths.
+`-scrub-slow-path-pps` count as not dropped. Lengths are
+matched and summed as for `pkt_len` in [Runtime rules](#runtime-rules).
 
 Every `-fingerprint-interval` (default `10s`) the collector switches XDP to a
 second map, reads and clears the first, and sends the busiest

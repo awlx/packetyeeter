@@ -1,5 +1,29 @@
 # PacketYeeter Changelog
 
+## 2026-12-26 - Security: stricter packet checks in scrub mode
+
+Upgrade scrub nodes. Host mode is not affected.
+
+- Rules on `pkt_len` trusted the length in the IP header, so a flood of large
+  frames that declared a small length passed them. They now use the frame's
+  length when it is larger. Padding of minimum-size frames does not count.
+  Fingerprint sizes and bytes follow.
+- Packets with a source no other host can have (`0.0.0.0/8`, `127.0.0.0/8`,
+  multicast, broadcast, `::`, `::1`, IPv4-mapped, or the destination's own
+  address) were forwarded. They are now dropped as incident `malformed`, as are
+  packets whose IPv4 header runs past the end of the frame.
+- Packets with IPv4 options are no longer redirected in XDP. The filters still
+  apply, then the kernel forwards them, counted as
+  `packetyeeter_scrub_slow_path_total{reason="ip_options"}` and against
+  `-scrub-slow-path-pps`.
+- ICMPv6 types 133-137 to the node's own addresses skipped the block list and
+  `-policy` whatever their hop limit. Only packets with hop limit 255, which
+  all real neighbour discovery has, still do.
+
+**Stricter by default.** See [Packets scrub mode
+refuses](docs/operations.md#packets-scrub-mode-refuses) for checking a node in
+`-dry-run` first.
+
 ## 2026-12-26 - Security: fragments no longer bypass the XDP filters
 
 Upgrade collectors in both modes. A sender could hide a packet from the filters
