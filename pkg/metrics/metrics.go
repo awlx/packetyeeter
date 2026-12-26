@@ -389,6 +389,12 @@ var (
 	ScrubRulesActiveDesc = prometheus.NewDesc("packetyeeter_scrub_rules_active",
 		"Runtime rules currently installed, by family",
 		[]string{"family"}, nil)
+	ScrubSettingsOverriddenDesc = prometheus.NewDesc("packetyeeter_scrub_settings_overridden",
+		"Built-in filter settings that currently differ from the collector's startup flags",
+		nil, nil)
+	ScrubSettingsFailedDesc = prometheus.NewDesc("packetyeeter_scrub_settings_failed",
+		"Built-in filter settings from the last analyzer update that could not be applied",
+		nil, nil)
 	ScrubReadyDesc = prometheus.NewDesc("packetyeeter_scrub_ready",
 		"1 when /readyz reports the scrub node ready, else 0",
 		nil, nil)

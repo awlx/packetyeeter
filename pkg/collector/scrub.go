@@ -484,6 +484,7 @@ type scrubMetrics struct {
 	analyzer    func() (up bool, down time.Duration) // nil: not exported
 	ruleMatches func() (map[uint8]uint64, error)
 	ruleCounts  func() (v4, v6 int)
+	settings    func() (overridden, failed int)
 	synCookies  func() (ebpf.SynCookieStats, error) // nil: SYN cookies off
 	verified    func() (v4, v6 int, err error)
 	logger      *logrus.Logger
@@ -500,6 +501,8 @@ func (s *scrubMetrics) Describe(ch chan<- *prometheus.Desc) {
 	ch <- metrics.ScrubAnalyzerStreamDownDesc
 	ch <- metrics.ScrubRuleMatchesDesc
 	ch <- metrics.ScrubRulesActiveDesc
+	ch <- metrics.ScrubSettingsOverriddenDesc
+	ch <- metrics.ScrubSettingsFailedDesc
 	ch <- metrics.ScrubSynCookieDesc
 	ch <- metrics.ScrubSynCookieVerifiedDesc
 }
@@ -524,6 +527,11 @@ func (s *scrubMetrics) Collect(ch chan<- prometheus.Metric) {
 		v4, v6 := s.ruleCounts()
 		ch <- prometheus.MustNewConstMetric(metrics.ScrubRulesActiveDesc, prometheus.GaugeValue, float64(v4), "ipv4")
 		ch <- prometheus.MustNewConstMetric(metrics.ScrubRulesActiveDesc, prometheus.GaugeValue, float64(v6), "ipv6")
+	}
+	if s.settings != nil {
+		overridden, failed := s.settings()
+		ch <- prometheus.MustNewConstMetric(metrics.ScrubSettingsOverriddenDesc, prometheus.GaugeValue, float64(overridden))
+		ch <- prometheus.MustNewConstMetric(metrics.ScrubSettingsFailedDesc, prometheus.GaugeValue, float64(failed))
 	}
 	if s.ruleMatches != nil {
 		if matches, err := s.ruleMatches(); err != nil {

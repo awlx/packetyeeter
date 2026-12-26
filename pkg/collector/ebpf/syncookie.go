@@ -145,6 +145,15 @@ func (m *Maps) SetSynCookies(cfg SynCookieConfig) error {
 	return nil
 }
 
+// DisableSynCookies stops challenges at runtime. SetSynCookies starts them
+// again if the program was loaded with SYN cookies enabled.
+func (m *Maps) DisableSynCookies() error {
+	if m.ConfigMap == nil {
+		return errors.New("config_map not loaded")
+	}
+	return m.ConfigMap.Put(configKeySCMode, uint32(0))
+}
+
 // SynCookieStats is syncookie_stats summed over CPUs, [family][event].
 type SynCookieStats [2][]uint64
 
