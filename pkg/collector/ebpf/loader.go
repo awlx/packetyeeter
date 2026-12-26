@@ -240,6 +240,9 @@ func (l *Loader) Load() error {
 // over an eighth of their limit at once, with a third of host mode's memory.
 const scrubRateEntries = 1 << 20
 
+// scrubHashKeys mirrors HASH_KEYS in protector.bpf.c.
+const scrubHashKeys = 10
+
 func (l *Loader) configureScrubSpec(spec *ebpf.CollectionSpec) error {
 	for _, name := range []string{"udp_rates", "udp_rates_v6", "icmp_rates", "icmp_rates_v6"} {
 		m, ok := spec.Maps[name]
@@ -256,13 +259,13 @@ func (l *Loader) configureScrubSpec(spec *ebpf.CollectionSpec) error {
 	if err != nil {
 		return fmt.Errorf("fingerprint sampling: %w", err)
 	}
-	var seed [4]byte
-	if _, err := rand.Read(seed[:]); err != nil {
-		return fmt.Errorf("scrub hash seed: %w", err)
+	var keys [scrubHashKeys]uint64
+	if err := binary.Read(rand.Reader, binary.NativeEndian, &keys); err != nil {
+		return fmt.Errorf("scrub hash keys: %w", err)
 	}
-	for name, value := range map[string]uint32{
+	for name, value := range map[string]any{
 		"scrub_hs_sample_mask": hsMask,
-		"scrub_hash_seed":      binary.NativeEndian.Uint32(seed[:]),
+		"scrub_hash_keys":      keys,
 		"scrub_fp_sample_mask": fpMask,
 	} {
 		v, ok := spec.Variables[name]
