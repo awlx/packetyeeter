@@ -384,23 +384,25 @@ struct event_metadata {
 
 // --- Helpers ---
 
-// Mixes one word into a running 32-bit hash. Only for picking slots and
-// samples: collisions must be harmless wherever it is used.
-static __always_inline __u32 hash_mix(__u32 h, __u32 w) {
-    h = (h ^ w) * 0x9E3779B1u;
-    return h ^ (h >> 16);
+// Hash for picking slots and samples. The sum over all words i of
+// scrub_hash_keys[i] * word[i] (mod 2^64) plus a key, of which the top 32 bits
+// are used, is strongly universal: without the keys, any two different inputs
+// collide only by chance, however they were chosen. That needs a key of its own
+// for every word, so callers number the words, from 1. The loader sets random
+// keys on each load.
+#define HASH_KEYS 10
+volatile const __u64 scrub_hash_keys[HASH_KEYS] = {};
+
+static __always_inline __u64 hash_mix(__u64 h, const int i, __u32 w) {
+    return h + scrub_hash_keys[i] * w;
 }
 
-static __always_inline __u32 hash_v6(__u32 h, struct in6_addr *a) {
-    h = hash_mix(h, a->in6_u.u6_addr32[0]);
-    h = hash_mix(h, a->in6_u.u6_addr32[1]);
-    h = hash_mix(h, a->in6_u.u6_addr32[2]);
-    return hash_mix(h, a->in6_u.u6_addr32[3]);
+static __always_inline __u64 hash_v6(__u64 h, const int i, struct in6_addr *a) {
+    h = hash_mix(h, i, a->in6_u.u6_addr32[0]);
+    h = hash_mix(h, i + 1, a->in6_u.u6_addr32[1]);
+    h = hash_mix(h, i + 2, a->in6_u.u6_addr32[2]);
+    return hash_mix(h, i + 3, a->in6_u.u6_addr32[3]);
 }
-
-// Random per load, so a sender cannot work out which of its addresses and
-// ports share a rate_gate slot or are sampled.
-volatile const __u32 scrub_hash_seed = 0;
 
 // Scrub mode only: admission to the per-source rate maps. A flood from random
 // sources would insert into (and, once full, evict from) an LRU on every
@@ -434,7 +436,7 @@ static __always_inline int rate_gate_admits(__u32 hash, __u32 limit, __u64 now) 
     __u32 quiet = limit >> 3;
     if (quiet > RATE_GATE_MAX)
         quiet = RATE_GATE_MAX;
-    __u32 idx = hash_mix(hash, scrub_hash_seed) >> (32 - RATE_GATE_BITS);
+    __u32 idx = hash >> (32 - RATE_GATE_BITS);
     struct rate_gate_slot *slot = bpf_map_lookup_elem(&rate_gate, &idx);
     if (!slot)
         return 1;
@@ -1056,7 +1058,9 @@ static __always_inline int check_blocked_v6(struct xdp_md *ctx, struct in6_addr 
 
 static __always_inline int check_l4_v4(struct xdp_md *ctx, struct iphdr *ip, void *data_end,
                                        __u32 saddr, __u64 now, int is_monitor, const int scrub) {
-    __u32 hash = scrub ? hash_mix(scrub_hash_seed ^ ip->protocol, saddr) : 0;
+    __u32 hash = 0;
+    if (scrub)
+        hash = hash_mix(hash_mix(scrub_hash_keys[0], 1, ip->protocol), 2, saddr) >> 32;
     if (ip->protocol == IPPROTO_ICMP) {
         __u32 limit = config_limit(CONFIG_KEY_ICMP_LIMIT, DEFAULT_ICMP_LIMIT);
         __u8 first_trip = 0;
@@ -1127,7 +1131,8 @@ static __always_inline int check_l4_v6(struct xdp_md *ctx, __u8 l4_proto, void *
     __u32 hash = 0;
     // Fragments of a UDP packet share the hash of whole ones.
     if (scrub)
-        hash = hash_v6(scrub_hash_seed ^ (l4_proto == IPPROTO_ICMPV6 ? IPPROTO_ICMPV6 : IPPROTO_UDP), saddr);
+        hash = hash_v6(hash_mix(scrub_hash_keys[0], 1, l4_proto == IPPROTO_ICMPV6 ? IPPROTO_ICMPV6 : IPPROTO_UDP),
+                       2, saddr) >> 32;
     if (l4_proto == IPPROTO_ICMPV6) {
         __u32 limit = config_limit(CONFIG_KEY_ICMP_LIMIT, DEFAULT_ICMP_LIMIT); // Shared threshold
         __u8 first_trip = 0;
@@ -1572,9 +1577,9 @@ static __always_inline __u32 scrub_hs_op(struct tcphdr *tcp) {
     return SCRUB_HS_NONE;
 }
 
-static __always_inline int scrub_hs_sampled(__u32 h, struct tcphdr *tcp) {
-    h = hash_mix(h, ((__u32)tcp->source << 16) | tcp->dest);
-    return ((h >> 8) & scrub_hs_sample_mask) == 0;
+static __always_inline int scrub_hs_sampled(__u64 h, struct tcphdr *tcp) {
+    h = hash_mix(h, 1, ((__u32)tcp->source << 16) | tcp->dest);
+    return ((h >> 32) & scrub_hs_sample_mask) == 0;
 }
 
 static __always_inline void scrub_hs_prepare_v4(struct scrub_hs *hs, struct iphdr *ip, void *data_end, __u64 now) {
@@ -1585,7 +1590,7 @@ static __always_inline void scrub_hs_prepare_v4(struct scrub_hs *hs, struct iphd
     if (!tcp)
         return;
     if (scrub_hs_sample_mask &&
-        !scrub_hs_sampled(hash_mix(hash_mix(scrub_hash_seed, ip->saddr), ip->daddr), tcp))
+        !scrub_hs_sampled(hash_mix(hash_mix(scrub_hash_keys[0], 2, ip->saddr), 3, ip->daddr), tcp))
         return;
     hs->op = scrub_hs_op(tcp);
     hs->now = now;
@@ -1601,7 +1606,7 @@ static __always_inline void scrub_hs_prepare_v6(struct scrub_hs *hs, struct ipv6
     if ((void *)(tcp + 1) > data_end)
         return;
     if (scrub_hs_sample_mask &&
-        !scrub_hs_sampled(hash_v6(hash_v6(scrub_hash_seed, &ip6->saddr), &ip6->daddr), tcp))
+        !scrub_hs_sampled(hash_v6(hash_v6(scrub_hash_keys[0], 2, &ip6->saddr), 6, &ip6->daddr), tcp))
         return;
     hs->op = scrub_hs_op(tcp);
     hs->now = now;

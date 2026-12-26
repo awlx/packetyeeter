@@ -71,6 +71,18 @@ type rateValue struct {
 	Pad      [7]uint8
 }
 
+// runEach runs the packet n times and returns the last verdict. A run with
+// Repeat set starts over when a signal interrupts it, which would make the
+// program see more packets than asked for.
+func runEach(t *testing.T, p *ebpf.Program, pkt []byte, n uint32) uint32 {
+	t.Helper()
+	var verdict uint32
+	for range n {
+		verdict = runProg(t, p, pkt, 1)
+	}
+	return verdict
+}
+
 // A source is tracked, and limited, only once it sends a noticeable rate.
 func TestScrubRateGate(t *testing.T) {
 	src4, dst4 := net.IPv4(198, 51, 100, 30), net.IPv4(198, 51, 100, 10)
@@ -89,7 +101,7 @@ func TestScrubRateGate(t *testing.T) {
 		{"icmp6", 0, m.ICMPRatesV6, v6Key(src6), vIPv6(58, src6, dst6, vICMP(true))},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			for _, lim := range []struct{ limit, quiet uint32 }{{1, 0}, {7, 0}, {80, 10}, {100000, 64}} {
+			for _, lim := range []struct{ limit, quiet uint32 }{{1, 0}, {7, 0}, {80, 10}, {2500, 64}} {
 				if err := m.ConfigMap.Put(tc.cfgKey, lim.limit); err != nil {
 					t.Fatal(err)
 				}
@@ -98,14 +110,14 @@ func TestScrubRateGate(t *testing.T) {
 				freshGateWindow(t)
 				clearMap(t, tc.rates)
 				if lim.quiet > 0 {
-					if v := runProg(t, p, tc.pkt, lim.quiet); v == xdpDrop {
+					if v := runEach(t, p, tc.pkt, lim.quiet); v == xdpDrop {
 						t.Fatalf("limit %d: dropped within the quiet share", lim.limit)
 					}
 					if n := mapLen(t, tc.rates); n != 0 {
 						t.Fatalf("limit %d: source tracked after %d packets", lim.limit, lim.quiet)
 					}
 				}
-				if v := runProg(t, p, tc.pkt, lim.limit); v == xdpDrop {
+				if v := runEach(t, p, tc.pkt, lim.limit); v == xdpDrop {
 					t.Errorf("limit %d: dropped before the limit", lim.limit)
 				}
 				var rate rateValue
@@ -120,6 +132,27 @@ func TestScrubRateGate(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// A sender that knows the code but not the keys must not find addresses that
+// share gate slots. These would, under any seed, with a hash that mixes one
+// 32-bit word after the other by multiply and shift: the last word undoes the
+// change the word before it caused.
+func TestScrubRateGateCraftedSources(t *testing.T) {
+	p, m := loadScrub(t, pyebpf.LoaderConfig{})
+	src, dst := net.ParseIP("2001:db8::"), net.ParseIP("2001:db8:1::10")
+	freshGateWindow(t)
+	for x := range uint32(256) {
+		for y := range uint32(256) {
+			binary.NativeEndian.PutUint32(src[8:], x<<24)
+			binary.NativeEndian.PutUint32(src[12:], y*0x01000100)
+			runProg(t, p, vIPv6(17, src, dst, vUDP()), 1)
+		}
+	}
+	// 65,536 one-packet sources over 1M slots: none should fill a slot.
+	if n := mapLen(t, m.UDPRatesV6); n != 0 {
+		t.Errorf("%d of 65536 one-packet sources entered the rate map", n)
 	}
 }
 
@@ -318,7 +351,7 @@ func ruleMatchTotal(t *testing.T, m *pyebpf.Maps) uint64 {
 }
 
 func TestScrubFingerprintSample(t *testing.T) {
-	const sample, packets = 16, 400000
+	const sample, packets = 16, 60000
 	p, m := loadScrub(t, pyebpf.LoaderConfig{Fingerprints: true, FingerprintSample: sample})
 	if err := m.ConfigMap.Put(uint32(2), uint32(math.MaxUint32)); err != nil {
 		t.Fatal(err)
@@ -327,7 +360,7 @@ func TestScrubFingerprintSample(t *testing.T) {
 		t.Fatal(err)
 	}
 	pkt := vIPv4(17, net.IPv4(198, 51, 100, 30), net.IPv4(198, 51, 100, 10), vUDP())
-	runProg(t, p, pkt, packets)
+	runEach(t, p, pkt, packets)
 	fps, err := m.DrainFingerprints(1)
 	if err != nil {
 		t.Fatal(err)
@@ -335,8 +368,8 @@ func TestScrubFingerprintSample(t *testing.T) {
 	if len(fps) != 1 {
 		t.Fatalf("%d buckets, want 1", len(fps))
 	}
-	// 25000 samples expected, standard deviation about 153: 4% is over 6 of them.
-	if got := float64(fps[0].Packets); math.Abs(got/packets-1) > 0.04 {
+	// 3750 samples expected, standard deviation about 59: 10% is over 6 of them.
+	if got := float64(fps[0].Packets); math.Abs(got/packets-1) > 0.1 {
 		t.Errorf("estimated %v packets, sent %d", got, packets)
 	}
 	if fps[0].Packets%sample != 0 || fps[0].Bytes != fps[0].Packets*uint64(len(pkt)-14) {
