@@ -102,14 +102,15 @@ portable-test: proto
 e2e-test: proto
 	$(GO) test -tags e2e -v ./pkg/collector/haproxy/...
 
-# Run the Linux/eBPF kernel-enforcement e2e test. Requires root (to
+# Run the Linux/eBPF kernel-enforcement, XDP verdict, fragment and scrub check e2e tests. Requires root (to
 # load/attach the real XDP program) and a Linux kernel with BPF support;
-# not runnable on macOS/portable environments. See pkg/collector/ebpf_e2e_test.go
-# for exactly what this does and does not verify. PATH is passed through
+# not runnable on macOS/portable environments. See pkg/collector/ebpf_e2e_test.go,
+# xdp_verdict_e2e_test.go, fragment_e2e_test.go and scrub_checks_e2e_test.go for
+# exactly what this does and does not verify. PATH is passed through
 # because sudo's secure_path would otherwise pick the system go, not the
 # toolchain setup-go installed.
 e2e-ebpf-test: proto bpf
-	sudo -E env "PATH=$$PATH" $(GO) test -tags e2e_ebpf -run TestKernelBlockEnforcement -v ./pkg/collector/...
+	sudo -E env "PATH=$$PATH" $(GO) test -tags e2e_ebpf -run 'TestKernelBlockEnforcement|TestXDPVerdicts|Fragment|ScrubChecks' -v ./pkg/collector/...
 
 # Run the scrub-mode end-to-end test across three network namespaces. Requires
 # root, Linux 5.15+, curl, python3, ethtool and bpftool; the SYN cookie checks
