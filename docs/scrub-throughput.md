@@ -157,7 +157,8 @@ headers and iproute2, and only touches a network namespace of its own.
   of the counters, tracked handshakes and fingerprints. The per-source limits
   are lifted, since they depend on timing; they have their own tests. A change
   that alters verdicts on purpose fails here: check that the listed packets are
-  the intended ones and say so in the PR.
+  the intended ones and say so in the PR. The new build runs a second time with
+  `-scrub-route-cache`, which must not change anything either.
 - `speed` measures typical and hostile traffic in alternating runs and fails if
   a scenario is slower by more than `MAX_PCT` (30) percent plus `MAX_NS` (25)
   ns per packet. On shared machines smaller differences are noise.

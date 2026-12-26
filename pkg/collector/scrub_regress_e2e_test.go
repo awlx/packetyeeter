@@ -19,6 +19,7 @@ import (
 	"math/rand"
 	"net"
 	"os"
+	"reflect"
 	"runtime"
 	"slices"
 	"sync"
@@ -62,10 +63,19 @@ func regressSetup(t *testing.T, outVar string) regressEnv {
 
 func (e regressEnv) load(t *testing.T, cookies bool) *pyebpf.Loader {
 	t.Helper()
-	l := pyebpf.NewLoader(pyebpf.LoaderConfig{
+	cfg := pyebpf.LoaderConfig{
 		Mode: pyebpf.ModeScrub, Interface: e.outside, InsideIface: e.inside,
 		Fingerprints: true, SynCookies: cookies,
-	})
+	}
+	if os.Getenv("YEET_REGRESS_ROUTE_CACHE") != "" {
+		// By name, because the base commit may not have the field.
+		f := reflect.ValueOf(&cfg).Elem().FieldByName("RouteCache")
+		if !f.IsValid() {
+			t.Fatal("this build has no route cache")
+		}
+		f.SetBool(true)
+	}
+	l := pyebpf.NewLoader(cfg)
 	if err := l.Load(); err != nil {
 		t.Fatalf("load: %v", err)
 	}

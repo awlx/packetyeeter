@@ -93,6 +93,9 @@ func validateModeConfig(cfg Config) (warnings []string, err error) {
 		if cfg.FingerprintSample > 1 {
 			warnings = append(warnings, "-fingerprint-sample has no effect in host mode")
 		}
+		if cfg.ScrubRouteCache {
+			warnings = append(warnings, "-scrub-route-cache has no effect in host mode")
+		}
 		return warnings, nil
 	}
 	return nil, validateScrubConfig(cfg)

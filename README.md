@@ -318,6 +318,7 @@ sudo ./packetyeeter-collector -i eth0 -analyzer-addr 127.0.0.1:9090
 | `-scrub-handshake-lru` | `auto` | Scrub mode: LRU lists of the handshake maps. `auto` uses per-CPU lists sized for the online CPUs, or one common list when that would need over 1M entries per family; `percpu` or `common` force one. See [scrub handshakes](docs/operations.md#scrub-mode). |
 | `-scrub-handshake-sample` | `1` | Scrub mode: track one in this many TCP handshakes (a power of two up to 1024) and scale the incomplete-handshake reports up. `1` = all. Cheaper under SYN floods, but slow sources go unnoticed; see [sampling](docs/operations.md#sampling). |
 | `-fingerprint-sample` | `1` | Scrub mode: count one in this many packets (a power of two up to 1024) in the fingerprints and scale the counts up. `1` = all. |
+| `-scrub-route-cache` | `false` | Scrub mode: reuse a destination's route and neighbour for up to 67 ms instead of looking them up for every packet. Not for nodes with source-based routing or several stateful next hops; see [route cache](docs/operations.md#route-cache). |
 | `-analyzer-addr` | `127.0.0.1:9090` | Analyzer gRPC address to connect to. |
 | `-analyzer-tls-ca` | `""` | PEM CA bundle that verifies the analyzer's certificate. Enables TLS to the analyzer; unset = plaintext. See [TLS and mTLS](docs/operations.md#tls-and-mtls). |
 | `-analyzer-tls-cert` | `""` | PEM client certificate for mTLS. Requires `-analyzer-tls-key` and `-analyzer-tls-ca`. |

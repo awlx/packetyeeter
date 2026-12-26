@@ -665,10 +665,11 @@ never reported.
 
 In scrub mode a source enters the UDP/ICMP rate maps only once it sends more
 than an eighth of the limit within about a second (at most 64 packets, so 12
-ICMP and 64 UDP packets with the default limits). Until then it is counted in
+ICMP and 64 UDP packets with the default limits), and again after a pause of one
+to two seconds. Until then it is counted in
 a fixed 8 MiB table, which keeps floods from random sources out of the LRU
-maps. The limit itself counts from there, so a new source may get that many
-packets more through in its first second, and a flood signal for it misses
+maps. The limit itself counts from there, so a new or returning source may get
+that many packets more through in its first second, and a flood signal for it misses
 them (a one-second burst must exceed 1000 pps by as much to be reported). It is
 never limited earlier than before. The maps hold 1M sources each in scrub mode
 instead of 3M.
@@ -838,6 +839,30 @@ powers of two up to 1024. Neither changes what the node itself drops.
 
 Start with `-dry-run` and 8, and compare the incomplete-handshake signals and
 fingerprints with an unsampled node before raising it.
+
+### Route cache
+
+`xdp_scrub` asks the kernel for the route and the next hop's MAC address of
+every packet it forwards. With `-scrub-route-cache` (off by default) each CPU
+keeps the answers for up to 1024 destinations and reuses them until the current
+67 ms interval ends. This saves the most for traffic to few destinations.
+
+- Changes to routes, neighbours and MTUs, and turning forwarding off, take up
+  to 67 ms to apply. A next hop that goes away keeps receiving traffic for
+  that long.
+- The cache is keyed by destination, TOS or traffic class, and ingress port, and
+  one packet's route is used for all others that match. The collector does not
+  check whether that is safe. Leave the flag off if routing depends on anything
+  else:
+  - `ip rule` entries that match the source, protocol or ports, including
+    `blackhole` and `prohibit` rules: packets they should drop may be forwarded;
+  - IPv6 routes with a source prefix (`ip -6 route add ... from ...`);
+  - equal-cost next hops that keep state, such as firewalls, load balancers or
+    servers sharing an address. Each CPU sends all traffic for a destination to
+    one next hop per interval instead of choosing by flow, so an established
+    connection can move to another one every 67 ms.
+- Only successful lookups are kept. Packets for the kernel slow path, and
+  packets larger than the route's MTU, are looked up every time.
 
 ### Fingerprints
 

@@ -12,6 +12,8 @@ import (
 	"math"
 	"net"
 	"os"
+	"os/exec"
+	"runtime"
 	"testing"
 	"time"
 
@@ -20,6 +22,7 @@ import (
 
 	"github.com/cilium/ebpf"
 	"github.com/sirupsen/logrus"
+	"golang.org/x/sys/unix"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
@@ -164,6 +167,69 @@ func freshGateWindow(t *testing.T) {
 		t.Fatal(err)
 	}
 	time.Sleep(time.Duration((1<<30)-now%(1<<30)) + time.Millisecond)
+}
+
+// The untracked share is for new sources: one that keeps sending is limited from
+// its first packet of the next second, and gets the share again after a pause.
+func TestScrubRateGateRemembersSource(t *testing.T) {
+	const limit, quiet = 80, 10
+	src4, dst4 := net.IPv4(198, 51, 100, 30), net.IPv4(198, 51, 100, 10)
+	src6, dst6 := net.ParseIP("2001:db8::30"), net.ParseIP("2001:db8::10")
+	p, m := loadScrub(t, pyebpf.LoaderConfig{})
+	if err := m.ConfigMap.Put(uint32(2), uint32(limit)); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name  string
+		rates *ebpf.Map
+		key   any
+		pkt   []byte
+	}{
+		{"v4", m.UDPRates, v4Key(src4), vIPv4(17, src4, dst4, vUDP())},
+		{"v6", m.UDPRatesV6, v6Key(src6), vIPv6(17, src6, dst6, vUDP())},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			count := func() uint64 {
+				t.Helper()
+				var rate rateValue
+				if err := tc.rates.Lookup(tc.key, &rate); err != nil {
+					t.Fatal(err)
+				}
+				return rate.Count
+			}
+			// One by one: a signal makes the library repeat a whole batch.
+			send := func(n int) (v uint32) {
+				t.Helper()
+				for range n {
+					v = runProg(t, p, tc.pkt, 1)
+				}
+				return v
+			}
+			freshGateWindow(t)
+			if v := send(quiet + limit); v == xdpDrop {
+				t.Fatal("new source dropped before the limit")
+			}
+			freshGateWindow(t)
+			if v := send(limit); v == xdpDrop {
+				t.Error("known source dropped before the limit")
+			}
+			if n := count(); n != limit {
+				t.Errorf("known source: counted %d of %d packets", n, limit)
+			}
+			if v := send(1); v != xdpDrop {
+				t.Errorf("known source over the limit has verdict %d, want XDP_DROP", v)
+			}
+			before := count()
+			freshGateWindow(t)
+			freshGateWindow(t)
+			if v := send(quiet); v == xdpDrop {
+				t.Error("source dropped after a pause")
+			}
+			if n := count(); n != before {
+				t.Errorf("source counted again within its untracked share: %d, was %d", n, before)
+			}
+		})
+	}
 }
 
 // Every table xdp_scrub may skip while empty must take effect with its first
@@ -434,6 +500,135 @@ func TestScrubHandshakeSample(t *testing.T) {
 			}
 			if n := mapLen(t, tc.m); n != 0 {
 				t.Errorf("%d handshakes still pending after every ACK", n)
+			}
+		})
+	}
+}
+
+// Cached routes must expire, and must not answer for packets that the kernel
+// would route differently. Needs the ports and routes of
+// scripts/scrub_regress.sh.
+func TestScrubRouteCache(t *testing.T) {
+	env := regressEnv{outside: os.Getenv("YEET_REGRESS_OUTSIDE"), inside: os.Getenv("YEET_REGRESS_INSIDE")}
+	if env.outside == "" {
+		t.Skip("needs forwarding; run scripts/scrub_regress.sh")
+	}
+	const xdpPass, xdpRedirect = 2, 4
+	l := pyebpf.NewLoader(pyebpf.LoaderConfig{Mode: pyebpf.ModeScrub, Interface: env.outside, InsideIface: env.inside, RouteCache: true})
+	if err := l.Load(); err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	t.Cleanup(l.Close)
+	if err := l.Attach(); err != nil {
+		t.Fatalf("attach: %v", err)
+	}
+	p := l.Program("xdp_scrub")
+	ip := func(t *testing.T, args ...string) {
+		t.Helper()
+		if out, err := exec.Command("ip", args...).CombinedOutput(); err != nil {
+			t.Fatalf("ip %v: %v: %s", args, err, out)
+		}
+	}
+	window := func(t *testing.T) uint64 {
+		t.Helper()
+		now, err := monotonicNowNS()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return uint64(now) >> 26
+	}
+	expire := func(t *testing.T) {
+		t.Helper()
+		for w := window(t); window(t) == w; {
+			time.Sleep(time.Millisecond)
+		}
+	}
+	const oldMAC, newMAC = "02:00:00:00:00:09", "02:00:00:00:00:0a"
+	for _, tc := range []struct {
+		name, family, nextHop, prefix string
+		packet                        func(host byte, tos byte, payload int) []byte
+	}{
+		{"v4", "-4", "10.98.0.2", "198.18.0.0/16", func(host, tos byte, payload int) []byte {
+			pkt := vIPv4(17, net.IPv4(11, 0, 0, 5), net.IPv4(198, 18, 0, host), append(vUDP(), make([]byte, payload)...))
+			pkt[15] = tos
+			return pkt
+		}},
+		{"v6", "-6", "2001:db8:98::2", "2001:db8:18::/48", func(host, tos byte, payload int) []byte {
+			dst := net.ParseIP("2001:db8:18::")
+			dst[15] = host
+			pkt := vIPv6(17, net.ParseIP("2001:db8:1::5"), dst, append(vUDP(), make([]byte, payload)...))
+			pkt[14], pkt[15] = 0x60|tos>>4, tos<<4
+			return pkt
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := os.Stat("/proc/sys/net/ipv6"); tc.name == "v6" && err != nil {
+				t.Skip("kernel without IPv6")
+			}
+			// The cache is per CPU.
+			runtime.LockOSThread() // never unlocked: the pinned thread dies with the goroutine
+			var set unix.CPUSet
+			set.Set(0)
+			if err := unix.SchedSetaffinity(0, &set); err != nil {
+				t.Fatal(err)
+			}
+			send := func(pkt []byte) (uint32, string) {
+				t.Helper()
+				opts := &ebpf.RunOptions{Data: pkt, DataOut: make([]byte, len(pkt)+256), Context: env.ctx(t, len(pkt))}
+				v, err := p.Run(opts)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return v, net.HardwareAddr(opts.DataOut[:6]).String()
+			}
+			want := func(what string, pkt []byte, verdict uint32, mac string) {
+				t.Helper()
+				v, got := send(pkt)
+				if v != verdict || (verdict == xdpRedirect && got != mac) {
+					t.Errorf("%s: verdict %d to %s, want %d to %s", what, v, got, verdict, mac)
+				}
+			}
+			setMAC := func(mac string) {
+				t.Helper()
+				ip(t, tc.family, "neigh", "replace", tc.nextHop, "lladdr", mac, "dev", env.inside, "nud", "permanent")
+			}
+			t.Cleanup(func() { setMAC(oldMAC) })
+
+			// Only counts if all of it happened within one cache window.
+			reused := false
+			for try := 0; try < 20 && !reused; try++ {
+				setMAC(oldMAC)
+				expire(t)
+				w := window(t)
+				want("first packet", tc.packet(10, 0, 0), xdpRedirect, oldMAC)
+				setMAC(newMAC)
+				v, mac := send(tc.packet(10, 0, 0))
+				_, other := send(tc.packet(11, 0, 0))
+				if window(t) != w {
+					continue
+				}
+				reused = true
+				if v != xdpRedirect || mac != oldMAC {
+					t.Errorf("second packet: verdict %d to %s, want the cached %s", v, mac, oldMAC)
+				}
+				if other != newMAC {
+					t.Errorf("other destination went to %s, want %s", other, newMAC)
+				}
+			}
+			if !reused {
+				t.Error("never finished within one cache window")
+			}
+			expire(t)
+			want("after the window", tc.packet(10, 0, 0), xdpRedirect, newMAC)
+
+			ip(t, tc.family, "route", "add", "blackhole", tc.prefix, "table", "100")
+			t.Cleanup(func() { ip(t, tc.family, "route", "del", "blackhole", tc.prefix, "table", "100") })
+			ip(t, tc.family, "rule", "add", "tos", "0x10", "lookup", "100")
+			t.Cleanup(func() { ip(t, tc.family, "rule", "del", "tos", "0x10", "lookup", "100") })
+			for range 3 {
+				want("small packet", tc.packet(10, 0, 0), xdpRedirect, newMAC)
+				want("packet over the MTU", tc.packet(10, 0, 1500), xdpPass, "")
+				want("packet with another route for its TOS", tc.packet(10, 0x10, 0), xdpPass, "")
 			}
 		})
 	}

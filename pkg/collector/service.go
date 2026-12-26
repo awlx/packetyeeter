@@ -104,6 +104,9 @@ type Config struct {
 	// fingerprints; reports are scaled back up. Powers of two; 0 or 1 is all.
 	ScrubHandshakeSample uint32
 	FingerprintSample    uint32
+	// ScrubRouteCache lets xdp_scrub reuse a destination's route for up to
+	// 67 ms instead of looking it up for every packet.
+	ScrubRouteCache bool
 }
 
 // Collector is a thin relay layer that:
@@ -315,6 +318,8 @@ func (c *Collector) Start(ctx context.Context) error {
 
 		HandshakeSample:   c.Config.ScrubHandshakeSample,
 		FingerprintSample: c.Config.FingerprintSample,
+
+		RouteCache: c.Config.ScrubRouteCache,
 	})
 	if err := c.Loader.Load(); err != nil {
 		return fmt.Errorf("failed to load eBPF: %w", err)

@@ -412,6 +412,10 @@ static __always_inline __u64 hash_v6(__u64 h, const int i, struct in6_addr *a) {
 // early; that only costs an insert, since the limit is always enforced on the
 // source's own LRU count. The slots are shared by all CPUs, so spreading one
 // source over RX queues does not keep it out.
+//
+// A slot also remembers when one of its sources was last counted in the LRU.
+// If that was not in this window or the one before, no source of the slot has
+// a live count there, and the LRU lookup, a likely cache miss, is skipped.
 #define RATE_GATE_BITS  20
 #define RATE_GATE_SLOTS (1 << RATE_GATE_BITS)
 // Upper bound on the packets per window a source may send untracked. Userspace
@@ -422,7 +426,7 @@ static __always_inline __u64 hash_v6(__u64 h, const int i, struct in6_addr *a) {
 
 struct rate_gate_slot {
     __u32 window;
-    __u32 count;
+    __u32 state;    // low half: packets this window; high half: rate_gate_mark
 };
 
 struct {
@@ -432,23 +436,48 @@ struct {
     __type(value, struct rate_gate_slot);
 } rate_gate SEC(".maps");
 
-static __always_inline int rate_gate_admits(__u32 hash, __u32 limit, __u64 now) {
+// About one second, and longer than a rate_limit window: a count last touched
+// two windows ago has expired.
+static __always_inline __u32 rate_gate_window(__u64 now) {
+    return now >> 30;
+}
+
+// Returns the source's slot, moved on to the current window. CPUs racing over
+// a new window lose a few counts or a mark, which at worst lets a source send
+// its untracked share once more.
+static __always_inline struct rate_gate_slot *rate_gate_slot(__u32 hash, __u64 now) {
+    __u32 idx = hash >> (32 - RATE_GATE_BITS);
+    struct rate_gate_slot *slot = bpf_map_lookup_elem(&rate_gate, &idx);
+    if (slot && slot->window != rate_gate_window(now)) {
+        slot->window = rate_gate_window(now);
+        slot->state &= 0xFFFF0000;
+    }
+    return slot;
+}
+
+// 15 bits of the window number. The top bit tells a mark from an unused slot.
+static __always_inline __u32 rate_gate_mark(__u64 now) {
+    return (rate_gate_window(now) & 0x7FFF) | 0x8000;
+}
+
+static __always_inline void rate_gate_set_tracked(struct rate_gate_slot *slot, __u64 now) {
+    __u32 mark = rate_gate_mark(now);
+    if (slot->state >> 16 != mark)
+        slot->state = mark << 16 | (slot->state & 0xFFFF);
+}
+
+static __always_inline int rate_gate_tracked(struct rate_gate_slot *slot, __u64 now) {
+    __u32 mark = slot->state >> 16;
+    return mark && ((rate_gate_mark(now) - mark) & 0x7FFF) <= 1;
+}
+
+static __always_inline int rate_gate_admits(struct rate_gate_slot *slot, __u32 limit) {
     __u32 quiet = limit >> 3;
     if (quiet > RATE_GATE_MAX)
         quiet = RATE_GATE_MAX;
-    __u32 idx = hash >> (32 - RATE_GATE_BITS);
-    struct rate_gate_slot *slot = bpf_map_lookup_elem(&rate_gate, &idx);
-    if (!slot)
+    if ((slot->state & 0xFFFF) >= quiet)
         return 1;
-    // About one second. CPUs racing over a new window lose a few counts.
-    __u32 window = now >> 30;
-    if (slot->window != window) {
-        slot->window = window;
-        slot->count = 0;
-    }
-    if (slot->count >= quiet)
-        return 1;
-    __sync_fetch_and_add(&slot->count, 1);
+    __sync_fetch_and_add(&slot->state, 1);
     return 0;
 }
 
@@ -461,8 +490,14 @@ static __always_inline int check_rate_limit(void *map, void *key, __u32 limit, _
                                             const int gated, __u32 hash) {
     if (first_trip)
         *first_trip = 0;
+    struct rate_gate_slot *slot = gated ? rate_gate_slot(hash, now) : NULL;
+    int tracked = !slot || rate_gate_tracked(slot, now);
+    if (!tracked && !rate_gate_admits(slot, limit))
+        return 0;
     struct rate_limit *rate = bpf_map_lookup_elem(map, key);
     if (rate) {
+        if (slot)
+            rate_gate_set_tracked(slot, now);
         if (now - rate->last_time > 1000000000) {
             // New 1s window. A benign race here (two CPUs both resetting, or a
             // reset racing an increment) only mis-counts by ~1 packet at the
@@ -499,8 +534,11 @@ static __always_inline int check_rate_limit(void *map, void *key, __u32 limit, _
             return 0;
         }
     } else {
-        if (gated && !rate_gate_admits(hash, limit, now))
+        // Another source of the slot is tracked, this one is not.
+        if (slot && tracked && !rate_gate_admits(slot, limit))
             return 0;
+        if (slot)
+            rate_gate_set_tracked(slot, now);
         struct rate_limit new_rate = { .last_time = now, .count = 1, .incident_emitted = 0 };
         bpf_map_update_elem(map, key, &new_rate, BPF_ANY);
         return 0;
@@ -1655,8 +1693,80 @@ static __always_inline void ip_decrease_ttl(struct iphdr *ip) {
     ip->ttl--;
 }
 
+// Set by the loader. While 0 the verifier prunes the route cache.
+volatile const __u32 scrub_route_cache = 0;
+
+// Successful FIB results per destination, reused until the current time window
+// (2^ROUTE_CACHE_TIME_SHIFT ns) ends.
+// Everything that changes an answer must be in the key or cached with it. The
+// exceptions are listed for -scrub-route-cache in docs/operations.md.
+#define ROUTE_CACHE_BITS       10
+#define ROUTE_CACHE_SLOTS      (1 << ROUTE_CACHE_BITS)
+#define ROUTE_CACHE_TIME_SHIFT 26   // 67 ms
+
+struct route_cache_entry {
+    __u32 dst[4];           // IPv4 uses word 0 only
+    __u32 window;
+    __u32 in_ifindex;
+    __u32 ifindex;
+    __u16 mtu;
+    __u8  tos;
+    __u8  family;           // 0: unused
+    __u8  dmac[ETH_ALEN];
+    __u8  smac[ETH_ALEN];
+};
+
+struct {
+    __uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+    __uint(max_entries, ROUTE_CACHE_SLOTS);
+    __type(key, __u32);
+    __type(value, struct route_cache_entry);
+} route_cache SEC(".maps");
+
+// bpf_fib_lookup, or its cached result. fib must be zeroed before it is filled
+// in, so that the unused address words are 0 for IPv4.
+static __always_inline int scrub_fib_lookup(struct xdp_md *ctx, struct bpf_fib_lookup *fib, __u8 tos, __u64 now) {
+    if (!scrub_route_cache)
+        return bpf_fib_lookup(ctx, fib, sizeof(*fib), 0);
+
+    __u32 window = now >> ROUTE_CACHE_TIME_SHIFT;
+    __u64 h = hash_v6(scrub_hash_keys[0], 1, (struct in6_addr *)fib->ipv6_dst);
+    __u32 idx = h >> (64 - ROUTE_CACHE_BITS);
+    struct route_cache_entry *e = bpf_map_lookup_elem(&route_cache, &idx);
+    if (e && e->window == window && e->family == fib->family && e->tos == tos &&
+        e->in_ifindex == ctx->ingress_ifindex && fib->tot_len && fib->tot_len <= e->mtu &&
+        e->dst[0] == fib->ipv6_dst[0] && e->dst[1] == fib->ipv6_dst[1] &&
+        e->dst[2] == fib->ipv6_dst[2] && e->dst[3] == fib->ipv6_dst[3]) {
+        fib->ifindex = e->ifindex;
+        __builtin_memcpy(fib->dmac, e->dmac, ETH_ALEN);
+        __builtin_memcpy(fib->smac, e->smac, ETH_ALEN);
+        return BPF_FIB_LKUP_RET_SUCCESS;
+    }
+
+    // tot_len 0 skips the helper's MTU check, so it returns no MTU.
+    if (!e || !fib->tot_len)
+        return bpf_fib_lookup(ctx, fib, sizeof(*fib), 0);
+    // The helper overwrites the destination, and possibly the family, with the
+    // next hop's, and tot_len with the MTU.
+    __u8 family = fib->family;
+    e->family = 0;
+    __builtin_memcpy(e->dst, fib->ipv6_dst, sizeof(e->dst));
+    int rc = bpf_fib_lookup(ctx, fib, sizeof(*fib), 0);
+    if (rc != BPF_FIB_LKUP_RET_SUCCESS)
+        return rc;
+    e->window = window;
+    e->in_ifindex = ctx->ingress_ifindex;
+    e->ifindex = fib->ifindex;
+    e->mtu = fib->mtu_result;
+    e->tos = tos;
+    __builtin_memcpy(e->dmac, fib->dmac, ETH_ALEN);
+    __builtin_memcpy(e->smac, fib->smac, ETH_ALEN);
+    e->family = family;
+    return rc;
+}
+
 static __always_inline int scrub_forward_v4(struct xdp_md *ctx, struct ethhdr *eth, struct iphdr *ip,
-                                            int tagged, int is_monitor, struct scrub_hs *hs) {
+                                            int tagged, int is_monitor, struct scrub_hs *hs, __u64 now) {
     // Forwarding a tagged frame would carry the outside VLAN onto the inside;
     // the kernel's VLAN sub-interfaces handle it correctly.
     if (tagged)
@@ -1673,7 +1783,7 @@ static __always_inline int scrub_forward_v4(struct xdp_md *ctx, struct ethhdr *e
     fib.ipv4_dst = ip->daddr;
     fib.ifindex = ctx->ingress_ifindex;
 
-    int rc = bpf_fib_lookup(ctx, &fib, sizeof(fib), 0);
+    int rc = scrub_fib_lookup(ctx, &fib, ip->tos, now);
     if (rc != BPF_FIB_LKUP_RET_SUCCESS)
         return scrub_fib_slow_path(ctx, rc, SCRUB_FAMILY_V4, is_monitor);
     // XDP_PASS on a miss, so a route out of any other port is checked before
@@ -1686,7 +1796,7 @@ static __always_inline int scrub_forward_v4(struct xdp_md *ctx, struct ethhdr *e
 }
 
 static __always_inline int scrub_forward_v6(struct xdp_md *ctx, struct ethhdr *eth, struct ipv6hdr *ip6,
-                                            int tagged, int is_monitor, struct scrub_hs *hs) {
+                                            int tagged, int is_monitor, struct scrub_hs *hs, __u64 now) {
     if (tagged)
         return scrub_slow_path(ctx, SCRUB_SLOW_VLAN, SCRUB_FAMILY_V6, is_monitor);
     if (ip6->hop_limit <= 1)
@@ -1701,7 +1811,8 @@ static __always_inline int scrub_forward_v6(struct xdp_md *ctx, struct ethhdr *e
     __builtin_memcpy(fib.ipv6_dst, &ip6->daddr, 16);
     fib.ifindex = ctx->ingress_ifindex;
 
-    int rc = bpf_fib_lookup(ctx, &fib, sizeof(fib), 0);
+    __u8 tos = bpf_ntohl(fib.flowinfo) >> 20;
+    int rc = scrub_fib_lookup(ctx, &fib, tos, now);
     if (rc != BPF_FIB_LKUP_RET_SUCCESS)
         return scrub_fib_slow_path(ctx, rc, SCRUB_FAMILY_V6, is_monitor);
     // XDP_PASS on a miss, so a route out of any other port is checked before
@@ -2803,7 +2914,7 @@ static __always_inline int scrub_ipv4(struct xdp_md *ctx, struct ethhdr *eth, vo
         scrub_hs_prepare_v4(&hs, ip, data_end, now);
         scrub_hs_close(&scrub_handshakes, &hs);
     }
-    return scrub_forward_v4(ctx, eth, ip, tagged, is_monitor, &hs);
+    return scrub_forward_v4(ctx, eth, ip, tagged, is_monitor, &hs, now);
 }
 
 static __always_inline int scrub_ipv6(struct xdp_md *ctx, struct ethhdr *eth, void *l3, void *data_end,
@@ -2900,7 +3011,7 @@ static __always_inline int scrub_ipv6(struct xdp_md *ctx, struct ethhdr *eth, vo
         scrub_hs_prepare_v6(&hs, ip6, l4_hdr, data_end, now);
         scrub_hs_close(&scrub_handshakes_v6, &hs);
     }
-    return scrub_forward_v6(ctx, eth, ip6, tagged, is_monitor, &hs);
+    return scrub_forward_v6(ctx, eth, ip6, tagged, is_monitor, &hs, now);
 }
 
 // Per-family entry points, global so each is verified once from a clean

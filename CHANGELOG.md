@@ -1,5 +1,31 @@
 # PacketYeeter Changelog
 
+## 2026-12-26 - Cheaper UDP/ICMP limiter and optional route cache in scrub mode
+
+Program time of `xdp_scrub` per packet, IPv4, on a Ryzen 7 3800X (Linux 6.12)
+without a NIC, best of 3 runs of `TestScrubRegressSpeed`. Floods run on 4 cores,
+the rest on 1:
+
+| Traffic | before | after | with `-scrub-route-cache` |
+| --- | --- | --- | --- |
+| UDP flood, random sources | 557 ns | 464 ns | 316 ns |
+| SYN flood, random sources | 1014 ns | 1046 ns | 881 ns |
+| SYN flood, `-scrub-handshake-sample 8` | 483 ns | – | 361 ns |
+| Clean UDP | 384 ns | 325 ns | 189 ns |
+| Clean TCP | 347 ns | 365 ns | 200 ns |
+
+Differences of up to about 10% are noise.
+
+- The UDP/ICMP rate maps are only looked up for sources that recently sent a
+  noticeable rate. A source that pauses for one to two seconds gets its
+  untracked share (at most 64 packets) again, like a new one.
+- New `-scrub-route-cache`, off by default, reuses a destination's route and
+  neighbour for up to 67 ms. Leave it off with source-based routing or several
+  stateful next hops; see
+  [docs/operations.md](docs/operations.md#route-cache).
+- `make scrub-regress` also compares verdicts with the route cache on, and no
+  longer counts router solicitations from its own test ports.
+
 ## 2026-12-25 - Faster scrub mode under floods
 
 `xdp_scrub` spends less time per packet. Program time against the previous

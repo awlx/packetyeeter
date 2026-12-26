@@ -4,7 +4,9 @@
 #             out as the same frame;
 #   speed     no traffic scenario may get slower by more than MAX_PCT percent
 #             plus MAX_NS nanoseconds per packet.
-# It also runs TestScrubHandshakeSample, which needs the same network setup.
+# The verdicts are compared a second time with -scrub-route-cache. It also runs
+# TestScrubHandshakeSample and TestScrubRouteCache, which need the same network
+# setup.
 # Both sides run through BPF_PROG_TEST_RUN, so no traffic generator is needed
 # and nothing outside a private network namespace is touched. The speed numbers
 # compare two builds on one machine; they are not capacity figures.
@@ -59,6 +61,13 @@ in_ns() { ip netns exec "$NS" "$@"; }
 in_ns ip link set lo up
 in_ns ip link add outside type veth peer name gen
 in_ns ip link add inside type veth peer name dst
+# The far ends stay silent: router solicitations and MLD reports would be counted
+# on the ports under test.
+for i in gen dst; do
+  if in_ns test -e "/proc/sys/net/ipv6/conf/$i/disable_ipv6"; then
+    in_ns sh -c "echo 1 >/proc/sys/net/ipv6/conf/$i/disable_ipv6"
+  fi
+done
 for i in outside gen inside dst; do in_ns ip link set "$i" up; done
 in_ns ip addr add 10.99.0.1/24 dev outside
 in_ns ip addr add 10.98.0.1/24 dev inside
@@ -75,27 +84,36 @@ else
   log "no IPv6 on this kernel: IPv6 packets are compared, but none is forwarded"
 fi
 # A test skipped because its name or environment changed must not look like a pass.
-run() { # NAME TEST
-  in_ns env YEET_REGRESS_OUTSIDE=outside YEET_REGRESS_INSIDE=inside YEET_REGRESS_PKTGEN="$WORK/pktgen.o" \
+run() { # NAME TEST [ENV=VALUE...]
+  in_ns env "${@:3}" YEET_REGRESS_OUTSIDE=outside YEET_REGRESS_INSIDE=inside YEET_REGRESS_PKTGEN="$WORK/pktgen.o" \
     YEET_REGRESS_TRACE="$WORK/$1.trace" YEET_REGRESS_SPEED="$WORK/$1.speed" \
     "$WORK/$1.test" -test.run "^$2\$" >"$WORK/$1.log" 2>&1 || { tail -40 "$WORK/$1.log" >&2; echo "$2 failed on $1" >&2; exit 1; }
 }
 
-status=0
-if [[ $WHAT != speed ]]; then
-  log "checking handshake sampling"
-  run new TestScrubHandshakeSample
-  log "comparing verdicts"
-  run base TestScrubRegressTrace
-  run new TestScrubRegressTrace
+compare_traces() { # LABEL
+  local n
   n=$(grep -c verdict= "$WORK/new.trace")
   if diff "$WORK/base.trace" "$WORK/new.trace" >"$WORK/diff"; then
-    echo "PASS verdicts: $n packets, all identical"
+    echo "PASS $1: $n packets, all identical"
   else
-    echo "FAIL verdicts: $(grep -c '^>' "$WORK/diff") of $(wc -l <"$WORK/new.trace") lines differ; first ones (< base, > new):"
+    echo "FAIL $1: $(grep -c '^>' "$WORK/diff") of $(wc -l <"$WORK/new.trace") lines differ; first ones (< base, > new):"
     head -20 "$WORK/diff"
     status=1
   fi
+}
+
+status=0
+if [[ $WHAT != speed ]]; then
+  log "checking handshake sampling and the route cache"
+  run new TestScrubHandshakeSample
+  run new TestScrubRouteCache
+  log "comparing verdicts"
+  run base TestScrubRegressTrace
+  run new TestScrubRegressTrace
+  compare_traces verdicts
+  rm "$WORK/new.trace"
+  run new TestScrubRegressTrace YEET_REGRESS_ROUTE_CACHE=1
+  compare_traces "verdicts with the route cache"
 fi
 
 if [[ $WHAT != verdicts ]]; then

@@ -41,6 +41,8 @@ type LoaderConfig struct {
 	// this many packets in the fingerprints. Powers of two; 0 and 1 are all.
 	HandshakeSample   uint32
 	FingerprintSample uint32
+
+	RouteCache bool // scrub mode only
 }
 
 type Loader struct {
@@ -162,8 +164,12 @@ func (l *Loader) Load() error {
 		if err := l.configureScrubSpec(spec); err != nil {
 			return err
 		}
-	} else if m, ok := spec.Maps["rate_gate"]; ok {
-		m.MaxEntries = 1 // only xdp_scrub uses it
+	} else {
+		for _, name := range []string{"rate_gate", "route_cache"} { // only xdp_scrub uses them
+			if m, ok := spec.Maps[name]; ok {
+				m.MaxEntries = 1
+			}
+		}
 	}
 
 	// Disabled, the verifier prunes the cookie code and these maps stay
@@ -259,6 +265,12 @@ func (l *Loader) configureScrubSpec(spec *ebpf.CollectionSpec) error {
 	if err != nil {
 		return fmt.Errorf("fingerprint sampling: %w", err)
 	}
+	var routeCache uint32
+	if l.cfg.RouteCache {
+		routeCache = 1
+	} else if m, ok := spec.Maps["route_cache"]; ok {
+		m.MaxEntries = 1
+	}
 	var keys [scrubHashKeys]uint64
 	if err := binary.Read(rand.Reader, binary.NativeEndian, &keys); err != nil {
 		return fmt.Errorf("scrub hash keys: %w", err)
@@ -267,6 +279,7 @@ func (l *Loader) configureScrubSpec(spec *ebpf.CollectionSpec) error {
 		"scrub_hs_sample_mask": hsMask,
 		"scrub_hash_keys":      keys,
 		"scrub_fp_sample_mask": fpMask,
+		"scrub_route_cache":    routeCache,
 	} {
 		v, ok := spec.Variables[name]
 		if !ok {

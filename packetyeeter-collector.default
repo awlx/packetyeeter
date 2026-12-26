@@ -80,6 +80,11 @@ BLOCK_DURATION=300s
 # for slow sources. See docs/operations.md#sampling.
 # EXTRA_ARGS=-mode scrub -inside-if eth1 -scrub-handshake-sample 8 -fingerprint-sample 16
 #
+# Scrub mode, route cache: reuse a destination's route for up to 67 ms instead
+# of looking it up for every packet. Not for nodes with source-based routing or
+# several stateful next hops. See docs/operations.md#route-cache.
+# EXTRA_ARGS=-mode scrub -inside-if eth1 -scrub-route-cache
+#
 # Fragmented UDP / IPv6 Fragment policy. Default is rate (no hard-drop solely
 # for fragmentation). Use drop only if you intentionally want the legacy
 # unconditional drop behavior.
