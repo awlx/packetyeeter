@@ -131,6 +131,15 @@ Use `packetyeeter_ai_detections_action_total`, `packetyeeter_*_blocks_total`,
 and `yeetctl list` to confirm whether a separate per-source detection path is
 blocking traffic.
 
+### A scrub node reports an attack but no address gets blocked
+
+The analyzer blocks an address on a scrub node's evidence only if the source
+answered that node's SYN cookie, so never with `-scrub-syn-cookies off` (the
+default) or while the collector runs with `-dry-run`. A rising
+`packetyeeter_scrub_unproven_signals_total` confirms this case. Drops, rate limits
+and runtime rules on the node are not affected. See
+[Blocks need proof of the source address](operations.md#blocks-need-proof-of-the-source-address).
+
 ### UDP campaigns are labeled `udp_flood`
 
 `udp_flood` is the safe fallback when the analyzer does not have enough

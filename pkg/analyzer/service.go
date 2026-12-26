@@ -279,6 +279,10 @@ type Analyzer struct {
 	// trusted scrub streams (see isTrustedScrub); only its verdict blocks a
 	// source on a trusted scrub stream, and such a block fans out.
 	ScrubRateLimiter *ratelimit.Limiter
+	// unprovenRateLimiter has RateLimiter's configuration but is fed only by
+	// scrub evidence without proof of the source address. It blocks nothing:
+	// its trips count the blocks withheld.
+	unprovenRateLimiter *ratelimit.Limiter
 	// ScrubReputation is fed only by penalties from ScrubRateLimiter trips;
 	// only its score decides a reputation block on a trusted scrub stream,
 	// and such a block fans out. nil: trusted scrub streams get no
@@ -501,6 +505,7 @@ func New(cfg Config) (*Analyzer, error) {
 		ipRateLimiters:         make(map[string]*ratelimit.TokenBucket),
 		asnRateLimiters:        make(map[string]*ratelimit.TokenBucket),
 		RateLimiter:            ratelimit.NewLimiter(ratelimit.DefaultConfig()),
+		unprovenRateLimiter:    ratelimit.NewLimiter(ratelimit.DefaultConfig()),
 		httpRateByIP:           make(map[string]*ewma.State),
 		httpRateByASN:          make(map[string]*ewma.State),
 		proxyLagByASN:          make(map[string]*ewma.State),
@@ -1093,7 +1098,8 @@ func (a *Analyzer) processSignal(sig *apiv1.Signal, cs *collectorStream) {
 	}
 
 	ip := net.IP(sig.Ip)
-	if a.scrubEvidence != nil && cs.isTrustedScrub() {
+	unproven := unprovenScrubEvidence(cs, sig)
+	if a.scrubEvidence != nil && cs.isTrustedScrub() && !unproven {
 		a.scrubEvidence.add(ip)
 	}
 	asn := "Unknown"
@@ -1101,8 +1107,9 @@ func (a *Analyzer) processSignal(sig *apiv1.Signal, cs *collectorStream) {
 		asn, _ = a.GeoIP.LookupWithDefaults(ip)
 	}
 
-	// Trigger async threat intelligence enrichment
-	if a.ThreatIntel != nil {
+	// Trigger async threat intelligence enrichment. Not for unproven sources:
+	// a spoofed flood would spend the lookup quota on made-up addresses.
+	if a.ThreatIntel != nil && !unproven {
 		a.ThreatIntel.EnrichIP(ip)
 	}
 
@@ -1116,7 +1123,7 @@ func (a *Analyzer) processSignal(sig *apiv1.Signal, cs *collectorStream) {
 	// TC egress counters. They feed sustained-download detection and nothing
 	// else: on their own bytes cannot select a client, so there is no scoring
 	// or rate-limiting path to fall through to here.
-	if sig.Type == apiv1.SignalType_SIGNAL_EGRESS_VOLUME {
+	if sig.Type == apiv1.SignalType_SIGNAL_EGRESS_VOLUME && !unproven {
 		a.observeSustainedBytes(sig, ip)
 		return
 	}
@@ -1155,6 +1162,11 @@ func (a *Analyzer) processSignal(sig *apiv1.Signal, cs *collectorStream) {
 		}
 	case apiv1.SignalType_SIGNAL_INCOMPLETE_HANDSHAKE:
 		metrics.TCPDetections.Inc()
+	}
+
+	if unproven {
+		a.observeUnproven(sig, ip, asn)
+		return
 	}
 
 	// Rate limiting check
@@ -1232,6 +1244,47 @@ func (a *Analyzer) processSignal(sig *apiv1.Signal, cs *collectorStream) {
 		a.Entropy.ProcessEntropy(ip, uint8(sig.TcpContext.EntropyScore))
 	}
 
+	// Emit signal to AI Engine for processing
+	if a.AIEngine != nil {
+		a.AIEngine.EmitSignal(newAISignal(sig, ip, asn))
+	}
+
+	if score, exceeded, fanout := a.reputationVerdict(cs, ip); exceeded {
+		shouldBlock := a.mlConfirmsReputationBlock(ip, asn, score, "signal")
+
+		if shouldBlock && !a.Config.DryRun {
+			// Increment appropriate block metric based on signal type
+			switch sig.Type {
+			case apiv1.SignalType_SIGNAL_UDP_FLOOD:
+				metrics.UDPBlocks.Inc()
+			case apiv1.SignalType_SIGNAL_SYN_FLOOD:
+				metrics.TCPBlocks.Inc()
+				metrics.SynFloods.Inc()
+			case apiv1.SignalType_SIGNAL_BAD_FLAGS:
+				metrics.TCPBlocks.Inc()
+				metrics.FlagBlocks.Inc()
+			case apiv1.SignalType_SIGNAL_INCOMPLETE_HANDSHAKE:
+				metrics.TCPBlocks.Inc()
+			case apiv1.SignalType_SIGNAL_ICMP_FLOOD:
+				metrics.ICMPBlocks.Inc()
+			default:
+				// For HTTP/SPOE signals, count as HAProxy blocks
+				if sig.Type >= apiv1.SignalType_SIGNAL_BOT_UA {
+					metrics.HAProxyBlocks.Inc()
+				}
+			}
+
+			a.sendCommand(cs, &apiv1.Command{
+				Type:   apiv1.CommandType_COMMAND_BLOCK_IP,
+				Ip:     sig.Ip,
+				Reason: fmt.Sprintf("Reputation threshold exceeded: %.0f", score),
+			}, fanout)
+		}
+	}
+}
+
+// newAISignal converts sig into the AI engine's form.
+func newAISignal(sig *apiv1.Signal, ip net.IP, asn string) aidetection.Signal {
 	// Convert metadata from proto type
 	metadata := make(map[string]interface{})
 	for k, v := range sig.Metadata {
@@ -1299,53 +1352,17 @@ func (a *Analyzer) processSignal(sig *apiv1.Signal, cs *collectorStream) {
 		}
 	}
 
-	// Emit signal to AI Engine for processing
-	if a.AIEngine != nil {
-		a.AIEngine.EmitSignal(aidetection.Signal{
-			IP:        ip,
-			Type:      sigType,
-			Source:    source,
-			Weight:    sig.Weight,
-			Timestamp: time.Now(),
-			ASN:       asn,
-			JA4:       sig.Ja4S,
-			JA4H:      sig.Ja4H,
-			JA4T:      sig.Ja4T,
-			Metadata:  metadata,
-		})
-	}
-
-	if score, exceeded, fanout := a.reputationVerdict(cs, ip); exceeded {
-		shouldBlock := a.mlConfirmsReputationBlock(ip, asn, score, "signal")
-
-		if shouldBlock && !a.Config.DryRun {
-			// Increment appropriate block metric based on signal type
-			switch sig.Type {
-			case apiv1.SignalType_SIGNAL_UDP_FLOOD:
-				metrics.UDPBlocks.Inc()
-			case apiv1.SignalType_SIGNAL_SYN_FLOOD:
-				metrics.TCPBlocks.Inc()
-				metrics.SynFloods.Inc()
-			case apiv1.SignalType_SIGNAL_BAD_FLAGS:
-				metrics.TCPBlocks.Inc()
-				metrics.FlagBlocks.Inc()
-			case apiv1.SignalType_SIGNAL_INCOMPLETE_HANDSHAKE:
-				metrics.TCPBlocks.Inc()
-			case apiv1.SignalType_SIGNAL_ICMP_FLOOD:
-				metrics.ICMPBlocks.Inc()
-			default:
-				// For HTTP/SPOE signals, count as HAProxy blocks
-				if sig.Type >= apiv1.SignalType_SIGNAL_BOT_UA {
-					metrics.HAProxyBlocks.Inc()
-				}
-			}
-
-			a.sendCommand(cs, &apiv1.Command{
-				Type:   apiv1.CommandType_COMMAND_BLOCK_IP,
-				Ip:     sig.Ip,
-				Reason: fmt.Sprintf("Reputation threshold exceeded: %.0f", score),
-			}, fanout)
-		}
+	return aidetection.Signal{
+		IP:        ip,
+		Type:      sigType,
+		Source:    source,
+		Weight:    sig.Weight,
+		Timestamp: time.Now(),
+		ASN:       asn,
+		JA4:       sig.Ja4S,
+		JA4H:      sig.Ja4H,
+		JA4T:      sig.Ja4T,
+		Metadata:  metadata,
 	}
 }
 
@@ -2697,6 +2714,9 @@ func (a *Analyzer) close() {
 	}
 	if a.ScrubRateLimiter != nil {
 		a.ScrubRateLimiter.Stop()
+	}
+	if a.unprovenRateLimiter != nil {
+		a.unprovenRateLimiter.Stop()
 	}
 
 	// Stop model watcher

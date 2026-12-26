@@ -1,6 +1,7 @@
 package ebpf
 
 import (
+	"net"
 	"testing"
 	"time"
 )
@@ -64,5 +65,32 @@ func TestSumSynCookieStats(t *testing.T) {
 	s := sumSynCookieStats(perIndex)
 	if s[0][0] != 1 || s[0][2] != 3 || s[1][0] != 1+uint64(n) || s[1][n-1] != uint64(2*n) {
 		t.Errorf("unexpected sums %v", s)
+	}
+}
+
+func TestVerificationCovers(t *testing.T) {
+	const s = uint64(time.Second)
+	for name, tc := range map[string]struct {
+		verified, since uint64
+		want            bool
+	}{
+		"verified before the traffic":   {10 * s, 20 * s, true},
+		"verified as the traffic began": {20 * s, 20 * s, true},
+		"verified after it began":       {20*s + 1, 20 * s, false},
+		"just not expired":              {10 * s, 70*s - 1, true},
+		"expired":                       {10 * s, 70 * s, false},
+	} {
+		if got := verificationCovers(tc.verified, tc.since, 60); got != tc.want {
+			t.Errorf("%s: %v, want %v", name, got, tc.want)
+		}
+	}
+	if verificationCovers(1, 1, 0) {
+		t.Error("covered with a TTL of 0")
+	}
+}
+
+func TestSourceVerifiedWithoutMaps(t *testing.T) {
+	if ok, err := (&Maps{}).SourceVerified(net.IPv4(192, 0, 2, 1), 1); ok || err != nil {
+		t.Fatalf("SourceVerified = %v, %v", ok, err)
 	}
 }

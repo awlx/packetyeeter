@@ -132,6 +132,11 @@ type Signal struct {
 	Weight    float64
 	Metadata  map[string]interface{}
 	Timestamp time.Time
+
+	// ObserveOnly signals count in metrics and attack campaigns only. They
+	// never add to reputation, windows or profiles, so no detection of an
+	// address or network can rest on them.
+	ObserveOnly bool
 }
 
 // SignalEvent is a lightweight event for history tracking (no IP to save memory)

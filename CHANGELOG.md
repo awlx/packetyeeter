@@ -1,5 +1,29 @@
 # PacketYeeter Changelog
 
+## 2026-12-26 - Scrub evidence blocks only proven source addresses
+
+**Behaviour change for scrub mode.** A scrub node sees no replies and cannot
+tell a real source address from a made-up one, unless the source answers its
+SYN cookie. The analyzer now blocks an address on a scrub collector's packet
+evidence (bad flags, open handshakes, UDP and ICMP floods) only after such an
+answer.
+
+- **With `-scrub-syn-cookies off`, the default, scrub evidence no longer
+  blocks any address.** Per-packet drops, rate limits, runtime rules and
+  `-policy` work as before, as does everything reported by host-mode
+  collectors and HAProxy.
+- Unproven evidence still counts in detection metrics and attack campaigns.
+  It no longer feeds rate limiters (per source or per ASN), reputation, AI
+  windows, baselines, patterns or threat-intel lookups.
+- `-scrub-broadcast-requires-trusted-evidence` accepts only proven evidence.
+- New proto field `Signal.source_verified`, set by scrub collectors. Older
+  scrub collectors do not send it, so upgrade them before the analyzer if you
+  rely on these blocks.
+- New metrics `packetyeeter_scrub_unproven_signals_total{type}` and
+  `packetyeeter_scrub_unproven_blocks_withheld_total`. Try the change with the
+  analyzer's `-dry-run` first; see
+  [docs/operations.md](docs/operations.md#blocks-need-proof-of-the-source-address).
+
 ## 2026-12-19 - Go 1.27.5 and module refresh
 
 - Build with Go 1.27.5 (go.mod, Dockerfile, `deploy.sh` with a pinned

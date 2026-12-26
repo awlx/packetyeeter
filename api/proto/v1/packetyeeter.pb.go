@@ -491,9 +491,14 @@ type Signal struct {
 	// Egress volume context (from the eBPF TC egress byte counters)
 	EgressContext *EgressContext `protobuf:"bytes,16,opt,name=egress_context,json=egressContext,proto3" json:"egress_context,omitempty"`
 	// SIGNAL_SCRUB_FINGERPRINT: traffic seen by a scrub collector, per bucket.
-	Fingerprint   *ScrubFingerprint `protobuf:"bytes,17,opt,name=fingerprint,proto3" json:"fingerprint,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	Fingerprint *ScrubFingerprint `protobuf:"bytes,17,opt,name=fingerprint,proto3" json:"fingerprint,omitempty"`
+	// Set by scrub collectors: ip answered this node's SYN cookie before the
+	// traffic reported here, so the address was not simply made up. The analyzer
+	// blocks no address on a scrub collector's packet evidence without it.
+	// Host-mode collectors leave it unset. (18 is taken by a pending change.)
+	SourceVerified bool `protobuf:"varint,19,opt,name=source_verified,json=sourceVerified,proto3" json:"source_verified,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
 }
 
 func (x *Signal) Reset() {
@@ -643,6 +648,13 @@ func (x *Signal) GetFingerprint() *ScrubFingerprint {
 		return x.Fingerprint
 	}
 	return nil
+}
+
+func (x *Signal) GetSourceVerified() bool {
+	if x != nil {
+		return x.SourceVerified
+	}
+	return false
 }
 
 type HTTPContext struct {
@@ -2866,7 +2878,7 @@ var File_v1_packetyeeter_proto protoreflect.FileDescriptor
 
 const file_v1_packetyeeter_proto_rawDesc = "" +
 	"\n" +
-	"\x15v1/packetyeeter.proto\x12\x0fpacketyeeter.v1\x1a\x1fgoogle/protobuf/timestamp.proto\x1a\x1bgoogle/protobuf/empty.proto\"\xdf\x05\n" +
+	"\x15v1/packetyeeter.proto\x12\x0fpacketyeeter.v1\x1a\x1fgoogle/protobuf/timestamp.proto\x1a\x1bgoogle/protobuf/empty.proto\"\x88\x06\n" +
 	"\x06Signal\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\tR\x02id\x128\n" +
 	"\ttimestamp\x18\x02 \x01(\v2\x1a.google.protobuf.TimestampR\ttimestamp\x12/\n" +
@@ -2886,7 +2898,8 @@ const file_v1_packetyeeter_proto_rawDesc = "" +
 	"tcpContext\x12\x10\n" +
 	"\x03ja4\x18\x0f \x01(\tR\x03ja4\x12E\n" +
 	"\x0eegress_context\x18\x10 \x01(\v2\x1e.packetyeeter.v1.EgressContextR\regressContext\x12C\n" +
-	"\vfingerprint\x18\x11 \x01(\v2!.packetyeeter.v1.ScrubFingerprintR\vfingerprint\x1a;\n" +
+	"\vfingerprint\x18\x11 \x01(\v2!.packetyeeter.v1.ScrubFingerprintR\vfingerprint\x12'\n" +
+	"\x0fsource_verified\x18\x13 \x01(\bR\x0esourceVerified\x1a;\n" +
 	"\rMetadataEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\xb2\x05\n" +

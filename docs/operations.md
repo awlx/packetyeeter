@@ -537,8 +537,82 @@ retransmitted after about 1s and again after 3s, so on a congested victim link
 some legitimate clients exceed the default timeout; raise
 `-handshake-timeout` if that shows up as false positives.
 
-Blocks with several nodes: ECMP gives each node only part of a source's
+### Blocks need proof of the source address
+
+A scrub node sees no replies, so it cannot tell a real source address from a
+made-up one: bad TCP flags, open handshakes, finished-looking handshakes and
+UDP or ICMP floods can all carry any address. The one proof it can get is an
+answer to its own SYN cookie ([SYN cookies](#syn-cookies)), which only the
+holder of the address receives. So the analyzer blocks an address
+(`BLOCK_IP`) on a scrub node's packet evidence only if the source answered
+that node's SYN cookie before the reported traffic began, and no longer than
+`-scrub-syn-cookie-ttl` before it. This covers rate-limit blocks, reputation blocks, AI
+detections and fan-out. The collector marks such reports (`source_verified` in
+the signal); all others are *unproven*.
+
+| `-scrub-syn-cookies` | Address blocks from scrub evidence |
+| --- | --- |
+| `off` (default), or any mode with the collector's `-dry-run` | never |
+| `auto` | only sources that answered while a destination they contacted was being challenged |
+| `on` | sources that opened a TCP connection through the node |
+
+Each poll reports up to 1000 proven and 1000 unproven sources per kind of
+evidence and address family, so made-up sources cannot crowd out proven ones.
+
+Unproven evidence still counts in the detection metrics and in attack
+campaigns, which never block. It does not feed the rate limiters (whose
+per-ASN budget is shared by a whole network), reputation, AI windows,
+baselines, patterns or threat-intel lookups, so it cannot tip a later decision
+about that source or another one. With
+`-scrub-broadcast-requires-trusted-evidence` it does not admit `Broadcast`
+blocks to scrub nodes either.
+
+Unchanged: per-packet drops, the UDP and ICMP rate limits, runtime rules,
+`-policy` and SYN cookies on the node itself; everything reported by
+host-mode collectors, which see both directions; and HAProxy evidence, which
+needs a real connection. AI and sustained-download blocks decided on those
+still reach scrub nodes through `Broadcast`. An unproven report never triggers
+a block itself, not even of a source whose reputation other evidence has
+already pushed over the threshold: one spoofed packet would be enough to renew
+the block of a shared address.
+
+What this costs: a real source that floods UDP or ICMP and never answered a
+SYN cookie is held to the per-source limit on each node, not cut off. Use a
+runtime rule for the attacked destination. The proof is not perfect either:
+until the TTL expires, others can still send packets with a verified address.
+A shorter `-scrub-syn-cookie-ttl` narrows that at the price of more challenges.
+Keep it at a minute or more: open handshakes are reported only after
+`-handshake-timeout`, and a source that was verified again in the meantime
+counts as unproven for them.
+A cookie can also be guessed blindly, with millions of tries per 4-tuple; in
+`oos` style that shows as a surge of
+`packetyeeter_scrub_syncookie_total{event="invalid"}`.
+
+Upgrades: a scrub collector older than this sends no `source_verified`, so an
+upgraded analyzer blocks nothing on its evidence. Upgrade the scrub collectors
+first if you rely on these blocks. An older analyzer ignores the field and
+blocks as before.
+
+Trying it out:
+
+1. Run the new analyzer with `-dry-run`.
+   `packetyeeter_scrub_unproven_blocks_withheld_total` counts reports that
+   would have led to a rate-limit block before, and
+   `packetyeeter_scrub_unproven_signals_total{type}` shows what was reported.
+2. If you want address blocks from scrub nodes, choose the SYN cookie settings
+   with the collector's own `-dry-run` as described under
+   [SYN cookies](#syn-cookies), then turn challenges on for one node. A
+   collector in `-dry-run` challenges nobody, so all its evidence stays
+   unproven.
+3. With challenges on, `packetyeeter_scrub_syncookie_verified_sources` rises
+   and `packetyeeter_rate_limit_exceeded_total` shows the blocks that remain.
+   Then take the analyzer out of `-dry-run`.
+
+### Blocks with several scrub nodes
+
+ECMP gives each node only part of a source's
 traffic, so a `BLOCK_IP` the analyzer decides from scrub collectors' signals
+(about [proven sources](#blocks-need-proof-of-the-source-address))
 can be sent to every connected scrub collector, not only the one whose signal
 crossed the threshold. This fan-out is off unless the analyzer runs with mTLS
 (`-tls-client-ca`) and `-scrub-client-names` lists the scrub nodes'
@@ -602,7 +676,9 @@ What is and is not protected (with `-scrub-client-names` set):
   sustained-download sources themselves, get those blocks at all.
 - `-scrub-broadcast-requires-trusted-evidence` (off by default) makes
   `Broadcast` skip trusted scrub collectors unless a trusted scrub stream sent
-  *any* signal for that source in the last 10 minutes. That evidence is
+  *any* signal for that source, proven by a SYN cookie answer, in the last 10
+  minutes. With `-scrub-syn-cookies off` everywhere it therefore keeps all
+  `Broadcast` blocks off the trusted scrub nodes. That evidence is
   global, not per node: one trusted scrub report admits the `Broadcast` to
   *all* trusted scrub nodes, after which untrusted streams can still drive it.
   A `Broadcast` sent before the trusted report is sent again to the scrub
@@ -659,7 +735,8 @@ decided from host-mode collectors still go only to that collector.
 The analyzer's evidence (rate limit, reputation, AI windows) is keyed by
 source address, so signals from several nodes add up. The collectors' own
 limits are per node: a source spread over N nodes gets up to N times the
-UDP/ICMP rate limit through until the analyzer blocks it, and a flood signal
+UDP/ICMP rate limit through until the analyzer blocks it (only if it answered
+a SYN cookie), and a flood signal
 is only sent above 1000 pps per node, so a source below that on every node is
 never reported.
 
@@ -907,6 +984,8 @@ Client-visible effects and caveats:
   it again after the handshake.
 - Sources are verified by address: one verified client verifies its whole
   NAT, and others can spoof a verified address until its TTL expires.
+- Only verified sources can be
+  [blocked on this node's evidence](#blocks-need-proof-of-the-source-address).
 - Challenges leave by XDP_TX: the SYN-ACK goes back out of the outside port
   to the router the SYN came from, sourced from the protected address. The
   edge must accept and route such packets from the scrub node (no uRPF or ACL

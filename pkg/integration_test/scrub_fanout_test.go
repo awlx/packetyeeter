@@ -102,6 +102,8 @@ func sendSignals(t *testing.T, src net.IP, n int, streams ...apiv1.AnalyzerServi
 				Type:   apiv1.SignalType_SIGNAL_TCP_METADATA,
 				Source: apiv1.SignalSource_SOURCE_EBPF,
 				Ip:     src,
+
+				SourceVerified: true,
 			}); err != nil {
 				t.Fatalf("send signal: %v", err)
 			}
