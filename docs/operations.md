@@ -405,8 +405,9 @@ hit attacks. To check a node before enforcing, run it with `-dry-run` and watch
 `packetyeeter_kernel_incidents_total{reason="malformed"}` and the logged sources.
 Sources that send large fragmented pings over IPv6 can now reach the ICMP limit
 (100 packets per second and source).
-Exempt a source with the allowlist, or on scrub nodes a destination's TCP
-fragments over IPv4 with a `PASS` rule for protocol 6 and `fragment: true`.
+Exempt a source with the allowlist (on scrub nodes `DROP` rules still apply to
+it), or on scrub nodes a destination's TCP fragments over IPv4 with a `PASS`
+rule for protocol 6 and `fragment: true`.
 
 ## Scrub mode
 
@@ -777,12 +778,45 @@ value`), fragment state and up to 8 source prefixes, and then:
 - `PASS` forwards it without the per-source checks (blocked IPs, `-policy`,
   rate limits, bad TCP flags).
 
-Rules run after the allowlist and before the per-source checks; the first
-matching rule by `priority` (lower first, ties by `id`) decides, whatever the
-prefix lengths. `-dry-run` counts and logs rule drops but forwards. A
-per-source `-policy` `monitor` entry does not exempt a source from rules; the
-allowlist does. Traffic to the node's own, multicast and link-local addresses
+Rules run before the per-source checks; the first matching rule by `priority`
+(lower first, ties by `id`) decides, whatever the prefix lengths. `-dry-run`
+counts and logs rule drops but forwards. A per-source `-policy` `monitor` entry
+does not exempt a source from rules. Traffic to the node's own, multicast and link-local addresses
 is never matched against rules.
+
+#### Rules and the allowlist
+
+`DROP` rules also apply to allowlisted sources: a scrub node cannot tell an
+allowlisted source from someone faking its address. The allowlist still skips
+`RATE_LIMIT` rules and all per-source checks. If a `RATE_LIMIT` rule is the
+first match, it decides as usual, so the packet is forwarded and later rules are
+not consulted.
+
+A broad `DROP` rule, such as one for all UDP to a destination, can therefore hit
+your own monitoring, resolvers or peers. Narrow the rule, or put a `PASS` rule with a lower
+`priority` value in front, with `src_prefixes` set to those sources and as few
+protocols and ports as they need. Later fragments carry no ports, so sources
+that send fragmented packets, such as resolvers with large answers, need a
+second `PASS` rule for the same protocol with `fragment: true` and no ports.
+Whoever fakes one of these addresses gets
+through that `PASS` rule too, so also drop outside traffic that claims your own
+prefixes at the edge routers.
+
+Some packets hide their ports or protocol: fragments that split the TCP header,
+IPv6 header chains that cannot be followed, and later IPv6 fragments whose
+protocol sits behind more extension headers. From an allowlisted source these
+are dropped if their visible fields match a `DROP` rule. Other later fragments
+carry no ports or flags, so as for any source a `DROP` rule on those does not
+match them. Dropping the first fragment stops the packet, but not the bandwidth
+of the rest, and the per-source limits do not apply to allowlisted sources: add
+a `DROP` rule with `fragment: true` and no ports if that matters.
+
+Before upgrading a node with an allowlist, review the active `DROP` rules. Rules
+only reach nodes while the analyzer enforces, so to see what they would hit run
+the collector, not the analyzer, with `-dry-run` and watch
+`packetyeeter_kernel_incidents_total{reason="rule_match"}` and the logged
+sources. The log shows one source per reason and interval, so an allowlisted
+source can be missing from it.
 
 `pkt_len` compares the larger of the length in the IP header and what the frame
 holds, so a sender cannot pass a length rule by declaring a smaller packet.

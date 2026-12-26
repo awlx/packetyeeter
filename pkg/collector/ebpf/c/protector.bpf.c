@@ -1796,7 +1796,18 @@ struct rule_pkt {
     __u8  is_frag;
     __u8  v6;
     __u8  ttl;
+    __u8  allowlisted;      // here because the IPv6 path is short of stack
+    __u8  hidden;           // RULE_HIDDEN_* bits
 };
+
+// Header fields that XDP cannot read but the receiver may. Set only for
+// allowlisted sources: other senders' packets like this are dropped as
+// malformed, or rate limited as UDP, after the rules. A DROP rule treats a
+// condition on a hidden field as met and other rules as failed, so hiding the
+// field does not get a packet past a DROP rule.
+#define RULE_HIDDEN_L4    1 // ports and TCP flags
+#define RULE_HIDDEN_PROTO 2
+#define RULE_HIDDEN_FRAG  4 // whether it is a fragment
 
 static __always_inline void rule_pkt_ports(struct rule_pkt *p, __u8 proto, void *l4, void *data_end) {
     if (proto == IPPROTO_TCP) {
@@ -1839,7 +1850,12 @@ static __always_inline void rule_pkt_v4(struct rule_pkt *p, struct iphdr *ip, vo
     p->is_frag = (ip->frag_off & bpf_htons(IP_MF | IP_OFFSET)) != 0;
     // Later fragments carry payload where the L4 header would be, and tiny
     // ones only part of it.
-    if ((ip->frag_off & bpf_htons(IP_OFFSET)) || ipv4_tiny_tcp_frag(ip))
+    if (ipv4_tiny_tcp_frag(ip)) {
+        if (p->allowlisted)
+            p->hidden = RULE_HIDDEN_L4;
+        return;
+    }
+    if (ip->frag_off & bpf_htons(IP_OFFSET))
         return;
     __u32 ihl = ip->ihl;
     if (ihl < 5 || ihl > 15)
@@ -1858,8 +1874,17 @@ static __always_inline void rule_pkt_v6(struct rule_pkt *p, struct ipv6hdr *ip6,
     if (l4_proto == IP6_EXT_FRAGMENT) {
         // Later fragment: no L4 header, so no ports or flags.
         struct ip6_frag_hdr *fh = l4_hdr;
-        if ((void *)(fh + 1) <= data_end)
-            p->proto = fh->nexthdr;
+        if ((void *)(fh + 1) > data_end)
+            return;
+        p->proto = fh->nexthdr;
+        // The two cases check_l4_v6 does not take at face value either.
+        if (!p->allowlisted)
+            return;
+        if (p->proto == IPPROTO_TCP && (bpf_ntohs(fh->frag_off) & IP6_FRAG_OFFSET) < sizeof(struct tcphdr))
+            p->hidden = RULE_HIDDEN_L4;
+        else if (p->proto == IP6_EXT_HOPOPTS || p->proto == IP6_EXT_ROUTING ||
+                 p->proto == IP6_EXT_DSTOPTS || p->proto == IP6_EXT_FRAGMENT)
+            p->hidden = RULE_HIDDEN_PROTO;
         return;
     }
     rule_pkt_ports(p, l4_proto, l4_hdr, data_end);
@@ -1936,14 +1961,22 @@ static __always_inline int rule_src_match(struct scrub_rule *r, struct rule_pkt 
 }
 
 static __always_inline int rule_match(struct scrub_rule *r, struct rule_pkt *p) {
-    if (!r->any_proto && !(r->proto_bits[(p->proto >> 6) & 3] & (1ULL << (p->proto & 63))))
+    __u8 hidden = p->hidden;
+    if (hidden && r->action != RULE_ACTION_DROP) {
+        if ((!r->any_proto && (hidden & RULE_HIDDEN_PROTO)) || (r->fragment && (hidden & RULE_HIDDEN_FRAG)))
+            return 0;
+        hidden = 0; // ports and flags fail below, being unset
+    }
+    if (!r->any_proto && !(hidden & RULE_HIDDEN_PROTO) && !(r->proto_bits[(p->proto >> 6) & 3] & (1ULL << (p->proto & 63))))
         return 0;
-    if (r->fragment == RULE_FRAG_ONLY && !p->is_frag)
+    if (r->fragment == RULE_FRAG_ONLY && !p->is_frag && !(hidden & RULE_HIDDEN_FRAG))
         return 0;
     if (r->fragment == RULE_FRAG_NONE && p->is_frag)
         return 0;
     if (r->len_to && (p->len < r->len_from || p->len > r->len_to))
         return 0;
+    if (hidden & RULE_HIDDEN_L4)
+        goto src; // a shared call keeps the verifier's work down
     if (r->tcp_flags_mask && (!p->has_tcp || (p->tcp_flags & r->tcp_flags_mask) != r->tcp_flags_value))
         return 0;
     // A port condition cannot hold for packets without ports (other
@@ -1953,6 +1986,7 @@ static __always_inline int rule_match(struct scrub_rule *r, struct rule_pkt *p) 
     if (!rule_range_match(r->sports, r->n_sports, p->sport) ||
         !rule_range_match(r->dports, r->n_dports, p->dport))
         return 0;
+src:
     return rule_src_match(r, p);
 }
 
@@ -2153,6 +2187,8 @@ static __always_inline int scrub_drop(struct xdp_md *ctx, struct rule_pkt *p, __
 #define RULE_VERDICT_DROP 1
 #define RULE_VERDICT_PASS 2 // skip the per-source checks
 
+// The node cannot tell an allowlisted source from someone faking its address,
+// so DROP rules apply to it too. RATE_LIMIT rules match but do not limit it.
 static __always_inline int scrub_eval_rules(struct xdp_md *ctx, struct rule_pkt *p, __u64 now, int is_monitor) {
     int m = scrub_match_rules(p);
     if (m <= 0)
@@ -2167,7 +2203,7 @@ static __always_inline int scrub_eval_rules(struct xdp_md *ctx, struct rule_pkt 
         return RULE_VERDICT_PASS;
     if (action == RULE_ACTION_RATE_LIMIT) {
         struct scrub_rule *r = bpf_map_lookup_elem(&scrub_rules, &slot);
-        if (!r || !rule_over_rate(slot, r, now))
+        if (!r || p->allowlisted || !rule_over_rate(slot, r, now))
             return RULE_VERDICT_NONE;
     }
     if (p->v6)
@@ -2633,12 +2669,13 @@ static __always_inline int scrub_ipv4(struct xdp_md *ctx, struct ethhdr *eth, vo
     }
 
     struct rule_pkt rp = {};
+    rp.allowlisted = source_allowlisted_v4(saddr);
     rule_pkt_v4(&rp, ip, data_end);
     rp.ttl = ip->ttl;
-    if (!source_allowlisted_v4(saddr)) {
-        int rv = scrub_eval_rules(ctx, &rp, now, is_monitor);
-        if (rv == RULE_VERDICT_DROP)
-            return scrub_drop(ctx, &rp, SCRUB_FAMILY_V4, 1);
+    int rv = scrub_eval_rules(ctx, &rp, now, is_monitor);
+    if (rv == RULE_VERDICT_DROP)
+        return scrub_drop(ctx, &rp, SCRUB_FAMILY_V4, 1);
+    if (!rp.allowlisted) {
         // CHECK_STOP (no TCP header in this packet) forwards, as host mode
         // passes it: dropping would break fragmented TCP, whose later fragments
         // carry no header. Fragments that split the header are dropped.
@@ -2693,19 +2730,24 @@ static __always_inline int scrub_ipv6(struct xdp_md *ctx, struct ethhdr *eth, vo
     void *l4_hdr = (void *)(ip6 + 1);
     __u8 is_frag = 0;
     int l4_ok = parse_ipv6_l4(ctx, ip6, l3_off, &l4_proto, &l4_hdr, &is_frag) == 0;
-    // Rules and fingerprints use L4 fields, so they only see packets whose
-    // header chain parsed; a malformed chain keeps its host-mode handling.
+    // Fingerprints use L4 fields, so they only see packets whose header chain
+    // parsed, and so do rules unless the source is allowlisted; a malformed
+    // chain otherwise keeps its host-mode handling.
     struct rule_pkt rp = {};
+    rp.allowlisted = source_allowlisted_v6(&saddr);
     if (l4_ok) {
         rule_pkt_v6(&rp, ip6, l4_proto, l4_hdr, is_frag, data_end);
         rp.ttl = ip6->hop_limit;
+    } else if (rp.allowlisted) {
+        rule_pkt_v6(&rp, ip6, IPPROTO_NONE, ip6 + 1, 0, data_end);
+        rp.hidden = RULE_HIDDEN_L4 | RULE_HIDDEN_PROTO | RULE_HIDDEN_FRAG;
     }
-    if (!source_allowlisted_v6(&saddr)) {
-        int rv = RULE_VERDICT_NONE;
-        if (l4_ok)
-            rv = scrub_eval_rules(ctx, &rp, now, is_monitor);
-        if (rv == RULE_VERDICT_DROP)
-            return scrub_drop(ctx, &rp, SCRUB_FAMILY_V6, 1);
+    int rv = RULE_VERDICT_NONE;
+    if (l4_ok || rp.allowlisted)
+        rv = scrub_eval_rules(ctx, &rp, now, is_monitor);
+    if (rv == RULE_VERDICT_DROP)
+        return scrub_drop(ctx, &rp, SCRUB_FAMILY_V6, l4_ok);
+    if (!rp.allowlisted) {
         if (rv != RULE_VERDICT_PASS) {
             if (check_policy_v6(ctx, &saddr, now, &is_monitor) == CHECK_DROP ||
                 check_blocked_v6(ctx, &saddr, now, is_monitor) == CHECK_DROP)

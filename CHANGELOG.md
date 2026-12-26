@@ -1,5 +1,21 @@
 # PacketYeeter Changelog
 
+## 2026-12-26 - Security: DROP rules apply to allowlisted sources
+
+Only scrub mode changes.
+
+- Runtime `DROP` rules now also drop packets from allowlisted sources. Before,
+  anyone who faked an allowlisted source address passed every rule. The
+  allowlist still skips `RATE_LIMIT` rules, the block list, `-policy`, the
+  per-source rate limits, the TCP flag check and SYN cookies.
+- Splitting the TCP header over fragments, or burying it behind IPv6 extension
+  headers, does not hide a packet from these rules.
+
+**Stricter by default.** A broad `DROP` rule can now hit your own monitoring or
+peers. Check the active rules before upgrading, and put a narrow `PASS` rule in
+front where needed: see [Rules and the
+allowlist](docs/operations.md#rules-and-the-allowlist).
+
 ## 2026-12-26 - Security: stricter packet checks in scrub mode
 
 Upgrade scrub nodes. Host mode is not affected.

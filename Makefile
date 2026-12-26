@@ -110,7 +110,7 @@ e2e-test: proto
 # because sudo's secure_path would otherwise pick the system go, not the
 # toolchain setup-go installed.
 e2e-ebpf-test: proto bpf
-	sudo -E env "PATH=$$PATH" $(GO) test -tags e2e_ebpf -run 'TestKernelBlockEnforcement|TestXDPVerdicts|Fragment|ScrubChecks' -v ./pkg/collector/...
+	sudo -E env "PATH=$$PATH" $(GO) test -tags e2e_ebpf -run 'TestKernelBlockEnforcement|TestXDPVerdicts|Fragment|ScrubChecks|AllowlistRules' -v ./pkg/collector/...
 
 # Run the scrub-mode end-to-end test across three network namespaces. Requires
 # root, Linux 5.15+, curl, python3, ethtool and bpftool; the SYN cookie checks
