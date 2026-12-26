@@ -324,8 +324,8 @@ sudo ./packetyeeter-collector -i eth0 -analyzer-addr 127.0.0.1:9090
 | `-spoe-port` | `9876` | HAProxy SPOE agent port. |
 | `-socket` | `/var/run/packetyeeter-collector.sock` | UNIX socket for `yeetctl`. |
 | `-geoip-asn` | `""` | Path to `GeoLite2-ASN.mmdb` for ASN enrichment. |
-| `-allowlist` | `""` | Comma-separated CIDRs to bypass all filtering (IPv4/IPv6). |
-| `-policy` | `""` | Comma-separated per-CIDR policy overrides as `CIDR=action` (`block` or `monitor`), e.g. `203.0.113.0/24=block,198.51.100.0/24=monitor`. |
+| `-allowlist` | `""` | Comma-separated CIDRs to bypass all filtering (IPv4/IPv6), at most 1024 per family. The collector refuses to start if they do not fit. |
+| `-policy` | `""` | Comma-separated per-CIDR policy overrides as `CIDR=action` (`block` or `monitor`), e.g. `203.0.113.0/24=block,198.51.100.0/24=monitor`; at most 1024 per family. The collector refuses to start if they do not fit. |
 | `-block-duration` | `5m` | Default duration to keep an IP blocked. `0` or a negative value keeps each block until an unblock command removes it. |
 | `-poll-interval` | `1s` | How often to poll the eBPF maps. |
 | `-signal-queue-size` | `10000` | Collector → analyzer signal queue size. |

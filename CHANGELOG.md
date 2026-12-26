@@ -1,5 +1,16 @@
 # PacketYeeter Changelog
 
+## 2026-12-26 - Collector refuses to start when a safety setting fails
+
+- If `-dry-run`, `-allowlist` or `-policy` cannot be written to the kernel
+  completely, the collector now exits with an error before attaching XDP/TC.
+  It used to log a warning and enforce anyway, for example with part of the
+  allowlist missing.
+- **Before upgrading, check that `-allowlist` and `-policy` each have at most
+  1024 IPv4 and 1024 IPv6 CIDRs.** A collector over that limit started before
+  and will not start now. See
+  [docs/troubleshooting.md](docs/troubleshooting.md#failed-to-apply--dry-run--allowlist-or--policy).
+
 ## 2026-12-19 - Go 1.27.5 and module refresh
 
 - Build with Go 1.27.5 (go.mod, Dockerfile, `deploy.sh` with a pinned
