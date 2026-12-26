@@ -226,6 +226,7 @@ The `AnalyzerService` gRPC contract (`api/proto/v1/packetyeeter.proto`) exposes 
     **Testing tiers**:
     - `make portable-test` — unit/integration tests that don't need Linux/eBPF; runs anywhere.
     - `make e2e-test` — spins up a real `haproxy` binary (must be on `PATH`) and drives it against the collector's HAProxy peer-protocol listener and SPOE agent to validate wire compatibility. Portable to any OS with `haproxy` installed; no kernel/eBPF required.
+    - `make e2e-scrub-kernel-test` — runs `xdp_scrub` on generated packets in the kernel: rules, SYN cookies, rate limits, sampling. Requires Linux 6.0+ and root.
     - `make scrub-regress` — compares the verdicts and speed of `xdp_scrub` with a base commit (default `origin/main`). Requires Linux, root and `iproute2`; see [docs/scrub-throughput.md](docs/scrub-throughput.md#regression-check).
     - `make e2e-ebpf-test` — loads and attaches the real eBPF/XDP program to a scratch dummy interface and verifies that a block command from the analyzer is written to and readable from the real kernel map. Requires Linux, root, and the compiled BPF object (`make bpf`); not portable.
 
