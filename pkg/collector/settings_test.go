@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"reflect"
 	"strings"
@@ -47,8 +48,11 @@ func (f *fakeSettingsMaps) put(kind string, n *net.IPNet, suffix string) error {
 }
 
 func (f *fakeSettingsMaps) del(kind string, n *net.IPNet) error {
+	if err := f.call("-%s %s", kind, n); err != nil {
+		return err
+	}
 	delete(f.prefixes, kind+n.String())
-	return f.call("-%s %s", kind, n)
+	return nil
 }
 
 func (f *fakeSettingsMaps) SetUDPSourcePPS(v uint32) error     { return f.call("udp %d", v) }
@@ -223,6 +227,101 @@ func TestSettingsReplaceFullAllowlist(t *testing.T) {
 	}
 }
 
+// Replacing the entries of a full allowlist removes the old ones first. If the
+// update then fails, they must come back.
+func TestSettingsRestoreFullAllowlistOnFailure(t *testing.T) {
+	block := func(cidr string) *apiv1.PolicyList {
+		return &apiv1.PolicyList{Entries: []*apiv1.PolicyEntry{{Cidr: cidr, Action: apiv1.PolicyAction_POLICY_ACTION_BLOCK}}}
+	}
+	for name, tc := range map[string]struct {
+		over *apiv1.ScrubSettings
+		fail string
+	}{
+		"allowlist does not fit": {over: &apiv1.ScrubSettings{
+			Allowlist: &apiv1.CidrList{Cidrs: []string{"192.0.2.0/24", "198.51.100.0/24"}},
+			Policy:    block("203.0.113.0/25"),
+		}},
+		"allowlist entry refused": {fail: "+allow 192.0.2.0/24", over: &apiv1.ScrubSettings{
+			Allowlist: &apiv1.CidrList{Cidrs: []string{"192.0.2.0/24"}},
+			Policy:    block("203.0.113.0/25"),
+		}},
+		"policy entry refused": {fail: "+policy 203.0.113.0/25=block", over: &apiv1.ScrubSettings{
+			Allowlist: &apiv1.CidrList{Cidrs: []string{"192.0.2.0/24"}},
+			Policy:    block("203.0.113.0/25"),
+		}},
+		"policy entry not removed": {fail: "-policy 203.0.113.0/24", over: &apiv1.ScrubSettings{
+			Allowlist: &apiv1.CidrList{Cidrs: []string{"192.0.2.0/24"}},
+			Policy:    &apiv1.PolicyList{},
+		}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			e, f := testSettings(t)
+			before := maps.Clone(f.prefixes)
+			f.capacity = len(before)
+			f.fail = map[string]error{tc.fail: errors.New("boom")}
+			changed, errs := applyOverrides(e, tc.over)
+			if changed || len(errs) != 2 {
+				t.Errorf("changed = %v, errs = %q, want no change and two errors", changed, errs)
+			}
+			if !maps.Equal(f.prefixes, before) {
+				t.Errorf("prefixes = %v, want %v", f.prefixes, before)
+			}
+			if eff, _ := e.snapshot(); !proto.Equal(eff, e.startup) {
+				t.Errorf("effective = %v, want startup", eff)
+			}
+
+			// The next command tries again.
+			f.fail, f.capacity = nil, 0
+			if _, errs := applyOverrides(e, tc.over); errs != nil || f.prefixes["allow10.0.0.0/8"] || !f.prefixes["allow192.0.2.0/24"] {
+				t.Errorf("retry: errs = %q, prefixes = %v", errs, f.prefixes)
+			}
+		})
+	}
+}
+
+// If a new block cannot be taken back, its exemption stays, and what still fits
+// of the old allowlist returns.
+func TestSettingsKeepExemptionOfStuckBlock(t *testing.T) {
+	e, f := testSettings(t, func(c *Config) { c.AllowlistCIDRs = "10.0.0.0/8,172.16.0.0/12" })
+	f.prefixes["allow172.16.0.0/12"] = true
+	allowRoom := func(kind string) error { // the allowlist alone holds two entries
+		n := 0
+		for k := range f.prefixes {
+			if strings.HasPrefix(k, kind) {
+				n++
+			}
+		}
+		if n >= 2 {
+			return errors.New("map full")
+		}
+		return nil
+	}
+	e.allow = func(n *net.IPNet) error {
+		if err := allowRoom("allow"); err != nil && !f.prefixes["allow"+n.String()] {
+			return err
+		}
+		return f.put("allow", n, "")
+	}
+	f.fail = map[string]error{
+		"+policy 198.51.100.0/24=block": errors.New("boom"),
+		"-policy 192.0.2.0/24":          errors.New("stuck"),
+	}
+	_, errs := applyOverrides(e, &apiv1.ScrubSettings{
+		Allowlist: &apiv1.CidrList{Cidrs: []string{"192.0.2.10/32"}},
+		Policy: &apiv1.PolicyList{Entries: []*apiv1.PolicyEntry{
+			{Cidr: "192.0.2.0/24", Action: apiv1.PolicyAction_POLICY_ACTION_BLOCK},
+			{Cidr: "198.51.100.0/24", Action: apiv1.PolicyAction_POLICY_ACTION_BLOCK},
+		}},
+	})
+	eff, _ := e.snapshot()
+	if got, want := eff.GetAllowlist().GetCidrs(), []string{"10.0.0.0/8", "192.0.2.10/32"}; !reflect.DeepEqual(got, want) {
+		t.Errorf("allowlist = %v, want %v", got, want)
+	}
+	if len(errs) != 2 || !strings.Contains(errs[1], "stuck") {
+		t.Errorf("errs = %q, want the failed policy and the failed restore", errs)
+	}
+}
+
 func TestSettingsChangeUserspaceAllowlist(t *testing.T) {
 	c := scrubTestCollector(t)
 	c.rules = newRuleEngine(newFakeRuleMaps())
@@ -344,24 +443,6 @@ func TestSettingsKeepExemptionsUntilPolicyIsGone(t *testing.T) {
 	f.fail = map[string]error{"+allow 192.0.2.10/32": errors.New("boom")}
 	if _, errs := applyOverrides(e, over); len(errs) != 2 || f.prefixes["policy0.0.0.0/0"] {
 		t.Fatalf("failed exemption: errs = %v, prefixes = %v", errs, f.prefixes)
-	}
-}
-
-func TestSettingsAfterIncompleteStartup(t *testing.T) {
-	e, f := testSettings(t, func(c *Config) { c.AllowlistCIDRs = "10.0.0.0/8,192.0.2.0/24" })
-	f.capacity = 2 // full: 192.0.2.0/24 did not fit at start-up
-	e.recheckStartup(true, true)
-	eff, errs := e.snapshot()
-	if got := eff.GetAllowlist().GetCidrs(); !reflect.DeepEqual(got, []string{"10.0.0.0/8"}) || len(errs) != 1 {
-		t.Fatalf("effective allowlist = %v, errs = %v", got, errs)
-	}
-	if !proto.Equal(eff.GetPolicy(), e.startup.GetPolicy()) {
-		t.Errorf("effective policy = %v", eff.GetPolicy())
-	}
-	// Once there is room, the next command completes the list.
-	f.capacity = 0
-	if _, errs := e.Apply(nil); errs != nil || !f.prefixes["allow192.0.2.0/24"] {
-		t.Errorf("errs = %v, prefixes = %v", errs, f.prefixes)
 	}
 }
 

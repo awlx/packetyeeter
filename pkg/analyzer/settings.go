@@ -116,8 +116,9 @@ func (s *settingsStore) update(set *apiv1.ScrubSettings, unset []string, expires
 }
 
 // restore replaces the store's content with a saved one, without what expired
-// since.
-func (s *settingsStore) restore(cur *apiv1.ScrubSettings, expires map[string]time.Time, now time.Time) error {
+// since. As in UpdateScrubSettings, a setting with broad prefixes needs an
+// expiry and must be named in allowBroad.
+func (s *settingsStore) restore(cur *apiv1.ScrubSettings, expires map[string]time.Time, allowBroad []string, now time.Time) error {
 	cur, err := scrubrules.NormalizeSettings(cur)
 	if err != nil {
 		return err
@@ -128,10 +129,16 @@ func (s *settingsStore) restore(cur *apiv1.ScrubSettings, expires map[string]tim
 			return fmt.Errorf("expiry of unknown setting %q", name)
 		}
 	}
+	saved := settingsStore{cur: cur, expires: expires}
+	saved.expireLocked(now) // not shared yet
+	for _, name := range scrubrules.BroadSettings(saved.cur) {
+		if _, ok := saved.expires[name]; !ok || !slices.Contains(allowBroad, name) {
+			return fmt.Errorf("%s has very short prefixes, which need an expiry and an entry in allow_broad_prefixes", name)
+		}
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.cur, s.expires = cur, expires
-	s.expireLocked(now)
+	s.cur, s.expires = saved.cur, saved.expires
 	return nil
 }
 
@@ -335,6 +342,8 @@ type persistedSettings struct {
 	Saved    time.Time            `json:"saved"`
 	Settings json.RawMessage      `json:"settings"` // protojson ScrubSettings
 	Expires  map[string]time.Time `json:"expires,omitempty"`
+	// Settings whose request had allow_broad_prefixes and needed it.
+	AllowBroadPrefixes []string `json:"allow_broad_prefixes,omitempty"`
 }
 
 // settingsPersister keeps the overrides across analyzer restarts, next to the
@@ -353,7 +362,11 @@ func (p *settingsPersister) save(store *settingsStore) error {
 	if err != nil {
 		return fmt.Errorf("encode settings: %w", err)
 	}
-	data, err := json.Marshal(persistedSettings{Version: 1, Saved: now.UTC(), Settings: raw, Expires: expires})
+	data, err := json.Marshal(persistedSettings{
+		Version: 1, Saved: now.UTC(), Settings: raw, Expires: expires,
+		// Nothing gets into the store without the flag if it needs it.
+		AllowBroadPrefixes: scrubrules.BroadSettings(cur),
+	})
 	if err != nil {
 		return fmt.Errorf("encode settings: %w", err)
 	}
@@ -373,7 +386,7 @@ func (p *settingsPersister) load(store *settingsStore, now time.Time) error {
 		if err := protojson.Unmarshal(doc.Settings, &s); err != nil {
 			return fmt.Errorf("decode settings: %w", err)
 		}
-		return store.restore(&s, doc.Expires, now)
+		return store.restore(&s, doc.Expires, doc.AllowBroadPrefixes, now)
 	})
 	return err
 }

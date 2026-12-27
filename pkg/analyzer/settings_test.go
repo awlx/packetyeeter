@@ -267,6 +267,50 @@ func TestSettingsExpire(t *testing.T) {
 	}
 }
 
+// A restored broad prefix needs what UpdateScrubSettings asks for: an expiry and
+// the explicit flag.
+func TestRestoreChecksBroadPrefixes(t *testing.T) {
+	const (
+		allow  = `"settings":{"udpPpsPerSource":7,"allowlist":{"cidrs":["0.0.0.0/0"]}}`
+		policy = `"settings":{"udpPpsPerSource":7,"policy":{"entries":[{"cidr":"::/0","action":"POLICY_ACTION_BLOCK"}]}}`
+		later  = `"2999-01-01T00:00:00Z"`
+		past   = `"2001-01-01T00:00:00Z"`
+	)
+	for name, tc := range map[string]struct {
+		file     string
+		restored bool // else moved aside as a whole
+		kept     bool // the broad list
+	}{
+		"allowlist":             {allow + `,"allow_broad_prefixes":["allowlist"],"expires":{"allowlist":` + later + `}`, true, true},
+		"policy":                {policy + `,"allow_broad_prefixes":["policy"],"expires":{"policy":` + later + `}`, true, true},
+		"expired":               {allow + `,"allow_broad_prefixes":["allowlist"],"expires":{"allowlist":` + past + `}`, true, false},
+		"no expiry":             {allow + `,"allow_broad_prefixes":["allowlist"]`, false, false},
+		"policy, no expiry":     {policy + `,"allow_broad_prefixes":["policy"]`, false, false},
+		"expiry of another":     {allow + `,"allow_broad_prefixes":["allowlist"],"expires":{"udp_pps_per_source":` + later + `}`, false, false},
+		"no flag":               {allow + `,"expires":{"allowlist":` + later + `}`, false, false},
+		"flag of another":       {allow + `,"allow_broad_prefixes":["policy"],"expires":{"allowlist":` + later + `}`, false, false},
+		"narrow needs no flags": {`"settings":{"udpPpsPerSource":7,"allowlist":{"cidrs":["10.0.0.0/8"]}}`, true, true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			path := filepath.Join(dir, settingsStateFile)
+			if err := os.WriteFile(path, []byte(`{"version":1,`+tc.file+`}`), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			got := persistingSettings(t, dir).settings.get()
+			if restored := got.GetUdpPpsPerSource() == 7; restored != tc.restored {
+				t.Errorf("restored = %v, want %v: %v", restored, tc.restored, got)
+			}
+			if kept := got.Allowlist != nil || got.Policy != nil; kept != tc.kept {
+				t.Errorf("broad list kept = %v, want %v: %v", kept, tc.kept, got)
+			}
+			if aside, _ := filepath.Glob(path + ".corrupt-*"); (len(aside) == 0) != tc.restored {
+				t.Errorf("moved aside: %v", aside)
+			}
+		})
+	}
+}
+
 func TestRuleAccessNeedsNamedClients(t *testing.T) {
 	ctx := context.Background()
 	calls := map[string]func(*Analyzer) error{
