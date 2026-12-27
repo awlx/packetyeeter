@@ -89,6 +89,8 @@ func fragCorpus() []fragCase {
 		{"v6 udp first fragment", v6(17, 0, true, vUDP()), false},
 		{"v6 udp last fragment", v6(17, 185, false, vUDP()), false},
 		{"v6 icmp first fragment", v6(58, 0, true, vICMP(true)), false},
+		// Only TCP and UDP headers have to be complete.
+		{"v6 icmp first fragment without icmp header", v6(58, 0, true, nil), false},
 		{"v6 esp atomic", v6(50, 0, false, make([]byte, 32)), false},
 	}
 }

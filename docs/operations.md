@@ -394,11 +394,17 @@ Both modes check fragments like this (`-udp-frag-mode rate`, the default):
 | Later fragment | Counts against the source's ICMP or UDP limit by protocol; ports and TCP flags are unknown, so rules on them do not match |
 | Later IPv6 fragment whose Next Header is an extension header | Counts against the UDP limit, since its protocol is unknown |
 | TCP fragment that splits the 20-byte TCP header | Dropped (`malformed`) |
-| IPv6 first fragment without all headers up to TCP or UDP, or two Fragment headers | Dropped (`malformed`) |
+| IPv6 first fragment that ends inside its extension headers, or before the end of the TCP or UDP header | Dropped (`malformed`) |
+| IPv6 packet with two Fragment headers | Dropped (`malformed`) |
+
+For protocols other than TCP and UDP, an IPv6 first fragment is not checked for
+a complete upper-layer header.
 
 Dropping a first fragment is enough to stop the packet: the receiver cannot
 reassemble it. `-udp-frag-mode drop` also drops every IPv6 fragment and every
-fragmented IPv4 UDP packet.
+fragmented IPv4 UDP packet, logged as `udp_frag`. That includes later IPv6
+fragments that split the TCP header; the other `malformed` drops above keep
+their reason.
 
 Real senders do not split the TCP header, so the `malformed` drops should only
 hit attacks. To check a node before enforcing, run it with `-dry-run` and watch
