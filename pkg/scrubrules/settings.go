@@ -332,7 +332,18 @@ const (
 // normalized s has an entry that covers much of the address space. Each kind
 // can switch off filtering, or all traffic, with one entry.
 func CheckBroadPrefixes(s *apiv1.ScrubSettings) error {
-	check := func(field, cidr string) error {
+	return cmp.Or(checkBroadPrefixes("allowlist", s), checkBroadPrefixes("policy", s))
+}
+
+func checkBroadPrefixes(field string, s *apiv1.ScrubSettings) error {
+	cidrs := s.GetAllowlist().GetCidrs()
+	if field == "policy" {
+		cidrs = nil
+		for _, e := range s.GetPolicy().GetEntries() {
+			cidrs = append(cidrs, e.GetCidr())
+		}
+	}
+	for _, cidr := range cidrs {
 		p, err := netip.ParsePrefix(cidr)
 		if err != nil {
 			return fmt.Errorf("%s: %w", field, err)
@@ -344,19 +355,19 @@ func CheckBroadPrefixes(s *apiv1.ScrubSettings) error {
 		if p.Bits() < limit {
 			return fmt.Errorf("%s: %s is broader than /%d", field, p, limit)
 		}
-		return nil
-	}
-	for _, c := range s.GetAllowlist().GetCidrs() {
-		if err := check("allowlist", c); err != nil {
-			return err
-		}
-	}
-	for _, e := range s.GetPolicy().GetEntries() {
-		if err := check("policy", e.GetCidr()); err != nil {
-			return err
-		}
 	}
 	return nil
+}
+
+// BroadSettings names the settings of a normalized s that CheckBroadPrefixes
+// objects to.
+func BroadSettings(s *apiv1.ScrubSettings) (names []string) {
+	for _, field := range []string{"allowlist", "policy"} {
+		if checkBroadPrefixes(field, s) != nil {
+			names = append(names, field)
+		}
+	}
+	return names
 }
 
 // CheckSettingsUpdate validates req apart from what it is applied to.
