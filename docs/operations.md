@@ -769,10 +769,12 @@ they go on to the next rule and the per-source checks.
 
 The node sees neither the server's replies nor how a connection began, so it
 goes by the client's packets: two packets with the same addresses and ports
-whose sequence and acknowledgment numbers are both within 16 MiB of each other
-make a connection known. Random numbers do that by chance about once in
-15,000 pairs, and a random flood seldom repeats a 4-tuple at all. A RST never
-makes a connection known. What that means for real clients:
+make a connection known if their sequence and acknowledgment numbers are both
+within 16 MiB of each other. After an opening SYN only the sequence number is
+compared, because a SYN carries no acknowledgment number. Random numbers match
+by chance about once in 15,000 pairs, or once in 124 after a SYN, and a random
+flood seldom repeats a 4-tuple at all. A RST never makes a connection known.
+What that means for real clients:
 
 - A connection opened while the rule is in force loses nothing: its SYN is
   the first packet, its ACK the second. That holds also when an earlier rule
@@ -786,6 +788,18 @@ makes a connection known. What that means for real clients:
   two packets meanwhile lose nothing.
 - For a connection that the protected host opens itself, the answering
   SYN-ACK is the first packet and passes when it is repeated, after about 1 s.
+- A client that answers the server's SYN-ACK with a RST, because it has given
+  up, is not known yet: the RST is dropped, and the server keeps the half-open
+  connection until its own timeout.
+
+One RST passes without a known connection: with [SYN cookies](#syn-cookies) in
+the `oos` style, a client answers a challenge with a RST that carries the
+cookie. So while the destination is being challenged, a RST from a source that
+is not verified yet goes on to the cookie check if a SYN with the same
+addresses and ports came in the last 64 s. As without these rules, the check
+drops a RST with a valid cookie and forwards one with a wrong cookie, counted
+as `event="invalid"` in `packetyeeter_scrub_syncookie_total`. When no challenge
+is active, there is no such exception.
 
 Memory is allocated at start: an LRU map of `N` known connections per address
 family, and one table of single packets. With 262,144 that is about 82 MiB
@@ -841,6 +855,10 @@ Each `Decision` is one of:
   sent are published: commands suppressed by `-dry-run`, by the enforcement
   kill switch, or as a duplicate block within the dedup window are not, so the
   stream reflects enforcement. With `-dry-run` the stream carries no blocks.
+  A pushed rule set is published as it is sent: not at all while no scrub
+  collector is connected (one that connects later is sent the rules without a
+  decision), and without the `UNESTABLISHED` rules unless at least one
+  connected scrub collector tracks connections.
   Today the analyzer issues `BLOCK_IP` (not `BLOCK_CIDR`), unblock and
   allowlist commands.
 - `campaign`: each campaign observation the campaign engine logs as

@@ -103,6 +103,11 @@ func TestScrubConnections(t *testing.T) {
 			// Neither a RST nor another sequence number opens a connection.
 			check("unknown RST", seg(3000, tcpRST|tcpACK, 1, 1), true)
 			check("unknown RST again", seg(3000, tcpRST|tcpACK, 1, 1), true)
+			// Nor does it pass for following a SYN, even with matching numbers.
+			check("SYN before a RST", seg(3002, tcpSYN, 100, 0), false)
+			check("RST after a SYN", seg(3002, tcpRST, 101, 0), true)
+			check("RST after a SYN, other number", seg(3002, tcpRST, 1<<30, 0), true)
+			check("handshake ACK after the RSTs", seg(3002, tcpACK, 101, 77), false)
 			check("same ports", seg(3001, tcpACK, 1<<30, 1<<30), true)
 			check("same ports, other numbers", seg(3001, tcpACK, 1<<31, 1<<31), true)
 
@@ -233,6 +238,62 @@ func TestScrubConnectionsWithSynCookies(t *testing.T) {
 			if v, _ := run(t, prog, first.frame()); v == xdpDrop {
 				t.Fatal("handshake ACK dropped")
 			}
+		})
+	}
+}
+
+// A RST after a SYN is only left to the cookie check while one is awaited.
+func TestScrubConnectionsRSTNeedsChallenge(t *testing.T) {
+	for _, f := range connFamilies {
+		t.Run(f.name, func(t *testing.T) {
+			m, prog := loadConnScrub(t, true, f.prefix, dropUnest)
+			seg := func(sport uint16, flags uint8, seq uint32) tcpSeg {
+				return tcpSeg{src: f.src, dst: f.dst, sport: sport, dport: 443, flags: flags, seq: seq, options: synOptions}
+			}
+			set := func(cfg ebpf.SynCookieConfig) {
+				t.Helper()
+				cfg.TTL = time.Minute
+				if err := m.SetSynCookies(cfg); err != nil {
+					t.Fatal(err)
+				}
+			}
+			wantRST := func(what string, sport uint16, drop bool) {
+				t.Helper()
+				rst := seg(sport, tcpRST, 1<<30)
+				rst.options = nil
+				if v, _ := run(t, prog, rst.frame()); (v == xdpDrop) != drop {
+					t.Errorf("%s: verdict %d, want drop=%v", what, v, drop)
+				}
+			}
+
+			// One SYN is far below the rate that starts challenges.
+			set(ebpf.SynCookieConfig{Mode: ebpf.SynCookiesAuto, SynPPS: 1000000})
+			if v, _ := run(t, prog, seg(6100, tcpSYN, 42).frame()); v == xdpDrop || v == xdpTX {
+				t.Fatalf("SYN: verdict %d, want it forwarded", v)
+			}
+			wantRST("auto, no challenge active", 6100, true)
+
+			// A client answers this style with an ACK, never with a RST.
+			set(ebpf.SynCookieConfig{Mode: ebpf.SynCookiesOn, Style: ebpf.SynCookieStyleReset})
+			runTX(t, prog, seg(6101, tcpSYN, 42))
+			wantRST("reset style", 6101, true)
+
+			// The cookie check forwards a wrong cookie, as without the rule.
+			set(ebpf.SynCookieConfig{Mode: ebpf.SynCookiesOn})
+			_, ack, _ := runTX(t, prog, seg(6102, tcpSYN, 42))
+			wantRST("wrong cookie", 6102, false)
+			if st := scEvents(t, m, f.idx == 1); st["invalid"] != 1 {
+				t.Errorf("events %v, want 1 invalid", st)
+			}
+			wantRST("no SYN before", 6103, true)
+
+			answer := seg(6102, tcpRST, ack)
+			answer.options = nil
+			run(t, prog, answer.frame())
+			if st := scEvents(t, m, f.idx == 1); st["valid"] != 1 {
+				t.Errorf("events %v, want 1 valid", st)
+			}
+			wantRST("source verified", 6102, true)
 		})
 	}
 }

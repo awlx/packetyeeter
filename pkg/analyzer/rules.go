@@ -156,10 +156,16 @@ func (a *Analyzer) PushRules(ctx context.Context, rs *apiv1.RuleSet) (*apiv1.Pus
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
 	a.persistRules()
+	scrub := a.scrubCollectors()
 	// Once per push, not per collector or resync: the stream reports decisions.
-	a.publishCommand(a.ruleSetCommand(true))
+	// Only what is sent: nothing without a recipient, and the UNESTABLISHED
+	// rules only if one of the recipients tracks connections.
+	if len(scrub) > 0 {
+		tracking := slices.ContainsFunc(scrub, func(cs *collectorStream) bool { return cs.connections.Load() })
+		a.publishCommand(a.ruleSetCommand(tracking))
+	}
 
-	n, conns := a.syncScrubCollectors(ctx)
+	n, conns := a.syncRules(ctx, scrub)
 	if conns < n && slices.ContainsFunc(rs.GetRules(), scrubrules.NeedsConnections) {
 		logrus.WithFields(logrus.Fields{"scope": scope, "collectors": n, "tracking": conns}).
 			Warn("UNESTABLISHED rules were left out for scrub collectors that run without -scrub-connections")
@@ -173,19 +179,28 @@ func (a *Analyzer) PushRules(ctx context.Context, rs *apiv1.RuleSet) (*apiv1.Pus
 	return &apiv1.PushRulesAck{Collectors: uint32(n), ConnectionCollectors: uint32(conns)}, nil
 }
 
-// syncScrubCollectors brings every scrub collector up to date and returns how
-// many were, and how many of those track connections, waiting at most the rule
-// sync timeout or until ctx ends.
-func (a *Analyzer) syncScrubCollectors(ctx context.Context) (synced, connections int) {
+// scrubCollectors returns the connected collectors that announced scrub mode.
+func (a *Analyzer) scrubCollectors() []*collectorStream {
 	a.collectorsMu.RLock()
+	defer a.collectorsMu.RUnlock()
 	var scrub []*collectorStream
 	for _, cs := range a.collectors {
 		if cs.isScrub() {
 			scrub = append(scrub, cs)
 		}
 	}
-	a.collectorsMu.RUnlock()
+	return scrub
+}
 
+// syncScrubCollectors is syncRules for every connected scrub collector.
+func (a *Analyzer) syncScrubCollectors(ctx context.Context) (synced, connections int) {
+	return a.syncRules(ctx, a.scrubCollectors())
+}
+
+// syncRules brings the given scrub collectors up to date and returns how many
+// were, and how many of those track connections, waiting at most the rule sync
+// timeout or until ctx ends.
+func (a *Analyzer) syncRules(ctx context.Context, scrub []*collectorStream) (synced, connections int) {
 	results := make(chan ruleSyncResult, len(scrub))
 	for _, cs := range scrub {
 		a.requestRuleSync(cs, results)

@@ -18,6 +18,9 @@
 - New metric `packetyeeter_scrub_connection_packets_total{family,event}`, new
   `unestablished` field in `ScrubFingerprint` (also in `yeetctl watch`), and
   bench scenarios `e0` to `e4` and `scripts/xdp_scrub_open_conns.sh`.
+- `WatchDecisions` shows a pushed rule set as it is sent: no longer while no
+  scrub collector is connected, and with these rules only if a connected scrub
+  collector tracks connections.
 
 ## 2026-12-19 - Go 1.27.5 and module refresh
 

@@ -1919,7 +1919,7 @@ volatile const __u64 scrub_seen_seed = 0;
 #define SEEN_MAX_AGE    480         // ticks, about 64 s: the longest TCP backoff
 #define SEEN_SYN        (1ULL << 27)
 #define SEEN_TAG_MASK   0x7FFFFFFULL
-#define SEEN_NEAR       16          // MiB either way; both numbers near by chance: 1 in 15000
+#define SEEN_NEAR       16          // MiB either way; near by chance: 1 in 124, both numbers 1 in 15000
 
 struct seen_bucket {
     __u64 cells[SEEN_CELLS];
@@ -2017,6 +2017,10 @@ static __always_inline int conn_lookup(struct rule_pkt *p, __u64 now, int admit)
     return bpf_map_lookup_elem(&scrub_conns, &k) != NULL;
 }
 
+// Whether scrub_syncookie will take a RST for the answer to a challenge;
+// defined with the SYN cookies below.
+static __always_inline int sc_awaits_rst(struct rule_pkt *p, __u64 now);
+
 // Returns CONN_ESTABLISHED or CONN_UNESTABLISHED, and remembers the packet.
 // Call once per packet: a second call would take the packet for its own
 // retransmission. Global so the verifier checks it once.
@@ -2064,9 +2068,10 @@ __attribute__((noinline)) int scrub_conn_state(struct rule_pkt *p) {
     }
 
     if (!syn && seen) {
-        // A bare RST answers an out-of-sequence SYN cookie; its numbers are
-        // the cookie's, and it must reach the cookie check.
-        if ((flags & CONN_RST) && (seen & SEEN_SYN))
+        // A RST after a SYN can answer an out-of-sequence SYN cookie. Its
+        // numbers are the cookie's, so they are not compared here: the cookie
+        // check judges it. Without a challenge it is like any other RST.
+        if ((flags & CONN_RST) && (seen & SEEN_SYN) && sc_awaits_rst(p, now))
             return CONN_ESTABLISHED;
         if (!(flags & CONN_RST) && seen_near(p->seq >> 20, (__u32)(seen >> 40)) &&
             ((seen & SEEN_SYN) || seen_near(p->ack_seq >> 20, (__u32)(seen >> 28)))) {
@@ -2516,6 +2521,12 @@ static __always_inline int sc_verified(struct rule_pkt *p, __u64 now) {
     else
         t = bpf_map_lookup_elem(&syncookie_verified_v4, &p->src[0]);
     return t && now - *t < (__u64)sc_cfg(CONFIG_KEY_SC_TTL) * SC_SEC_NS;
+}
+
+// A verified source has nothing left to answer: scrub_syncookie skips it.
+static __always_inline int sc_awaits_rst(struct rule_pkt *p, __u64 now) {
+    return scrub_syncookies && sc_cfg(CONFIG_KEY_SC_STYLE) == SC_STYLE_OOS &&
+           sc_active(p, 0, now) && !sc_verified(p, now);
 }
 
 static __always_inline __u16 sc_csum_fold(__s64 sum) {

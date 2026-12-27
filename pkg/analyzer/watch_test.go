@@ -546,3 +546,29 @@ func TestWatchDecisionsPublishesPushedRuleSetOnce(t *testing.T) {
 	// Two scrub collectors and the resync must not add more decisions.
 	w.expectNone(t)
 }
+
+// The stream must not show a rule that no collector is sent.
+func TestWatchDecisionsPublishesOnlySentRules(t *testing.T) {
+	a := newWatchAnalyzer(t, Config{EnableRuleAPI: true})
+	w := startWatch(t, a, "ctl", nil, 8)
+	acks := testRule("acks", "198.51.100.0/24", apiv1.RuleAction_RULE_ACTION_DROP_UNESTABLISHED)
+	acks.Protocols = []uint32{6}
+	rules := []*apiv1.Rule{dropRule("x"), acks}
+
+	addCollector(t, a, "host")
+	push(t, a, "ctl", rules...)
+	w.expectNone(t)
+
+	addCollector(t, a, "scrub")
+	push(t, a, "ctl", rules...)
+	assertIDs(t, "no tracking collector", upsertIDs(w.next(t).GetCommand().GetRules()), []string{"ctl/x"})
+	w.expectNone(t)
+
+	tracking := &collectorStream{stream: newFakeCollectorStream()}
+	tracking.setRole("scrub")
+	tracking.connections.Store(true)
+	a.registerCollector(context.Background(), tracking)
+	push(t, a, "ctl", rules...)
+	assertIDs(t, "one tracking collector", upsertIDs(w.next(t).GetCommand().GetRules()), []string{"ctl/acks", "ctl/x"})
+	w.expectNone(t)
+}
