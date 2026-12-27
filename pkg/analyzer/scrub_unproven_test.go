@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"net"
 	"testing"
+	"time"
 
 	"github.com/prometheus/client_golang/prometheus/testutil"
 
@@ -11,6 +12,7 @@ import (
 	"PacketYeeter/pkg/analyzer/aidetection"
 	"PacketYeeter/pkg/analyzer/reputation"
 	"PacketYeeter/pkg/metrics"
+	"PacketYeeter/pkg/ratelimit"
 )
 
 var packetEvidence = []apiv1.SignalType{
@@ -178,7 +180,8 @@ func TestUnprovenScrubEvidenceClassification(t *testing.T) {
 		{"scrub", flags, xdp, true, false},
 		{"scrub", http, spoe, false, false},
 		{"scrub", flags, haproxy, false, false},
-		{"scrub", http, unset, false, false},
+		{"scrub", http, unset, false, true},
+		{"scrub", http, xdp, false, true},
 		{"host", flags, xdp, false, false},
 		{"", flags, xdp, false, false}, // collectors older than the role signal
 	} {
@@ -205,24 +208,70 @@ func TestSignalTypeLabelIsBounded(t *testing.T) {
 	}
 }
 
-// The AI engine blocks through Broadcast, on every collector; unproven
-// evidence reaches it marked, so that only its campaigns count it.
-func TestUnprovenScrubEvidenceReachesAIEngineAsObserveOnly(t *testing.T) {
+// Unproven evidence reaches the attack campaigns, also once its source or
+// network is over the rate limit, and leaves no score or detection behind.
+func TestUnprovenScrubEvidenceFeedsCampaignsOverRateLimit(t *testing.T) {
+	const signals = 40
 	a := newSplitAnalyzer(t, zeroRefillIP(10), zeroRefillIP(10))
-	a.AIEngine = aidetection.New(aidetection.Config{Workers: 1, BufferSize: 64, Reputation: a.Reputation})
+	a.unprovenRateLimiter.Stop()
+	a.unprovenRateLimiter = ratelimit.NewLimiter(zeroRefillIP(1))
+	campaigns := make(chan aidetection.CampaignDetection, 16)
+	cfg := aidetection.DefaultConfig()
+	cfg.Reputation = a.Reputation
+	cfg.Campaign.MinSignals = signals // reached only if tripped signals count
+	cfg.OnCampaign = func(d aidetection.CampaignDetection) {
+		select {
+		case campaigns <- d:
+		default:
+		}
+	}
+	a.AIEngine = aidetection.New(cfg)
+	a.AIEngine.RegisterDetectionHandler(a)
 	a.AIEngine.Start()
 	t.Cleanup(a.AIEngine.Stop)
-	scrub, _ := registerTrusted(t, a, "scrub")
-	processed := metrics.AISignalsByType.WithLabelValues(string(aidetection.SignalBadFlags))
-	before := testutil.ToFloat64(processed)
+	scrub, fake := registerTrusted(t, a, "scrub")
+	withheld := testutil.ToFloat64(metrics.ScrubUnprovenBlocksWithheld)
 
-	const spoofed, real = "198.51.100.42", "198.51.100.43"
-	a.processSignal(packetSignal(apiv1.SignalType_SIGNAL_BAD_FLAGS, spoofed, false), scrub)
-	a.processSignal(packetSignal(apiv1.SignalType_SIGNAL_BAD_FLAGS, real, true), scrub)
-	waitFor(t, "both signals and the real source's score", func() bool {
-		return testutil.ToFloat64(processed)-before == 2 && a.Reputation.GetScore(real, reputation.TypeIP) > 0
-	})
-	if got := a.Reputation.GetScore(spoofed, reputation.TypeIP); got != 0 {
-		t.Fatalf("spoofed source's reputation = %v, want 0", got)
+	const ip = "198.51.100.42"
+	for i := range signals {
+		sig := packetSignal(apiv1.SignalType_SIGNAL_UDP_FLOOD, ip, false)
+		sig.Metadata = map[string]string{"dest_ip": fmt.Sprintf("203.0.113.%d", i+1)}
+		a.processSignal(sig, scrub)
+	}
+	if got := testutil.ToFloat64(metrics.ScrubUnprovenBlocksWithheld) - withheld; got != signals-1 {
+		t.Fatalf("withheld = %v, want %d: the limiter did not trip", got, signals-1)
+	}
+	select {
+	case d := <-campaigns:
+		if d.SignalCount != signals {
+			t.Errorf("campaign has %d signals, want %d", d.SignalCount, signals)
+		}
+	case <-time.After(30 * time.Second):
+		t.Fatal("no campaign observed")
+	}
+	if got := a.Reputation.GetScore(ip, reputation.TypeIP); got != 0 {
+		t.Errorf("reputation = %v, want 0", got)
+	}
+	fake.expectNoCommand(t)
+}
+
+// An HTTP request that does not come from HAProxy is no proof of a connection
+// and must not take the HTTP path, which can block.
+func TestScrubHTTPRequestNeedsHAProxySource(t *testing.T) {
+	a := newSplitAnalyzer(t, zeroRefillIP(1), zeroRefillIP(1))
+	scrub, fake := registerTrusted(t, a, "scrub")
+	sig := packetSignal(apiv1.SignalType_SIGNAL_HTTP_REQUEST, "198.51.100.45", false)
+	sig.HttpContext = &apiv1.HTTPContext{Method: "GET", Host: "example.com", Path: "/", UserAgent: "curl/8.0"}
+	for range 5 {
+		a.processSignal(sig, scrub)
+	}
+	fake.expectNoCommand(t)
+
+	sig.Source = apiv1.SignalSource_SOURCE_SPOE
+	for range 2 {
+		a.processSignal(sig, scrub)
+	}
+	if got := fake.waitForCommand(t); got.GetType() != apiv1.CommandType_COMMAND_BLOCK_IP {
+		t.Fatalf("HAProxy evidence: got %v, want a block", got)
 	}
 }

@@ -560,7 +560,7 @@ Each poll reports up to 1000 proven and 1000 unproven sources per kind of
 evidence and address family, so made-up sources cannot crowd out proven ones.
 
 Unproven evidence still counts in the detection metrics and in attack
-campaigns, which never block. It does not feed the rate limiters (whose
+campaigns, which never block, however much of it there is. It does not feed the rate limiters (whose
 per-ASN budget is shared by a whole network), reputation, AI windows,
 baselines, patterns or threat-intel lookups, so it cannot tip a later decision
 about that source or another one. With
@@ -569,12 +569,12 @@ blocks to scrub nodes either.
 
 Unchanged: per-packet drops, the UDP and ICMP rate limits, runtime rules,
 `-policy` and SYN cookies on the node itself; everything reported by
-host-mode collectors, which see both directions; and HAProxy evidence, which
-needs a real connection. AI and sustained-download blocks decided on those
-still reach scrub nodes through `Broadcast`. An unproven report never triggers
-a block itself, not even of a source whose reputation other evidence has
-already pushed over the threshold: one spoofed packet would be enough to renew
-the block of a shared address.
+host-mode collectors, which see both directions; and HAProxy evidence (signal
+source `SOURCE_SPOE` or `SOURCE_HAPROXY`), which needs a real connection. AI
+and sustained-download blocks decided on those still reach scrub nodes through
+`Broadcast`. An unproven report never triggers a block itself, not even of a
+source whose reputation other evidence has already pushed over the threshold:
+one spoofed packet would be enough to renew the block of a shared address.
 
 What this costs: a real source that floods UDP or ICMP and never answered a
 SYN cookie is held to the per-source limit on each node, not cut off. Use a

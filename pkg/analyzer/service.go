@@ -1114,7 +1114,7 @@ func (a *Analyzer) processSignal(sig *apiv1.Signal, cs *collectorStream) {
 	}
 
 	// Handle HTTP Request signals from SPOE collector
-	if sig.Type == apiv1.SignalType_SIGNAL_HTTP_REQUEST && sig.HttpContext != nil {
+	if sig.Type == apiv1.SignalType_SIGNAL_HTTP_REQUEST && sig.HttpContext != nil && !unproven {
 		a.processHTTPRequest(sig, ip, asn, cs)
 		return
 	}

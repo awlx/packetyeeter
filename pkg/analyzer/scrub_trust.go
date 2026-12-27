@@ -88,8 +88,8 @@ func (a *Analyzer) reputationVerdict(cs *collectorStream, ip net.IP) (score floa
 // evidence about a source address nobody has checked. A scrub node sees no
 // replies, so a sender can put any address on the packets it counts, open
 // handshakes and finished ones alike; only an answer to the node's own SYN
-// cookie shows that the address receives its traffic. HAProxy evidence needs a
-// real connection, and host-mode collectors see both directions; neither is
+// cookie shows that the address receives its traffic. HAProxy evidence, told by
+// the signal's source and not its type, needs a real connection, and host-mode collectors see both directions; neither is
 // affected.
 func unprovenScrubEvidence(cs *collectorStream, sig *apiv1.Signal) bool {
 	if cs == nil || !cs.isScrub() || sig.GetSourceVerified() {
@@ -99,7 +99,7 @@ func unprovenScrubEvidence(cs *collectorStream, sig *apiv1.Signal) bool {
 	case apiv1.SignalSource_SOURCE_SPOE, apiv1.SignalSource_SOURCE_HAPROXY:
 		return false
 	}
-	return sig.GetType() != apiv1.SignalType_SIGNAL_HTTP_REQUEST
+	return true
 }
 
 // observeUnproven takes unproven scrub evidence into metrics and attack
@@ -111,14 +111,9 @@ func (a *Analyzer) observeUnproven(sig *apiv1.Signal, ip net.IP, asn string) {
 	metrics.ScrubUnprovenSignals.WithLabelValues(signalTypeLabel(sig.GetType())).Inc()
 	if a.unprovenRateLimiter != nil && !a.unprovenRateLimiter.Allow(ip, asn) {
 		metrics.ScrubUnprovenBlocksWithheld.Inc()
-		// A tripped signal never reached the AI engine; its queue is shared
-		// with evidence that can block.
-		return
 	}
 	if a.AIEngine != nil {
-		s := newAISignal(sig, ip, asn)
-		s.ObserveOnly = true
-		a.AIEngine.EmitSignal(s)
+		a.AIEngine.RecordCampaignSignal(newAISignal(sig, ip, asn))
 	}
 }
 
