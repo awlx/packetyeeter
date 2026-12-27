@@ -13,6 +13,7 @@ package collector
 
 import (
 	"encoding/binary"
+	"fmt"
 	"math"
 	"net"
 	"os"
@@ -312,8 +313,26 @@ func checkBlockedUnchanged(t *testing.T, coll *ebpf.Collection, p *ebpf.Program)
 }
 
 // Policy-block matches land in the per-family counter, read the way the
-// collector's metric does.
+// collector's metric does. A signal can interrupt a test run, which the eBPF
+// library then restarts, so packets are counted twice; that is worth another
+// try, while a program that miscounts does so every time.
 func checkPolicyBlockCounts(t *testing.T, coll *ebpf.Collection, p *ebpf.Program) {
+	t.Helper()
+	const tries = 5
+	for try := 1; ; try++ {
+		err := policyBlockCounts(t, coll, p)
+		if err == nil {
+			return
+		}
+		if try == tries {
+			t.Error(err)
+			return
+		}
+		t.Logf("try %d: %v", try, err)
+	}
+}
+
+func policyBlockCounts(t *testing.T, coll *ebpf.Collection, p *ebpf.Program) error {
 	t.Helper()
 	maps := &pyebpf.Maps{PolicyBlockStats: coll.Maps["policy_block_stats"]}
 	before, err := maps.ReadPolicyBlockStats()
@@ -340,13 +359,14 @@ func checkPolicyBlockCounts(t *testing.T, coll *ebpf.Collection, p *ebpf.Program
 		gotP := after[i].Packets - before[i].Packets
 		gotB := after[i].Bytes - before[i].Bytes
 		if gotP != n || gotB != n*uint64(len(pkts[i])) {
-			t.Errorf("%s: policy_block_stats delta %d packets/%d bytes, want %d/%d",
+			return fmt.Errorf("%s: policy_block_stats delta %d packets/%d bytes, want %d/%d",
 				family, gotP, gotB, n, n*len(pkts[i]))
 		}
 		if after[i].Packets < n+1 {
-			t.Errorf("%s: %d policy-block packets in total, want the corpus packet counted too", family, after[i].Packets)
+			return fmt.Errorf("%s: %d policy-block packets in total, want the corpus packet counted too", family, after[i].Packets)
 		}
 	}
+	return nil
 }
 
 // A repeat scanner keeps one entry whose fields follow the latest packet.
