@@ -57,6 +57,25 @@ sudo ./packetyeeter-collector -i eth0 -analyzer-addr 127.0.0.1:9090 -v
 
 Start on a non-production interface or maintenance window when testing new NICs, drivers, or kernels.
 
+### Failed to apply `-dry-run`, `-allowlist` or `-policy`
+
+The collector writes these settings to kernel maps before it attaches. If one
+cannot be written completely, it exits without attaching, so it never enforces
+with an incomplete allowlist or outside the requested dry-run. The host is not
+filtered until the collector starts.
+
+`no space left on device` in this error means a full map, not a full disk:
+`-allowlist` and `-policy` each hold at most 1024 IPv4 and 1024 IPv6 CIDRs.
+Merge adjacent CIDRs or drop entries covered by a wider one. With the packaged
+unit, systemd retries every 5 seconds; the reason is in the log:
+
+```bash
+journalctl -u packetyeeter-collector -n 20 --no-pager
+```
+
+CIDRs that cannot be parsed are still skipped with a warning, so check the log
+for `Invalid CIDR in allowlist` and `Failed to parse -policy rules`.
+
 ### Collector cannot connect to analyzer
 
 Verify the analyzer gRPC listener, firewall rules, and collector `-analyzer-addr`:
