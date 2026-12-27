@@ -828,7 +828,9 @@ nothing changes until a client sets something:
   a minute. A collector keeps its overrides while the analyzer is unreachable,
   and starts from its flags after a restart.
 - With `-rule-state-dir` they are saved in `scrub-settings.json` next to the
-  rules, with the same handling of unreadable files. Without it, an analyzer
+  rules, with the same handling of unreadable files. A file with very short
+  prefixes but without their expiry and `allow_broad_prefixes` entry is refused
+  as a whole and moved aside. Without `-rule-state-dir`, an analyzer
   restart returns every collector to its flags. If saving fails, the change is
   live but a restart brings back the last saved state; `save_error` in the
   response of `UpdateScrubSettings` and `UpdateRules` says so, and `yeetctl`
@@ -860,7 +862,9 @@ covers a management host, SSH client or BGP peer locks it out unless the
 allowlist exempts it, so check both lists first. Collectors protect only the
 analyzer: if the allowlist and policy together would block the address they
 are connected to, they keep the current two lists and report an error. They also ignore a block
-of that address from the analyzer. Behind a
+of that address from the analyzer. If a new allowlist only fits once the old
+one is gone, the old exemptions are missing for a moment; if that update fails,
+collectors restore both lists and report it. Behind a
 load balancer or DNS name with several addresses, allowlist all of them. If a
 node is cut off anyway, restarting the collector returns it to its flags.
 

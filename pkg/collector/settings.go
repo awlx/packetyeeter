@@ -194,10 +194,23 @@ func (e *settingsEngine) applySynCookies(want *apiv1.ScrubSettings) error {
 
 // applySources changes the allowlist and policy. An allowlist entry may exempt
 // a source from a policy entry, so new exemptions come before the policy
-// changes and old ones go after them.
+// changes and old ones go after them. If the allowlist has no room for both,
+// the old ones go first, and a failure after that puts both lists back.
 func (e *settingsEngine) applySources(want *apiv1.ScrubSettings, fail func(string, error)) {
 	cur, target := prefixSet(e.effective.GetAllowlist()), prefixSet(want.GetAllowlist())
 	defer func() { e.effective.Allowlist = &apiv1.CidrList{Cidrs: sortedPrefixes(cur)} }()
+	old, oldPolicy := maps.Clone(cur), scrubrules.PolicyMap(e.effective.GetPolicy())
+	restore := func() {
+		err := e.applyPolicy(oldPolicy)
+		if err == nil { // else a new block may remain, which needs its exemption
+			err = removePrefixes(cur, old, e.disallow)
+		}
+		if err = errors.Join(err, addPrefixes(cur, old, e.addAllowed)); err != nil {
+			fail("allowlist and policy", fmt.Errorf("could not restore all old entries: %w", err))
+			return
+		}
+		fail("allowlist and policy", errors.New("not changed: old entries restored"))
+	}
 
 	full := addPrefixes(cur, target, e.addAllowed) != nil
 	if full {
@@ -205,13 +218,15 @@ func (e *settingsEngine) applySources(want *apiv1.ScrubSettings, fail func(strin
 		err := errors.Join(removePrefixes(cur, target, e.disallow), addPrefixes(cur, target, e.addAllowed))
 		if err != nil {
 			fail("allowlist", err)
-			fail("policy", errors.New("not changed, because the allowlist could not be"))
+			restore()
 			return
 		}
 	}
 	if err := e.applyPolicy(scrubrules.PolicyMap(want.GetPolicy())); err != nil {
 		fail("policy", err)
-		if !full {
+		if full {
+			restore()
+		} else {
 			fail("allowlist", errors.New("old entries kept, because the policy could not be changed"))
 		}
 		return
