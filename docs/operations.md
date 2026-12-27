@@ -394,11 +394,17 @@ Both modes check fragments like this (`-udp-frag-mode rate`, the default):
 | Later fragment | Counts against the source's ICMP or UDP limit by protocol; ports and TCP flags are unknown, so rules on them do not match |
 | Later IPv6 fragment whose Next Header is an extension header | Counts against the UDP limit, since its protocol is unknown |
 | TCP fragment that splits the 20-byte TCP header | Dropped (`malformed`) |
-| IPv6 first fragment without all headers up to TCP or UDP, or two Fragment headers | Dropped (`malformed`) |
+| IPv6 first fragment that ends inside its extension headers, or before the end of the TCP or UDP header | Dropped (`malformed`) |
+| IPv6 packet with two Fragment headers | Dropped (`malformed`) |
+
+For protocols other than TCP and UDP, an IPv6 first fragment is not checked for
+a complete upper-layer header.
 
 Dropping a first fragment is enough to stop the packet: the receiver cannot
 reassemble it. `-udp-frag-mode drop` also drops every IPv6 fragment and every
-fragmented IPv4 UDP packet.
+fragmented IPv4 UDP packet, logged as `udp_frag`. That includes later IPv6
+fragments that split the TCP header; the other `malformed` drops above keep
+their reason.
 
 Real senders do not split the TCP header, so the `malformed` drops should only
 hit attacks. To check a node before enforcing, run it with `-dry-run` and watch
@@ -500,9 +506,9 @@ hits its share sooner. The tradeoff: while the cap is reached, legitimate
 slow-path packets are dropped too, which delays neighbour resolution for new
 destinations and suppresses ICMP errors (time exceeded, packet too big) until
 the next second. VLAN-tagged traffic, which always takes the slow path, is not
-counted. Watch `packetyeeter_scrub_slow_path_limited_total`; in `-dry-run`
-over-limit packets are passed and only counted. Size the cap above the normal
-slow-path rate (`rate(packetyeeter_scrub_packets_total{verdict="slow_path"})`).
+counted unless it has IPv4 options. Watch
+`packetyeeter_scrub_slow_path_limited_total`; in `-dry-run` over-limit packets
+are passed and only counted. Size the cap above the normal slow-path rate (`rate(packetyeeter_scrub_packets_total{verdict="slow_path"})`).
 
 Rollout: start with `-dry-run` (drops are logged as incidents and forwarded),
 compare `packetyeeter_kernel_incidents_total` with expected attack traffic,

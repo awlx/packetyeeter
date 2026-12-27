@@ -390,7 +390,7 @@ time:
   of a port other than the inside port), `vlan`, `malformed` (monitor mode
   only), `not_fwded` (the kernel will not forward it: forwarding is disabled on
   the outside port, or the destination is a local address not yet synced),
-  `ip_options` (IPv4 header with options). A
+  `ip_options` (IPv4 header with options, also in VLAN-tagged frames). A
   steady `no_neigh` or `egress_other` rate means traffic is not being forwarded
   in XDP; a steady `not_fwded` rate means transit traffic is being blackholed,
   usually because IPv6 forwarding is off. Packets are counted here even when

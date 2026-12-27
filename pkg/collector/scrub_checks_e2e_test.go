@@ -187,6 +187,9 @@ func TestScrubChecksIPv4HeaderLength(t *testing.T) {
 			{"no options", vIPv4(6, vClean4, vDst4, ack), false, 0},
 			{"options", options, false, 1},
 			{"options, udp", withIPv4Options(vIPv4(17, vClean4, vDst4, vUDP()), 4), false, 1},
+			// Other tagged traffic is exempt from the slow-path limit.
+			{"options, tagged", withVLAN(options), false, 1},
+			{"no options, tagged", withVLAN(vIPv4(6, vClean4, vDst4, ack)), false, 0},
 			// Still filtered before the kernel sees it.
 			{"options, bad flags", synFin, true, 0},
 		} {

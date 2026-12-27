@@ -56,13 +56,33 @@ by fragmenting it, or by marking it as a fragment:
 - IPv4: TCP split so that the first fragment ends inside the 20-byte TCP header
   passed port and flag rules, the bad-flags check and SYN cookies.
 
-**Stricter by default.** These are now dropped as incident `malformed`,
-whatever `-udp-frag-mode` says: TCP fragments that split the TCP header (IPv4
-and IPv6), IPv6 first fragments without the complete header chain (RFC 7112),
-and IPv6 packets with two Fragment headers. ICMPv6 fragments now count against
-the ICMP limit, as IPv4 ones already did. Ordinary fragmented traffic is not
-affected. See [Fragments](docs/operations.md#fragments) for checking a node in
-`-dry-run` first.
+**Stricter by default.** These are now dropped, whatever `-udp-frag-mode` says:
+
+- TCP fragments that split the TCP header (IPv4 and IPv6);
+- IPv6 first fragments that end inside their extension headers or before the
+  end of the TCP or UDP header. For other protocols the upper-layer header is
+  not checked;
+- IPv6 packets with two Fragment headers.
+
+They are logged as incident `malformed`. With `-udp-frag-mode drop`, a later
+IPv6 fragment that starts inside the TCP header is logged as `udp_frag`, like
+every other IPv6 fragment that mode drops.
+
+ICMPv6 fragments now count against the ICMP limit, as IPv4 ones already did.
+Ordinary fragmented traffic is not affected. See
+[Fragments](docs/operations.md#fragments) for checking a node in `-dry-run`
+first.
+
+## 2026-12-26 - Collector refuses to start when a safety setting fails
+
+- If `-dry-run`, `-allowlist` or `-policy` cannot be written to the kernel
+  completely, the collector now exits with an error before attaching XDP/TC.
+  It used to log a warning and enforce anyway, for example with part of the
+  allowlist missing.
+- **Before upgrading, check that `-allowlist` and `-policy` each have at most
+  1024 IPv4 and 1024 IPv6 CIDRs.** A collector over that limit started before
+  and will not start now. See
+  [docs/troubleshooting.md](docs/troubleshooting.md#failed-to-apply--dry-run--allowlist-or--policy).
 
 ## 2026-12-19 - Go 1.27.5 and module refresh
 
