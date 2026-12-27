@@ -184,6 +184,9 @@ set up access before you upgrade:
 4. With `-rule-state-dir`, saved rules are restored whoever pushed them. Look
    for scopes you don't know with `yeetctl rules list`, and remove their rules
    with `yeetctl rules remove`.
+5. Saved filter settings are restored too. Check the overrides with
+   `yeetctl settings get`, above all `allowlist` and `policy`, and remove the
+   ones you don't want with `yeetctl settings update -clear <setting>,...`.
 
 If you cannot do this yet, remove `-enable-rule-api` to run without pushed
 rules, or stay on the old version.
