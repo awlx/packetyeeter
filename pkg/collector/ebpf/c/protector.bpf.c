@@ -1554,16 +1554,17 @@ static __always_inline void ip_decrease_ttl(struct iphdr *ip) {
 
 static __always_inline int scrub_forward_v4(struct xdp_md *ctx, struct ethhdr *eth, struct iphdr *ip,
                                             int tagged, int is_monitor, struct scrub_hs *hs) {
+    // Options such as source routing or router alert need the kernel, which
+    // applies its own policy (accept_source_route) to them. Before the VLAN
+    // check, which is exempt from the slow-path limit.
+    if (ip->ihl > 5)
+        return scrub_slow_path(ctx, SCRUB_SLOW_IP_OPTIONS, SCRUB_FAMILY_V4, is_monitor);
     // Forwarding a tagged frame would carry the outside VLAN onto the inside;
     // the kernel's VLAN sub-interfaces handle it correctly.
     if (tagged)
         return scrub_slow_path(ctx, SCRUB_SLOW_VLAN, SCRUB_FAMILY_V4, is_monitor);
     if (ip->ttl <= 1)
         return scrub_slow_path(ctx, SCRUB_SLOW_TTL, SCRUB_FAMILY_V4, is_monitor);
-    // Options such as source routing or router alert need the kernel, which
-    // applies its own policy (accept_source_route) to them.
-    if (ip->ihl > 5)
-        return scrub_slow_path(ctx, SCRUB_SLOW_IP_OPTIONS, SCRUB_FAMILY_V4, is_monitor);
 
     struct bpf_fib_lookup fib = {};
     fib.family = AF_INET;

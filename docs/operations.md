@@ -499,9 +499,9 @@ hits its share sooner. The tradeoff: while the cap is reached, legitimate
 slow-path packets are dropped too, which delays neighbour resolution for new
 destinations and suppresses ICMP errors (time exceeded, packet too big) until
 the next second. VLAN-tagged traffic, which always takes the slow path, is not
-counted. Watch `packetyeeter_scrub_slow_path_limited_total`; in `-dry-run`
-over-limit packets are passed and only counted. Size the cap above the normal
-slow-path rate (`rate(packetyeeter_scrub_packets_total{verdict="slow_path"})`).
+counted unless it has IPv4 options. Watch
+`packetyeeter_scrub_slow_path_limited_total`; in `-dry-run` over-limit packets
+are passed and only counted. Size the cap above the normal slow-path rate (`rate(packetyeeter_scrub_packets_total{verdict="slow_path"})`).
 
 Rollout: start with `-dry-run` (drops are logged as incidents and forwarded),
 compare `packetyeeter_kernel_incidents_total` with expected attack traffic,
