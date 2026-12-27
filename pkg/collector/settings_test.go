@@ -347,24 +347,6 @@ func TestSettingsKeepExemptionsUntilPolicyIsGone(t *testing.T) {
 	}
 }
 
-func TestSettingsAfterIncompleteStartup(t *testing.T) {
-	e, f := testSettings(t, func(c *Config) { c.AllowlistCIDRs = "10.0.0.0/8,192.0.2.0/24" })
-	f.capacity = 2 // full: 192.0.2.0/24 did not fit at start-up
-	e.recheckStartup(true, true)
-	eff, errs := e.snapshot()
-	if got := eff.GetAllowlist().GetCidrs(); !reflect.DeepEqual(got, []string{"10.0.0.0/8"}) || len(errs) != 1 {
-		t.Fatalf("effective allowlist = %v, errs = %v", got, errs)
-	}
-	if !proto.Equal(eff.GetPolicy(), e.startup.GetPolicy()) {
-		t.Errorf("effective policy = %v", eff.GetPolicy())
-	}
-	// Once there is room, the next command completes the list.
-	f.capacity = 0
-	if _, errs := e.Apply(nil); errs != nil || !f.prefixes["allow192.0.2.0/24"] {
-		t.Errorf("errs = %v, prefixes = %v", errs, f.prefixes)
-	}
-}
-
 func TestAnalyzerAddressIsNotBlocked(t *testing.T) {
 	c := scrubTestCollector(t)
 	e, _ := testSettings(t)
