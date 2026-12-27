@@ -14,7 +14,6 @@ import (
 
 	apiv1 "PacketYeeter/api/proto/v1"
 	"PacketYeeter/pkg/metrics"
-	"PacketYeeter/pkg/scrubrules"
 
 	"github.com/sirupsen/logrus"
 	"google.golang.org/protobuf/encoding/protojson"
@@ -194,7 +193,7 @@ func (p *ruleStatePersister) load(store *ruleStore, now time.Time) (restored int
 			if !now.Before(r.GetExpiresAt().AsTime()) {
 				continue
 			}
-			if _, err := scrubrules.Parse(&r, now); err != nil {
+			if err := checkRule(&r, now); err != nil {
 				log.WithError(err).WithField("rule", id).Error("Skipping invalid persisted rule")
 				continue
 			}

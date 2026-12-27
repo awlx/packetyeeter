@@ -274,6 +274,18 @@ func (a *Analyzer) receivesRules(cs *collectorStream) bool {
 	return cs.isScrub() && (cs.certTrusted || len(a.Config.ScrubClientNames) == 0)
 }
 
+// checkRule validates one rule, pushed or restored.
+func checkRule(r *apiv1.Rule, now time.Time) error {
+	parsed, err := scrubrules.Parse(r, now)
+	if err != nil {
+		return err
+	}
+	if parsed.Dst.Addr().Is4In6() {
+		return fmt.Errorf("rule %q: dst_prefix %s is an IPv4-mapped IPv6 prefix, which matches no traffic; use the IPv4 form", r.GetId(), r.GetDstPrefix())
+	}
+	return nil
+}
+
 // wireRules validates rules pushed for scope and returns copies keyed by
 // their wire id. Errors are gRPC status errors.
 func wireRules(scope string, rules []*apiv1.Rule, now time.Time) (map[string]*apiv1.Rule, error) {
@@ -282,12 +294,8 @@ func wireRules(scope string, rules []*apiv1.Rule, now time.Time) (map[string]*ap
 	}
 	wire := make(map[string]*apiv1.Rule, len(rules))
 	for _, r := range rules {
-		parsed, err := scrubrules.Parse(r, now)
-		if err != nil {
+		if err := checkRule(r, now); err != nil {
 			return nil, status.Error(codes.InvalidArgument, err.Error())
-		}
-		if parsed.Dst.Addr().Is4In6() {
-			return nil, status.Errorf(codes.InvalidArgument, "rule %q: dst_prefix %s is an IPv4-mapped IPv6 prefix, which matches no traffic; use the IPv4 form", r.GetId(), r.GetDstPrefix())
 		}
 		w := proto.Clone(r).(*apiv1.Rule)
 		w.Id = scope + ruleScopeSep + r.GetId()
