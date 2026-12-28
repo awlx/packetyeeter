@@ -181,10 +181,9 @@ func (s *ruleStore) desired(now time.Time, enforcing bool) map[string]*apiv1.Rul
 }
 
 // PushRules replaces one scope's rules and sends the resulting changes to
-// every scrub collector. It is off unless enabled because the analyzer's
-// gRPC listener is unauthenticated without mTLS, and rules can drop traffic.
+// every scrub collector.
 func (a *Analyzer) PushRules(ctx context.Context, rs *apiv1.RuleSet) (*apiv1.PushRulesAck, error) {
-	if err := a.checkRuleAPI(); err != nil {
+	if err := a.checkRuleAccess(); err != nil {
 		return nil, err
 	}
 	scope, now := rs.GetScope(), time.Now()
@@ -243,27 +242,16 @@ func (a *Analyzer) UpdateRules(ctx context.Context, req *apiv1.UpdateRulesReques
 	return &apiv1.UpdateRulesResponse{Collectors: n, SaveError: saveError}, nil
 }
 
-func (a *Analyzer) checkRuleAPI() error {
+// checkRuleAccess guards every RPC that reads or changes rules or filter
+// settings. They are off unless enabled, and then need named clients, because
+// the gRPC listener is unauthenticated without mTLS and rules can drop traffic.
+// New rejects a config without them; the interceptor for ControlMethods checks
+// the caller's name.
+func (a *Analyzer) checkRuleAccess() error {
 	if !a.Config.EnableRuleAPI {
 		return status.Error(codes.PermissionDenied, "rule API disabled; start the analyzer with -enable-rule-api")
 	}
-	return nil
-}
-
-// restrictedAccess reports whether only clients the operator named may call
-// the RPCs of checkRuleAccess, or the operator gave that up.
-func (a *Analyzer) restrictedAccess() bool {
-	return len(a.Config.ControlClientNames) > 0 || a.Config.InsecureRuleAPI
-}
-
-// checkRuleAccess guards the RPCs that read rules back or change filters
-// without an expiry. PushRules only needs checkRuleAPI, so that controllers
-// in use before these RPCs keep working.
-func (a *Analyzer) checkRuleAccess() error {
-	if err := a.checkRuleAPI(); err != nil {
-		return err
-	}
-	if !a.restrictedAccess() {
+	if len(a.Config.ControlClientNames) == 0 && !a.Config.InsecureRuleAPI {
 		return status.Error(codes.PermissionDenied, "this call needs an analyzer with mTLS (-tls-client-ca) and -control-client-names (or, in a lab, -insecure-rule-api)")
 	}
 	return nil
@@ -271,11 +259,9 @@ func (a *Analyzer) checkRuleAccess() error {
 
 func (a *Analyzer) logRuleAPIAccess() {
 	if len(a.Config.ControlClientNames) == 0 {
-		if a.Config.InsecureRuleAPI {
-			logrus.Warn("-insecure-rule-api: any client that can connect may read and change all rules and scrub filter settings")
-		} else {
-			logrus.Warn("PushRules is open to any client that can connect, and the other rule and settings calls are refused; set -tls-client-ca and -control-client-names")
-		}
+		logrus.Warn("-insecure-rule-api: any client that can connect may read and change all rules and scrub filter settings")
+	} else if a.Config.InsecureRuleAPI {
+		logrus.Warn("-insecure-rule-api has no effect with -control-client-names; remove it, or the calls are open to everyone once the names are gone")
 	}
 	if len(a.Config.ScrubClientNames) == 0 {
 		logrus.Warn("Rules and filter settings are sent to any client that announces itself as a scrub collector; restrict them with -scrub-client-names")
@@ -288,6 +274,18 @@ func (a *Analyzer) receivesRules(cs *collectorStream) bool {
 	return cs.isScrub() && (cs.certTrusted || len(a.Config.ScrubClientNames) == 0)
 }
 
+// checkRule validates one rule, pushed or restored.
+func checkRule(r *apiv1.Rule, now time.Time) error {
+	parsed, err := scrubrules.Parse(r, now)
+	if err != nil {
+		return err
+	}
+	if parsed.Dst.Addr().Is4In6() {
+		return fmt.Errorf("rule %q: dst_prefix %s is an IPv4-mapped IPv6 prefix, which matches no traffic; use the IPv4 form", r.GetId(), r.GetDstPrefix())
+	}
+	return nil
+}
+
 // wireRules validates rules pushed for scope and returns copies keyed by
 // their wire id. Errors are gRPC status errors.
 func wireRules(scope string, rules []*apiv1.Rule, now time.Time) (map[string]*apiv1.Rule, error) {
@@ -296,12 +294,8 @@ func wireRules(scope string, rules []*apiv1.Rule, now time.Time) (map[string]*ap
 	}
 	wire := make(map[string]*apiv1.Rule, len(rules))
 	for _, r := range rules {
-		parsed, err := scrubrules.Parse(r, now)
-		if err != nil {
+		if err := checkRule(r, now); err != nil {
 			return nil, status.Error(codes.InvalidArgument, err.Error())
-		}
-		if parsed.Dst.Addr().Is4In6() {
-			return nil, status.Errorf(codes.InvalidArgument, "rule %q: dst_prefix %s is an IPv4-mapped IPv6 prefix, which matches no traffic; use the IPv4 form", r.GetId(), r.GetDstPrefix())
 		}
 		w := proto.Clone(r).(*apiv1.Rule)
 		w.Id = scope + ruleScopeSep + r.GetId()
@@ -325,11 +319,7 @@ func (a *Analyzer) rulesChanged(ctx context.Context, fields logrus.Fields, msg s
 // change rather than per collector or resync since the stream reports
 // decisions, and sends them to every scrub collector.
 func (a *Analyzer) distribute(ctx context.Context, fields logrus.Fields, msg string) uint32 {
-	cmd := a.ruleSetCommand()
-	if !a.restrictedAccess() {
-		cmd.Settings = nil // GetScrubSettings would refuse them too
-	}
-	a.publishCommand(cmd)
+	a.publishCommand(a.ruleSetCommand())
 	n := a.syncScrubCollectors(ctx)
 	logrus.WithFields(fields).WithFields(logrus.Fields{
 		"collectors": n,

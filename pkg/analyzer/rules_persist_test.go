@@ -89,13 +89,15 @@ func TestClearedScopeIsRemovedFromRuleState(t *testing.T) {
 	assertIDs(t, "restored", desiredIDs(b), []string{"b/x"})
 }
 
-func TestRuleStateSkipsExpiredAndForeignRules(t *testing.T) {
+func TestRuleStateSkipsRulesThatCannotBePushed(t *testing.T) {
 	dir := t.TempDir()
 	expired := wireRule("a", "old")
 	expired.ExpiresAt = timestamppb.New(time.Now().Add(-time.Minute))
 	foreign := wireRule("b", "sneaky") // stored under scope a
+	mapped := wireRule("a", "mapped")  // matches nothing; pushes refuse it too
+	mapped.DstPrefix = "::ffff:198.51.100.0/120"
 	writeRuleState(t, dir, map[string][]*apiv1.Rule{
-		"a":       {wireRule("a", "keep"), expired, foreign},
+		"a":       {wireRule("a", "keep"), expired, foreign, mapped},
 		"bad/one": {wireRule("bad/one", "z")},
 	})
 
