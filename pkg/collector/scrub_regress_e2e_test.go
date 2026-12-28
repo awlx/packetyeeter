@@ -68,7 +68,7 @@ func (e regressEnv) load(t *testing.T, cookies bool) *pyebpf.Loader {
 		Fingerprints: true, SynCookies: cookies,
 	}
 	// By name, because the base commit may not have the fields.
-	if os.Getenv("YEET_REGRESS_DEFAULTS") != "" {
+	if os.Getenv("YEET_REGRESS_SAMPLING") != "" {
 		for name, v := range map[string]any{"HandshakeMinSYNs": uint32(24), "HandshakeMaxAge": 4 * time.Second, "FingerprintDropSample": uint32(16)} {
 			if f := reflect.ValueOf(&cfg).Elem().FieldByName(name); f.IsValid() {
 				f.Set(reflect.ValueOf(v))

@@ -80,9 +80,10 @@ BLOCK_DURATION=300s
 # for slow sources. See docs/operations.md#sampling.
 # EXTRA_ARGS=-mode scrub -inside-if eth1 -scrub-handshake-sample 8 -fingerprint-sample 16
 #
-# Scrub mode, what is sampled by default: handshakes of sources sending at most
-# 24 SYNs per second, and fingerprints of dropped packets. To record everything:
-# EXTRA_ARGS=-mode scrub -inside-if eth1 -scrub-handshake-min-syns 0 -fingerprint-drop-sample 1
+# Scrub mode, cheaper SYN and rule-drop floods: sources sending at most 24 SYNs
+# per second are hardly tracked, so slow attackers are blocked later or not at
+# all. See docs/operations.md#sampling.
+# EXTRA_ARGS=-mode scrub -inside-if eth1 -scrub-handshake-min-syns 24 -fingerprint-drop-sample 16
 #
 # Scrub mode, route cache: reuse a destination's route for up to 67 ms instead
 # of looking it up for every packet. Not for nodes with source-based routing or

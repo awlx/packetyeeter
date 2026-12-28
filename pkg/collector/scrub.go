@@ -29,11 +29,6 @@ const (
 	DefaultScrubSlowPathPPS    = 100000
 	DefaultSynCookieSynPPS     = 10000
 	DefaultSynCookieTTL        = 10 * time.Minute
-	// Below the 40 per second that the analyzer's default -ddos-min-incomplete
-	// stands for, and above what one of the gate's 1M slots gets from a flood
-	// of 20M SYNs per second from random sources.
-	DefaultScrubHandshakeMinSYNs = 24
-	DefaultFingerprintDropSample = 16
 )
 
 func (c *Collector) synCookiesEnabled() bool {
@@ -98,10 +93,10 @@ func validateModeConfig(cfg Config) (warnings []string, err error) {
 		if cfg.FingerprintSample > 1 {
 			warnings = append(warnings, "-fingerprint-sample has no effect in host mode")
 		}
-		if cfg.FingerprintDropSample > 1 && cfg.FingerprintDropSample != DefaultFingerprintDropSample {
+		if cfg.FingerprintDropSample > 1 {
 			warnings = append(warnings, "-fingerprint-drop-sample has no effect in host mode")
 		}
-		if cfg.ScrubHandshakeMinSYNs != 0 && cfg.ScrubHandshakeMinSYNs != DefaultScrubHandshakeMinSYNs {
+		if cfg.ScrubHandshakeMinSYNs != 0 {
 			warnings = append(warnings, "-scrub-handshake-min-syns has no effect in host mode")
 		}
 		if cfg.ScrubRouteCache {

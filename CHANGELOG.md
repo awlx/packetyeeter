@@ -1,34 +1,32 @@
 # PacketYeeter Changelog
 
-## 2026-12-28 - Less recording work under floods in scrub mode
+## 2026-12-28 - Faster single-address rules, optional lighter flood recording in scrub mode
 
 Program time of `xdp_scrub` per packet, IPv4, 4 vCPU cloud VM (Xeon, 2.3 GHz)
-without a NIC, best of 3 runs of `TestScrubRegressSpeed` with the collector's
-default settings. Floods from random sources run on 4 cores, the rest on 1:
+without a NIC, best of 6 runs of `TestScrubRegressSpeed`. Floods from random
+sources run on 4 cores, the rest on 1:
 
-| Traffic | before | after |
-| --- | --- | --- |
-| SYN flood, random sources | 868 ns | 336 ns |
-| Flood dropped by a rule | 180 ns | 50 ns |
-| Clean UDP, 4096 destinations with a rule each | 510 ns | 280 ns |
-| UDP flood, random sources | 409 ns | 384 ns |
-| Clean UDP / TCP | 140 / 140 ns | 120 / 130 ns |
+| Traffic | Flags | before | after |
+| --- | --- | --- | --- |
+| Clean UDP, 4096 destinations with a rule each | defaults | 570 ns | 330 ns |
+| SYN flood, random sources | `-scrub-handshake-min-syns 24` | 689 ns | 415 ns |
+| Flood dropped by a rule | `-fingerprint-drop-sample 16` | 171 ns | 60 ns |
 
-Differences of up to about 30 ns are noise.
+"Before" is the previous version, which has neither flag. Other traffic, and
+floods without the flags, cost the same within noise (about 40 ns, more for SYN
+floods: in other runs they went from 868 to 336 ns and from 821 to 379 ns).
 
-- Sources that send at most 24 SYNs per second no longer enter the handshake
-  maps, except for one in 16 of their handshakes. Busier sources are reported as
-  before. Quiet ones that leave handshakes open lose reputation up to 16 times
-  slower, so they are blocked later or not at all, and totals over many of them
-  are lower. **If you rely on blocking such sources, or run the analyzer with `-ddos-min-incomplete` below 240,
-  lower `-scrub-handshake-min-syns` as well, or set it to `0` for the old
-  behaviour.**
-- Fingerprints count one in 16 dropped packets and scale the counts up. Forwarded
-  packets are still all counted. `-fingerprint-drop-sample 1` counts all drops.
 - Rules for single addresses (/32 and /128) are looked up in a hash table, and
   the prefix trie only for destinations without one. Matching is unchanged.
-- `make scrub-regress` also compares verdicts with the default sampling, and
-  measures 4096 rules for single addresses. See
+- New `-scrub-handshake-min-syns`, off by default: sources that send at most this
+  many SYNs per second no longer enter the handshake maps, except for one in 16
+  of their handshakes. Such sources lose reputation up to 16 times slower, so
+  they are blocked later or not at all, and totals over many of them are lower.
+- New `-fingerprint-drop-sample`, off by default: fingerprints count one in this
+  many dropped packets and scale the counts up. Forwarded packets are still all
+  counted.
+- `make scrub-regress` also compares verdicts and speed with these two flags,
+  and measures 4096 rules for single addresses. See
   [docs/operations.md](docs/operations.md#sampling).
 
 ## 2026-12-26 - Cheaper UDP/ICMP limiter and optional route cache in scrub mode

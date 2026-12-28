@@ -492,8 +492,7 @@ against the server's sequence number, so a sender that follows each SYN with a
 blind ACK avoids these signals; the per-source rate limits and blocks still
 apply. Signals reach the analyzer after
 `-handshake-timeout` (default `3s`) and use the same `-ddos-min-incomplete`
-threshold as host mode. For sources sending few SYNs only one handshake in 16 is
-tracked; see [sampling](#sampling). Handshake RTT (JA4L) needs the SYN-ACK and is not
+threshold as host mode. Handshake RTT (JA4L) needs the SYN-ACK and is not
 available in scrub mode.
 
 Scrub nodes keep these entries in `scrub_handshakes(_v6)` (`bpftool`
@@ -821,50 +820,48 @@ only when `-listen-addr` is reachable from trusted networks alone.
 ### Sampling
 
 Under a flood from random sources, most of the time `xdp_scrub` spends goes
-into recording packets it will never see a second one of. These flags record
-only a part of them. None changes what the node itself drops.
+into recording packets it will never see a second one of. These flags, all
+off by default, record only a part of them. None changes what the node itself
+drops, but all of them give the analyzer less to detect attackers with.
 
-On by default:
-
-- `-scrub-handshake-min-syns N` (default 24, up to 1000, `0` = off) treats
-  sources that send at most N SYNs per second as quiet and tracks only one in 16
-  of their handshakes. The reports for them are not scaled up. A source that
-  leaves that few handshakes open therefore loses reputation up to 16 times
-  slower and is blocked later or not at all, and per-ASN totals and campaign
-  detection see less of an attack from many such sources. Above N a source is tracked in full for as
-  long as it stays above; only the first N SYNs of a burst are mostly missed.
-  Sources count in the fixed table of the
-  [rate limiter](#scrub-mode), with 1M slots, so sources that share a slot are
-  tracked sooner, and a flood of more than about 20M SYNs per second is tracked
-  almost completely again. Keep N below a tenth of the analyzer's
+- `-scrub-handshake-min-syns N` (up to 1000, default `0` = off) treats sources
+  that send at most N SYNs per second as quiet and tracks only one in 16 of
+  their handshakes. The reports for them are not scaled up. A source that leaves
+  that few handshakes open therefore loses reputation up to 16 times slower and
+  is blocked later or not at all, and per-ASN totals and campaign detection see
+  less of an attack from many such sources. In return a SYN flood from random
+  sources took 40 to 60% less program time in tests. Start with 24 if you need
+  that. Above N a source is tracked in full for as long as it stays above; only
+  the first N SYNs of a burst are mostly missed. Sources count in the fixed
+  table of the [rate limiter](#scrub-mode), with 1M slots, so sources that share
+  a slot are tracked sooner, and a flood of more than about 20M SYNs per second
+  is tracked almost completely again. Keep N below a tenth of the analyzer's
   `-ddos-min-incomplete` (400 per 10 s by default, so 40), or attackers just
   above that threshold go unreported.
-- `-fingerprint-drop-sample N` (default 16) counts one in N dropped packets in
-  the fingerprints, picked at random, and scales the counts up. Forwarded
-  packets are still all counted. `1` counts all drops, as before. When
-  `-fingerprint-sample` is higher, it applies to dropped packets too.
-
-Off by default (`1`):
-
-- `-scrub-handshake-sample N` tracks one in N TCP handshakes, picked by a keyed
-  hash of addresses and ports, so a SYN and its ACK always agree. The reported
-  counts are multiplied by N once a source has at least 4 sampled handshakes
-  expiring in one `-poll-interval` (default `1s`); fewer are reported as they
-  are, so that one lost ACK does not read as N. Sources leaving fewer than
-  about 4N handshakes open per second are therefore under-reported. The
-  analyzer's default `-ddos-min-incomplete 400` (per 10 s) means 40 per second,
-  which N = 8 still sees; a higher N is cheaper but misses the slower sources
-  above that threshold.
-  Combined with `-scrub-handshake-min-syns`, that limit still means SYNs
-  sent, not SYNs sampled.
-- `-fingerprint-sample N` counts one in N packets, picked at random.
+- `-fingerprint-drop-sample N` (default `1` = off) counts one in N dropped
+  packets in the fingerprints, picked at random, and scales the counts up.
+  Forwarded packets are still all counted. When `-fingerprint-sample` is higher,
+  it applies to dropped packets too. Try 16 against floods that rules drop.
+- `-scrub-handshake-sample N` (default `1` = off) tracks one in N TCP
+  handshakes, picked by a keyed hash of addresses and ports, so a SYN and its
+  ACK always agree. The reported counts are multiplied by N once a source has at
+  least 4 sampled handshakes expiring in one `-poll-interval` (default `1s`);
+  fewer are reported as they are, so that one lost ACK does not read as N.
+  Sources leaving fewer than about 4N handshakes open per second are therefore
+  under-reported. The analyzer's default `-ddos-min-incomplete 400` (per 10 s)
+  means 40 per second, which N = 8 still sees; a higher N is cheaper but misses
+  the slower sources above that threshold. Combined with
+  `-scrub-handshake-min-syns`, that limit still means SYNs sent, not SYNs
+  sampled.
+- `-fingerprint-sample N` (default `1` = off) counts one in N packets, picked at
+  random.
 
 Sampling rates are powers of two up to 1024. In sampled fingerprints, buckets of
 a few packets disappear or show up as N; totals and busy buckets stay close
 (about 1% off at 10,000 sampled packets).
 
-Start with `-dry-run` and 8, and compare the incomplete-handshake signals and
-fingerprints with an unsampled node before raising it.
+Start with `-dry-run` and the values above, and compare the incomplete-handshake
+signals and fingerprints with an unsampled node before raising them.
 
 ### Route cache
 
@@ -914,8 +911,7 @@ skipped while the analyzer is disconnected. `-fingerprint-interval 0` turns
 fingerprinting off, including the per-packet work in XDP. Both flags only
 apply in scrub mode.
 
-Cost: one hash lookup per counted packet (an insert for a new bucket). By
-default one in 16 dropped packets and all others are counted; see
+Cost: one hash lookup per packet (an insert for a new bucket), less with
 [sampling](#sampling). The two maps
 hold 65,536 buckets each and preallocate their per-CPU counters, about 2 MiB
 per CPU in total (nothing with `-fingerprint-interval 0`).
