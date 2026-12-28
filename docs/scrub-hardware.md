@@ -165,10 +165,23 @@ ranges.
 In c2, each random-source SYN costs about 550 ns, against about 140 ns for a
 SYN of a known 4-tuple. The extra ~400 ns is the insert into the full,
 evicting LRU. With 3 CPUs inserting into the same map it rises to well over
-1 µs per packet. This is the most expensive traffic `xdp_scrub` handles, and
-`-scrub-handshake-sample` avoids most of it. Spoofed-source UDP or ICMP floods
+1 µs per packet. This was the most expensive traffic `xdp_scrub` handles;
+`-scrub-handshake-min-syns` (on by default, newer than these measurements) and
+`-scrub-handshake-sample` avoid most of it. Spoofed-source UDP or ICMP floods
 stay out of `udp_rates`/`icmp_rates`, because a source must first send a
 noticeable rate.
+
+The default sampling and the host table for rules came later. Measured on a
+4 vCPU cloud VM (Xeon, 2.3 GHz) with `scripts/scrub_regress.sh` (IPv4), and put
+into the [formula](#formula) with mlx5's `t_drv_rx` = 40 ns and `t_drv_tx` =
+80 ns, unscaled, they predict:
+
+| Traffic, 64-byte frames | `xdp_scrub` before | after | Mpps per core before | after |
+| --- | --- | --- | --- | --- |
+| Random-source SYN flood, forwarded | 868 ns | 336 ns | 1.0 | 2.2 |
+| Flood dropped by a rule | 180 ns | 50 ns | 4.5 | 11 |
+| Clean UDP, 4096 destinations with a rule each | 510 ns | 280 ns | 1.6 | 2.5 |
+| Clean UDP, no rules | 140 ns | 120 ns (within noise) | 3.8 | 4.2 |
 
 Verifier size of `xdp_scrub` (`progstats`): 6080 translated instructions, 271k instructions
 verified (6155 and 272k before the redirect change below). Instruction counts

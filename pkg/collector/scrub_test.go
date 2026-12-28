@@ -87,8 +87,16 @@ func TestValidateModeConfig(t *testing.T) {
 		"fingerprint sample 12":   {func(c *Config) { c.FingerprintSample = 12 }, false, 0},
 		"host with sample of 1":   {func(c *Config) { host(c); c.ScrubHandshakeSample = 1; c.FingerprintSample = 1 }, true, 0},
 		"host with sampling":      {func(c *Config) { host(c); c.ScrubHandshakeSample = 8; c.FingerprintSample = 8 }, true, 2},
-		"route cache":             {func(c *Config) { c.ScrubRouteCache = true }, true, 0},
-		"host with route cache":   {func(c *Config) { host(c); c.ScrubRouteCache = true }, true, 1},
+		"drop sample 12":          {func(c *Config) { c.FingerprintDropSample = 12 }, false, 0},
+		"min syns":                {func(c *Config) { c.ScrubHandshakeMinSYNs = 1000; c.FingerprintDropSample = 16 }, true, 0},
+		"min syns over 1000":      {func(c *Config) { c.ScrubHandshakeMinSYNs = 1001 }, false, 0},
+		"host with sampling defaults": {func(c *Config) {
+			host(c)
+			c.ScrubHandshakeMinSYNs, c.FingerprintDropSample = DefaultScrubHandshakeMinSYNs, DefaultFingerprintDropSample
+		}, true, 0},
+		"host with own gate":    {func(c *Config) { host(c); c.ScrubHandshakeMinSYNs, c.FingerprintDropSample = 20, 32 }, true, 2},
+		"route cache":           {func(c *Config) { c.ScrubRouteCache = true }, true, 0},
+		"host with route cache": {func(c *Config) { host(c); c.ScrubRouteCache = true }, true, 1},
 	} {
 		cfg := scrub
 		tc.mutate(&cfg)

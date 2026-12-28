@@ -262,7 +262,8 @@ exec 3<>"$CMD_FIFO"
 ip netns exec "$NS_SCR" "$SINK_BIN" 127.0.0.1:59999 "$CMD_FIFO" >"$SINK_LOG" 2>&1 &
 SINK_PID=$!
 sleep 0.5
-start_collector -analyzer-addr 127.0.0.1:59999 -handshake-timeout 1s
+# The checks below follow single handshakes, which the default would sample.
+start_collector -analyzer-addr 127.0.0.1:59999 -handshake-timeout 1s -scrub-handshake-min-syns 0
 # Kernel map names stop at 15 characters, so both families share this name.
 hs_flags=$(for id in $(scrub_map_id scrub_handshake); do
   bpftool -j map show id "$id" | python3 -c 'import json, sys; print(json.load(sys.stdin)["flags"])'
@@ -484,7 +485,7 @@ fp_seen() {
     } END { exit !found }' "$SINK_LOG"
 }
 wait_fp() { for _ in $(seq 60); do fp_seen "$@" && return 0; sleep 0.1; done; return 1; }
-start_fp_collector -fingerprint-interval 2s
+start_fp_collector -fingerprint-interval 2s -fingerprint-drop-sample 1
 # NTP-like reflection traffic: source port 123, 468-byte payload.
 udp_send "$SRC4" 123 "$DST4" 5410 20 200 468 >/dev/null
 udp_send "$SRC6" 123 "$DST6" 5410 20 200 468 >/dev/null

@@ -4,9 +4,11 @@
 #             out as the same frame;
 #   speed     no traffic scenario may get slower by more than MAX_PCT percent
 #             plus MAX_NS nanoseconds per packet.
-# The verdicts are compared a second time with -scrub-route-cache. It also runs
-# TestScrubHandshakeSample and TestScrubRouteCache, which need the same network
-# setup.
+# The verdicts are compared again with -scrub-route-cache, and with the
+# collector's default sampling, which changes what is recorded but must not
+# change a verdict. The speed is measured with the default sampling. It also runs
+# TestScrubHandshakeSample, TestScrubHandshakeGate and TestScrubRouteCache, which
+# need the same network setup.
 # Both sides run through BPF_PROG_TEST_RUN, so no traffic generator is needed
 # and nothing outside a private network namespace is touched. The speed numbers
 # compare two builds on one machine; they are not capacity figures.
@@ -105,8 +107,10 @@ compare_traces() { # LABEL
 
 status=0
 if [[ $WHAT != speed ]]; then
-  log "checking handshake sampling and the route cache"
+  log "checking handshake sampling, the handshake gate and the route cache"
   run new TestScrubHandshakeSample
+  grep -E '^ *--- ' "$WORK/new.log"
+  run new TestScrubHandshakeGate
   grep -E '^ *--- ' "$WORK/new.log"
   run new TestScrubRouteCache
   grep -E '^ *--- ' "$WORK/new.log"
@@ -117,14 +121,19 @@ if [[ $WHAT != speed ]]; then
   rm "$WORK/new.trace"
   run new TestScrubRegressTrace YEET_REGRESS_ROUTE_CACHE=1
   compare_traces "verdicts with the route cache"
+  rm "$WORK/new.trace"
+  run new TestScrubRegressTrace YEET_REGRESS_DEFAULTS=1
+  # Entries of the handshake maps and fingerprint totals differ on purpose.
+  sed -i -E '/ (entries of map|fingerprints) /d' "$WORK/base.trace" "$WORK/new.trace"
+  compare_traces "verdicts with default sampling"
 fi
 
 if [[ $WHAT != verdicts ]]; then
   # Alternate the two sides so a slow phase of the machine hits both.
   for ((r = 1; r <= ROUNDS; r++)); do
     log "measuring speed, round $r of $ROUNDS"
-    run base TestScrubRegressSpeed
-    run new TestScrubRegressSpeed
+    run base TestScrubRegressSpeed YEET_REGRESS_DEFAULTS=1
+    run new TestScrubRegressSpeed YEET_REGRESS_DEFAULTS=1
   done
   awk -v pct="$MAX_PCT" -v slack="$MAX_NS" '
     { side = FILENAME ~ /base\.speed$/ ? "base" : "new"

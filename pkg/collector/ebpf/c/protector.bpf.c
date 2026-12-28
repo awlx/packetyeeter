@@ -471,14 +471,20 @@ static __always_inline int rate_gate_tracked(struct rate_gate_slot *slot, __u64 
     return mark && ((rate_gate_mark(now) - mark) & 0x7FFF) <= 1;
 }
 
-static __always_inline int rate_gate_admits(struct rate_gate_slot *slot, __u32 limit) {
-    __u32 quiet = limit >> 3;
-    if (quiet > RATE_GATE_MAX)
-        quiet = RATE_GATE_MAX;
+// Counts the packet and returns 0 until quiet packets were counted in this
+// window. The count stops there, so it never runs into the mark.
+static __always_inline int rate_gate_over(struct rate_gate_slot *slot, __u32 quiet) {
     if ((slot->state & 0xFFFF) >= quiet)
         return 1;
     __sync_fetch_and_add(&slot->state, 1);
     return 0;
+}
+
+static __always_inline int rate_gate_admits(struct rate_gate_slot *slot, __u32 limit) {
+    __u32 quiet = limit >> 3;
+    if (quiet > RATE_GATE_MAX)
+        quiet = RATE_GATE_MAX;
+    return rate_gate_over(slot, quiet);
 }
 
 // Check rate limit. Returns 1 if limit exceeded (block), 0 if OK.
@@ -1403,8 +1409,16 @@ int xdp_filter(struct xdp_md *ctx) {
 // Set by the loader: 2^n - 1 to sample one in 2^n, 0 (the default) for all.
 // Handshakes are picked by a seeded 4-tuple hash, so a SYN and its ACK agree
 // on every CPU and a sender cannot tell which of its tuples are tracked.
+// Fingerprints of dropped packets have a rate of their own.
 volatile const __u32 scrub_hs_sample_mask = 0;
 volatile const __u32 scrub_fp_sample_mask = 0;
+volatile const __u32 scrub_fp_drop_sample_mask = 0;
+
+// Set by the loader: up to how many (sampled) SYNs per rate_gate window a
+// source counts as quiet, 0 to treat none as quiet, and for how many windows
+// after its last busy one an ACK still looks for its handshake.
+volatile const __u32 scrub_hs_gate = 0;
+volatile const __u32 scrub_hs_gate_windows = 0;
 
 struct scrub_counter {
     __u64 packets;
@@ -1610,6 +1624,7 @@ static __always_inline int scrub_fib_slow_path(struct xdp_md *ctx, int rc, __u32
 
 struct scrub_hs {
     __u32 op;
+    __u32 gate;             // hash of the source, for its rate_gate slot; bit 0: SCRUB_HS_ALWAYS
     __u64 now;
     union {
         struct tcp_session_key v4;
@@ -1627,9 +1642,22 @@ static __always_inline __u32 scrub_hs_op(struct tcphdr *tcp) {
     return SCRUB_HS_NONE;
 }
 
-static __always_inline int scrub_hs_sampled(__u64 h, struct tcphdr *tcp) {
-    h = hash_mix(h, 1, ((__u32)tcp->source << 16) | tcp->dest);
-    return ((h >> 32) & scrub_hs_sample_mask) == 0;
+// One in SCRUB_HS_QUIET_SAMPLE handshakes is tracked however quiet its source
+// is, so that a flood from many sources sending little each still shows.
+#define SCRUB_HS_QUIET_SAMPLE 16
+#define SCRUB_HS_ALWAYS       1
+
+// Fills in what depends on the 4-tuple hash, of which addrs is the part for the
+// addresses. Returns 0 if sampling leaves the handshake out.
+static __always_inline int scrub_hs_select(struct scrub_hs *hs, __u64 addrs, __u64 source, struct tcphdr *tcp) {
+    __u32 h = hash_mix(addrs, 1, ((__u32)tcp->source << 16) | tcp->dest) >> 32;
+    if (h & scrub_hs_sample_mask)
+        return 0;
+    // scrub_hs_sample_mask takes at most the low 10 bits.
+    hs->gate = (__u32)(source >> 32) & ~SCRUB_HS_ALWAYS;
+    if (((h >> 10) & (SCRUB_HS_QUIET_SAMPLE - 1)) == 0)
+        hs->gate |= SCRUB_HS_ALWAYS;
+    return 1;
 }
 
 static __always_inline void scrub_hs_prepare_v4(struct scrub_hs *hs, struct iphdr *ip, void *data_end, __u64 now) {
@@ -1639,8 +1667,9 @@ static __always_inline void scrub_hs_prepare_v4(struct scrub_hs *hs, struct iphd
     struct tcphdr *tcp = ipv4_tcp_header(ip, data_end);
     if (!tcp)
         return;
-    if (scrub_hs_sample_mask &&
-        !scrub_hs_sampled(hash_mix(hash_mix(scrub_hash_keys[0], 2, ip->saddr), 3, ip->daddr), tcp))
+    if ((scrub_hs_sample_mask || scrub_hs_gate) &&
+        !scrub_hs_select(hs, hash_mix(hash_mix(scrub_hash_keys[0], 2, ip->saddr), 3, ip->daddr),
+                         hash_mix(hash_mix(scrub_hash_keys[0], 1, IPPROTO_TCP), 2, ip->saddr), tcp))
         return;
     hs->op = scrub_hs_op(tcp);
     hs->now = now;
@@ -1655,8 +1684,9 @@ static __always_inline void scrub_hs_prepare_v6(struct scrub_hs *hs, struct ipv6
     struct tcphdr *tcp = l4_hdr;
     if ((void *)(tcp + 1) > data_end)
         return;
-    if (scrub_hs_sample_mask &&
-        !scrub_hs_sampled(hash_v6(hash_v6(scrub_hash_keys[0], 2, &ip6->saddr), 6, &ip6->daddr), tcp))
+    if ((scrub_hs_sample_mask || scrub_hs_gate) &&
+        !scrub_hs_select(hs, hash_v6(hash_v6(scrub_hash_keys[0], 2, &ip6->saddr), 6, &ip6->daddr),
+                         hash_v6(hash_mix(scrub_hash_keys[0], 1, IPPROTO_TCP), 2, &ip6->saddr), tcp))
         return;
     hs->op = scrub_hs_op(tcp);
     hs->now = now;
@@ -1666,12 +1696,43 @@ static __always_inline void scrub_hs_prepare_v6(struct scrub_hs *hs, struct ipv6
     hs->key.v6.dport = tcp->dest;
 }
 
+// A SYN flood from random sources would insert into (and evict from) the
+// handshake map on every packet, for sources that each send one or two. SYNs
+// therefore pass the rate gate first; TCP hashes to other slots than the same
+// source's UDP or ICMP. A source over scrub_hs_gate in this window or the last
+// is busy, and one that keeps going is missed only for its first few SYNs.
+static __always_inline int scrub_hs_gate_open(struct scrub_hs *hs) {
+    struct rate_gate_slot *slot = rate_gate_slot(hs->gate, hs->now);
+    if (!slot)
+        return 1;
+    int busy = rate_gate_tracked(slot, hs->now);
+    if (!rate_gate_over(slot, scrub_hs_gate))
+        return busy || (hs->gate & SCRUB_HS_ALWAYS);
+    // Marked before the handshake is inserted, so its ACK cannot overtake.
+    rate_gate_set_tracked(slot, hs->now);
+    return 1;
+}
+
+// Whether the handshake may be in the map. Erring towards yes only costs a
+// lookup; a wrong no would report a finished handshake as incomplete.
+static __always_inline int scrub_hs_maybe_tracked(struct scrub_hs *hs) {
+    if (hs->gate & SCRUB_HS_ALWAYS)
+        return 1;
+    __u32 idx = hs->gate >> (32 - RATE_GATE_BITS);
+    struct rate_gate_slot *slot = bpf_map_lookup_elem(&rate_gate, &idx);
+    if (!slot)
+        return 1;
+    __u32 mark = slot->state >> 16;
+    return mark && ((rate_gate_mark(hs->now) - mark) & 0x7FFF) <= scrub_hs_gate_windows;
+}
+
 // Opening waits for the redirect so a SYN the node dropped or left to the
 // kernel is never blamed on the client; closing happens for every ACK that
 // passed the checks, including ones the kernel forwards, since a close can
 // never blame anyone.
 static __always_inline void scrub_hs_open(void *map, struct scrub_hs *hs) {
-    if (hs->op != SCRUB_HS_OPEN || bpf_map_lookup_elem(map, &hs->key))
+    if (hs->op != SCRUB_HS_OPEN || (scrub_hs_gate && !scrub_hs_gate_open(hs)) ||
+        bpf_map_lookup_elem(map, &hs->key))
         return;
     struct handshake_status status = {};
     status.begin_time = hs->now;
@@ -1679,9 +1740,11 @@ static __always_inline void scrub_hs_open(void *map, struct scrub_hs *hs) {
 }
 
 static __always_inline void scrub_hs_close(void *map, struct scrub_hs *hs) {
+    if (hs->op != SCRUB_HS_CLOSE || (scrub_hs_gate && !scrub_hs_maybe_tracked(hs)))
+        return;
     // Lookup first: the lockless lookup misses for almost every ACK, while an
     // LRU delete takes a bucket lock on each call.
-    if (hs->op == SCRUB_HS_CLOSE && bpf_map_lookup_elem(map, &hs->key))
+    if (bpf_map_lookup_elem(map, &hs->key))
         bpf_map_delete_elem(map, &hs->key);
 }
 
@@ -2399,9 +2462,10 @@ __attribute__((noinline)) int scrub_fingerprint(struct rule_pkt *p, __u32 droppe
         return 0;
     // Random rather than every n-th packet, so periodic traffic is not
     // systematically missed or overcounted.
-    if (scrub_fp_sample_mask && (bpf_get_prandom_u32() & scrub_fp_sample_mask))
+    __u32 mask = dropped ? scrub_fp_drop_sample_mask : scrub_fp_sample_mask;
+    if (mask && (bpf_get_prandom_u32() & mask))
         return 0;
-    __u32 packets = scrub_fp_sample_mask + 1;
+    __u32 packets = mask + 1;
 
     struct fp_key k = {};
     __builtin_memcpy(k.dst, p->dst, 16);

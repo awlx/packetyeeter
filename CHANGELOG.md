@@ -1,5 +1,35 @@
 # PacketYeeter Changelog
 
+## 2026-12-28 - Less recording work under floods in scrub mode
+
+Program time of `xdp_scrub` per packet, IPv4, 4 vCPU cloud VM (Xeon, 2.3 GHz)
+without a NIC, best of 3 runs of `TestScrubRegressSpeed` with the collector's
+default settings. Floods from random sources run on 4 cores, the rest on 1:
+
+| Traffic | before | after |
+| --- | --- | --- |
+| SYN flood, random sources | 868 ns | 336 ns |
+| Flood dropped by a rule | 180 ns | 50 ns |
+| Clean UDP, 4096 destinations with a rule each | 510 ns | 280 ns |
+| UDP flood, random sources | 409 ns | 384 ns |
+| Clean UDP / TCP | 140 / 140 ns | 120 / 130 ns |
+
+Differences of up to about 30 ns are noise.
+
+- Sources that send at most 24 SYNs per second no longer enter the handshake
+  maps, except for one in 16 of their handshakes. Per-source detection at the
+  analyzer's default threshold is unchanged, but totals over many slow sources
+  are lower. **If you run the analyzer with `-ddos-min-incomplete` below 240,
+  lower `-scrub-handshake-min-syns` as well, or set it to `0` for the old
+  behaviour.**
+- Fingerprints count one in 16 dropped packets and scale the counts up. Forwarded
+  packets are still all counted. `-fingerprint-drop-sample 1` counts all drops.
+- Rules for single addresses (/32 and /128) are looked up in a hash table, and
+  the prefix trie only for destinations without one. Matching is unchanged.
+- `make scrub-regress` also compares verdicts with the default sampling, and
+  measures 4096 rules for single addresses. See
+  [docs/operations.md](docs/operations.md#sampling).
+
 ## 2026-12-26 - Cheaper UDP/ICMP limiter and optional route cache in scrub mode
 
 Program time of `xdp_scrub` per packet, IPv4, on a Ryzen 7 3800X (Linux 6.12)

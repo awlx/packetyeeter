@@ -5,6 +5,7 @@ package ebpf
 import (
 	"fmt"
 	"runtime"
+	"time"
 
 	"PacketYeeter/pkg/nic"
 )
@@ -21,6 +22,10 @@ type LoaderConfig struct {
 
 	HandshakeSample   uint32
 	FingerprintSample uint32
+
+	FingerprintDropSample uint32
+	HandshakeMinSYNs      uint32
+	HandshakeMaxAge       time.Duration
 
 	RouteCache bool
 }
