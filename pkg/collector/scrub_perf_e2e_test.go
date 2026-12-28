@@ -48,22 +48,6 @@ func mapLen(t *testing.T, m *ebpf.Map) int {
 	return n
 }
 
-func clearMap(t *testing.T, m *ebpf.Map) {
-	t.Helper()
-	for {
-		key, err := m.NextKeyBytes(nil)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if key == nil {
-			return
-		}
-		if err := m.Delete(key); err != nil {
-			t.Fatal(err)
-		}
-	}
-}
-
 type rateValue struct {
 	LastTime uint64
 	Count    uint64
