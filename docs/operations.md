@@ -187,6 +187,8 @@ set up access before you upgrade:
 5. Saved filter settings are restored too. Check the overrides with
    `yeetctl settings get`, above all `allowlist` and `policy`, and remove the
    ones you don't want with `yeetctl settings update -clear <setting>,...`.
+   A `scrub-settings.json.corrupt-<time>` file means the analyzer refused the
+   saved file as a whole and collectors use their flags; set again what you need.
 
 If you cannot do this yet, remove `-enable-rule-api` to run without pushed
 rules, or stay on the old version.
