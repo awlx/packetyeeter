@@ -63,7 +63,8 @@ BLOCK_DURATION=300s
 #
 # Scrub mode, SYN cookies (Linux 6.0+): answer SYNs from sources not yet
 # verified with a SYN cookie instead of forwarding them, so spoofed-source SYN
-# floods do not reach the server. auto only challenges destinations over
+# floods do not reach the server. Without them the analyzer blocks no address
+# on this node's evidence, since any packet could be spoofed. auto only challenges destinations over
 # -scrub-syn-cookie-syn-pps; try it with -dry-run first. See
 # docs/operations.md#syn-cookies. -scrub-syn-cookie-max-pps bounds the
 # challenges sent back out (0 = unlimited).
