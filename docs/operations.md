@@ -1160,16 +1160,17 @@ drops, but all of them give the analyzer less to detect attackers with.
 
 - `-scrub-handshake-min-syns N` (up to 1000, default `0` = off) treats sources
   that send at most N SYNs per second as quiet and tracks only one in 16 of
-  their handshakes. The reports for them are not scaled up. A source that leaves
-  that few handshakes open therefore loses reputation up to 16 times slower and
-  is blocked later or not at all, and per-ASN totals and campaign detection see
-  less of an attack from many such sources. In return a SYN flood from random
-  sources took 40 to 60% less program time in tests. Start with 24 if you need
-  that. Above N a source is tracked in full for as long as it stays above; only
-  the first N SYNs of a burst are mostly missed. Sources count in the fixed
-  table of the [rate limiter](#scrub-mode), with 1M slots, so sources that share
-  a slot are tracked sooner, and a flood of more than about 20M SYNs per second
-  is tracked almost completely again. Keep N below a tenth of the analyzer's
+  their handshakes. The reports for them are not scaled up. A source that
+  answered a SYN cookie and leaves that few handshakes open therefore loses
+  reputation up to 16 times slower and is blocked later or not at all, and
+  per-ASN totals and campaign detection see less of an attack from many such
+  sources. In return a SYN flood from random sources took 40 to 60% less program
+  time in tests. Start with 24 if you need that. Above N a source is tracked in
+  full for as long as it stays above; only the first N SYNs of a burst are
+  mostly missed. Sources count in the fixed table of the [rate
+  limiter](#scrub-mode), with 1M slots, so sources that share a slot are tracked
+  sooner, and a flood of more than about 20M SYNs per second is tracked almost
+  completely again. Keep N below a tenth of the analyzer's
   `-ddos-min-incomplete` (400 per 10 s by default, so 40), or attackers just
   above that threshold go unreported.
 - `-fingerprint-drop-sample N` (default `1` = off) counts one in N dropped
