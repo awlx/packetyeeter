@@ -1034,6 +1034,9 @@ func (a *Analyzer) unregisterCollector(id string) {
 	a.collectorsMu.Lock()
 	delete(a.collectors, id)
 	a.collectorsMu.Unlock()
+	if a.autoTune != nil {
+		a.autoTune.forget(id)
+	}
 }
 
 // StreamSignals implements the bidirectional streaming RPC

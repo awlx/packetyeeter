@@ -42,6 +42,7 @@ type fingerprinter struct {
 	retry  uint32 // generation whose map was not fully drained; 0 = none
 	since  time.Time
 	missed uint64 // overflow counter at the last flip
+	failed bool   // the last flush was incomplete, so this one covers more than its interval
 	settle time.Duration
 	sleep  func(time.Duration)
 	now    func() time.Time
@@ -217,17 +218,19 @@ func fingerprintSignal(collectorID string, fp ebpf.Fingerprint, interval time.Du
 
 // overflowMinShare is the share of all buckets (1/N) a destination needs to be
 // credited with packets that found no room in the map.
-const overflowMinShare = 10
+const overflowMinShare = 100
 
 // destinationTotals sums the buckets of each destination and returns the
 // busiest limit ones. A flood from random sources fills the map with buckets of
 // its own, and most of its packets are then only counted in missed. They are
 // split by the number of buckets, not of packets, since only traffic that keeps
-// opening new buckets misses any.
+// opening new buckets misses any. A bucket of traffic sampled at one in N stands
+// for N of them.
 func destinationTotals(fps []ebpf.Fingerprint, missed uint64, interval time.Duration, limit int) []*apiv1.ScrubDestination {
 	type total struct {
 		*apiv1.ScrubDestination
-		buckets, dropped, syn uint64
+		// By whether the packets were dropped, which decides the sampling.
+		sides [2]struct{ buckets, syn, bits, sample uint64 }
 	}
 	secs := intervalSeconds(interval)
 	byDst := map[[17]byte]*total{}
@@ -241,26 +244,38 @@ func destinationTotals(fps []ebpf.Fingerprint, missed uint64, interval time.Dura
 			byDst[k] = d
 		}
 		d.Packets += fp.Packets
-		d.buckets++
+		side := &d.sides[0]
 		if fp.Key.Dropped != 0 {
 			d.DroppedPackets += fp.Packets
-			d.dropped++
+			side = &d.sides[1]
 		}
+		side.buckets++
+		side.bits |= fp.Packets
 		if fp.Key.Syn() {
 			d.SynPackets += fp.Packets
-			d.syn++
+			side.syn++
 		}
 	}
 	out := make([]*apiv1.ScrubDestination, 0, len(byDst))
-	all := uint64(len(fps))
+	var all uint64
 	for _, d := range byDst {
-		if missed > 0 && d.buckets*overflowMinShare >= all {
+		for i := range d.sides {
+			side := &d.sides[i]
+			// Counts are scaled up by N, a power of two: the lowest bit set in
+			// any of them.
+			side.sample = min(side.bits&-side.bits, ebpf.MaxSample)
+			all += side.buckets * side.sample
+		}
+	}
+	for _, d := range byDst {
+		forwarded, dropped := d.sides[0].buckets*d.sides[0].sample, d.sides[1].buckets*d.sides[1].sample
+		if missed > 0 && (forwarded+dropped)*overflowMinShare >= all {
 			share := func(buckets uint64) uint64 {
 				return uint64(float64(missed) * float64(buckets) / float64(all))
 			}
-			d.Packets += share(d.buckets)
-			d.DroppedPackets += share(d.dropped)
-			d.SynPackets += share(d.syn)
+			d.Packets += share(forwarded + dropped)
+			d.DroppedPackets += share(dropped)
+			d.SynPackets += share(d.sides[0].syn*d.sides[0].sample + d.sides[1].syn*d.sides[1].sample)
 		}
 		out = append(out, d.ScrubDestination)
 	}
@@ -299,16 +314,24 @@ func (c *Collector) flushFingerprints() {
 		// with a later interval.
 		metrics.ScrubFingerprintDrainErrors.Inc()
 		c.Logger.WithError(err).Warn("Failed to read scrub fingerprints")
-		if len(fps) == 0 {
-			return
-		}
 	}
-	missed, err := c.fingerprints.overflow()
-	if err != nil {
-		c.Logger.WithError(err).Warn("Failed to read the fingerprint overflow counter; destination totals may be too low")
+	missed, overflowErr := c.fingerprints.overflow()
+	if overflowErr != nil {
+		c.Logger.WithError(overflowErr).Warn("Failed to read the fingerprint overflow counter")
+	}
+	// After a failure, the next flush has some of this one's packets too. Rates
+	// from either could show a flood that does not exist.
+	failed := err != nil || overflowErr != nil
+	wrongRates := failed || c.fingerprints.failed
+	c.fingerprints.failed = failed
+	if err != nil && len(fps) == 0 {
+		return
 	}
 	metrics.ScrubFingerprintBuckets.Set(float64(len(fps)))
-	totals := destinationTotals(fps, missed, elapsed, fingerprintMaxDestinations)
+	var totals []*apiv1.ScrubDestination
+	if !wrongRates {
+		totals = destinationTotals(fps, missed, elapsed, fingerprintMaxDestinations)
+	}
 	kept, cut := selectTopFingerprints(fps, c.Config.FingerprintTop, fingerprintMaxDestinations)
 	metrics.ScrubFingerprintCapped.WithLabelValues("bucket").Add(float64(cut.buckets))
 	metrics.ScrubFingerprintCapped.WithLabelValues("destination").Add(float64(cut.destinations))

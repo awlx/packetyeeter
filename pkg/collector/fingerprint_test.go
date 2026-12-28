@@ -252,20 +252,62 @@ func TestDestinationTotals(t *testing.T) {
 // Packets without a bucket go to the destinations that fill the map.
 func TestDestinationTotalsSplitsOverflow(t *testing.T) {
 	var fps []ebpf.Fingerprint
-	for i := range 95 {
+	for i := range 995 {
 		fp := fpFor("192.0.2.1", uint16(i), 1)
 		fp.Key.TTLSyn = 8
 		fps = append(fps, fp)
 	}
 	for i := range 5 {
-		fps = append(fps, fpFor("192.0.2.2", uint16(i), 1000))
+		fps = append(fps, fpFor("192.0.2.2", uint16(i), uint64(1000+i)))
 	}
 	got := destinationTotals(fps, 100000, 10*time.Second, 10)
-	if len(got) != 2 || got[0].Packets != 95095 || got[0].SynPackets != 95095 || got[0].DroppedPackets != 0 {
-		t.Errorf("flooded destination = %v, want 95 plus 95%% of the overflow", got)
+	if len(got) != 2 || got[0].Packets != 100495 || got[0].SynPackets != 100495 || got[0].DroppedPackets != 0 {
+		t.Errorf("flooded destination = %v, want 995 plus 99.5%% of the overflow", got)
 	}
-	if got[1].Packets != 5000 {
+	if got[1].Packets != 5010 {
 		t.Errorf("busy destination with few buckets = %v, want its own packets only", got[1])
+	}
+}
+
+// A flood whose drops are sampled opens fewer buckets per packet, which must not
+// push its share of the overflow to other destinations.
+func TestDestinationTotalsWeighsSampledBuckets(t *testing.T) {
+	var fps []ebpf.Fingerprint
+	for i := range 100 {
+		flood := fpFor("192.0.2.1", uint16(i), 16)
+		flood.Key.Dropped = 1
+		fps = append(fps, flood, fpFor("192.0.2.2", uint16(i), uint64(1+i%2)))
+	}
+	got := destinationTotals(fps, 17000, 10*time.Second, 10)
+	if len(got) != 2 || got[0].Packets != 1600+16000 || got[0].DroppedPackets != 17600 || got[1].Packets != 150+1000 {
+		t.Errorf("totals = %v, want the overflow split 16 to 1", got)
+	}
+}
+
+// Rates that cover more than their interval must not look like a flood.
+func TestFlushSkipsTotalsAfterFailure(t *testing.T) {
+	store := &fakeFPStore{}
+	c := &Collector{signalQueue: make(chan *apiv1.Signal, 100), Logger: logrus.New(), Config: Config{FingerprintTop: 32}}
+	c.fingerprints = newFingerprinter(store)
+	c.fingerprints.sleep = func(time.Duration) {}
+	c.connected.Store(true)
+	if err := c.fingerprints.start(); err != nil {
+		t.Fatal(err)
+	}
+	for i, want := range []bool{true, false, false, true} {
+		store.packet(fpFor("192.0.2.1", 1, 1))
+		store.packet(fpFor("192.0.2.1", 2, 1))
+		store.drainFail = i == 1
+		c.flushFingerprints()
+		totals := 0
+		for len(c.signalQueue) > 0 {
+			if sig := <-c.signalQueue; sig.Type == apiv1.SignalType_SIGNAL_SCRUB_DESTINATION {
+				totals++
+			}
+		}
+		if (totals == 1) != want {
+			t.Errorf("flush %d: %d totals, want them sent: %v", i, totals, want)
+		}
 	}
 }
 

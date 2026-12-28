@@ -39,3 +39,18 @@ func TestTuneEncoding(t *testing.T) {
 		}
 	}
 }
+
+func TestRuleTuningReduce(t *testing.T) {
+	n := func(v uint32) *uint32 { return &v }
+	in := RuleTuning{HandshakeMinSYNs: n(24), FingerprintDropSample: 16, OnlyReduce: true}
+	if got := in.Reduce(40, 8, 256); *got.HandshakeMinSYNs != 40 || got.FingerprintDropSample != 256 || got.FingerprintSample != 0 {
+		t.Errorf("higher flags: %+v, %d SYNs", got, *got.HandshakeMinSYNs)
+	}
+	if got := in.Reduce(0, 1, 1); *got.HandshakeMinSYNs != 24 || got.FingerprintDropSample != 16 {
+		t.Errorf("lower flags: %+v", got)
+	}
+	in.OnlyReduce = false
+	if got := in.Reduce(40, 8, 256); *got.HandshakeMinSYNs != 24 || got.FingerprintDropSample != 16 {
+		t.Errorf("not asked for: %+v", got)
+	}
+}

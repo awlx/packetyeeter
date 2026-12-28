@@ -39,6 +39,7 @@ func TestParseTune(t *testing.T) {
 	for name, mod := range map[string]func(*apiv1.Rule){
 		"needs at least one option":  func(r *apiv1.Rule) { r.Tuning = nil },
 		"at least one option":        func(r *apiv1.Rule) { r.Tuning = &apiv1.RuleTuning{} },
+		"option in tuning":           func(r *apiv1.Rule) { r.Tuning = &apiv1.RuleTuning{OnlyReduce: true} },
 		"at most 1000":               func(r *apiv1.Rule) { r.Tuning.HandshakeMinSyns = proto.Uint32(1001) },
 		"power of two":               func(r *apiv1.Rule) { r.Tuning.FingerprintSample = proto.Uint32(3) },
 		"must be above 0":            func(r *apiv1.Rule) { r.Tuning.FingerprintDropSample = proto.Uint32(0) },

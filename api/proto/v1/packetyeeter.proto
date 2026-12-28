@@ -324,6 +324,9 @@ message RuleTuning {
   // syn_cookie_syn_pps is 0. While the analyzer is not enforcing, a mode that
   // challenges more than the collector's own is ignored.
   optional SynCookieMode syn_cookie_mode = 4;
+  // Never record more than the collector's own flags do: where its value of
+  // handshake_min_syns or a sample is higher, that one applies.
+  bool only_reduce = 5;
 }
 
 message PortRange {

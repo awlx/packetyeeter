@@ -222,7 +222,7 @@ func Parse(pr *apiv1.Rule, now time.Time) (*Rule, error) {
 }
 
 func parseTuning(pr *apiv1.Rule) (ebpf.RuleTuning, error) {
-	var out ebpf.RuleTuning
+	out := ebpf.RuleTuning{OnlyReduce: pr.GetTuning().GetOnlyReduce()}
 	// A condition that is ignored would change more traffic than asked for.
 	rest := proto.Clone(pr).(*apiv1.Rule)
 	rest.Id, rest.DstPrefix, rest.Action, rest.ExpiresAt, rest.Priority, rest.Tuning = "", "", 0, nil, 0, nil
@@ -230,7 +230,8 @@ func parseTuning(pr *apiv1.Rule) (ebpf.RuleTuning, error) {
 		return out, errors.New("RULE_ACTION_TUNE takes no conditions or rate besides dst_prefix")
 	}
 	t := pr.GetTuning()
-	if proto.Size(t) == 0 {
+	if t == nil || t.HandshakeMinSyns == nil && t.FingerprintSample == nil && t.FingerprintDropSample == nil &&
+		t.SynCookieMode == nil && len(t.ProtoReflect().GetUnknown()) == 0 {
 		return out, errors.New("RULE_ACTION_TUNE needs at least one option in tuning")
 	}
 	if len(t.ProtoReflect().GetUnknown()) > 0 {

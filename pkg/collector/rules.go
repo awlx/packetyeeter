@@ -305,6 +305,7 @@ func (c *Collector) applyRules(delta *apiv1.RuleSetDelta, relaxOnly bool) {
 			problems = append(problems, fmt.Sprintf("rule %s: syn_cookie_mode has no effect: %v", r.ID, err))
 		}
 		r.Tune.SynCookies = mode
+		r.Tune = r.Tune.Reduce(c.Config.ScrubHandshakeMinSYNs, c.Config.FingerprintSample, c.Config.FingerprintDropSample)
 	})
 	c.lastRuleError = ""
 	if err != nil {

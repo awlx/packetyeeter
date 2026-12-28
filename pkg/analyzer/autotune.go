@@ -109,6 +109,7 @@ type autoTuner struct {
 
 	// Only the evaluator touches these.
 	tuned   map[netip.Addr]tunedDestination
+	full    bool // the last evaluation had to leave a flood out
 	pushed  bool // tuned is, or may be, in the rule store
 	lastErr string
 }
@@ -132,6 +133,14 @@ func (t *autoTuner) record(collector string, dst netip.Addr, d *apiv1.ScrubDesti
 		// Until the next report is overdue.
 		until: now.Add(time.Duration(d.GetIntervalSeconds())*time.Second*3/2 + time.Second),
 	}
+}
+
+// forget drops the reports of a stream that ended: its collector reports under
+// a new ID when it reconnects, and must not count twice.
+func (t *autoTuner) forget(collector string) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	maps.DeleteFunc(t.reports, func(k reportKey, _ destinationReport) bool { return k.collector == collector })
 }
 
 // rates sums the current reports per destination over all collectors.
@@ -172,11 +181,24 @@ func (t *autoTuner) evaluate(now time.Time) (started []netip.Addr, changed bool)
 		ra, rb := rates[a], rates[b]
 		return cmp.Or(cmp.Compare(rb.syn+rb.dropped, ra.syn+ra.dropped), a.Compare(b))
 	})
+	size := func(dst netip.Addr) float64 { return rates[dst].syn + rates[dst].dropped }
+	leftOut := false
 	for _, dst := range dsts {
 		cur, ok := t.tuned[dst]
 		kinds := t.flooded(rates[dst], 1)
-		if !ok && (!kinds.any() || len(t.tuned) >= autoTuneMaxDestinations) {
+		if !ok && !kinds.any() {
 			continue
+		}
+		if !ok && len(t.tuned) >= autoTuneMaxDestinations {
+			smallest := slices.MinFunc(slices.Collect(maps.Keys(t.tuned)), func(a, b netip.Addr) int {
+				return cmp.Or(cmp.Compare(size(a), size(b)), a.Compare(b))
+			})
+			// Twice as large, so that similar floods do not take turns.
+			if size(dst) < 2*size(smallest) {
+				leftOut = true
+				continue
+			}
+			delete(t.tuned, smallest)
 		}
 		more := cur.kinds.or(kinds) != cur.kinds
 		// Down to half the threshold a flood goes on, so that one close to it
@@ -195,13 +217,17 @@ func (t *autoTuner) evaluate(now time.Time) (started []netip.Addr, changed bool)
 		t.tuned[dst] = tunedDestination{kinds: kinds, expires: now.Add(autoTuneTTL)}
 		changed = true
 	}
+	if leftOut && !t.full {
+		logrus.WithField("limit", autoTuneMaxDestinations).Warn("More flooded destinations than -auto-tune handles; the largest ones have rules")
+	}
+	t.full = leftOut
 	return started, changed
 }
 
 // rule is the TUNE rule for a tuned destination.
 func (t *autoTuner) rule(dst netip.Addr) *apiv1.Rule {
 	d := t.tuned[dst]
-	tuning := &apiv1.RuleTuning{}
+	tuning := &apiv1.RuleTuning{OnlyReduce: true}
 	if d.kinds.syn {
 		tuning.HandshakeMinSyns = proto.Uint32(autoTuneMinSYNs)
 		if t.cfg.Mode == AutoTuneFull {
@@ -217,7 +243,8 @@ func (t *autoTuner) rule(dst netip.Addr) *apiv1.Rule {
 		Action:    apiv1.RuleAction_RULE_ACTION_TUNE,
 		Tuning:    tuning,
 		ExpiresAt: timestamppb.New(d.expires),
-		// Every option that a client's rule sets wins.
+		// Every option that a client's rule sets wins; wireRules keeps this
+		// priority free.
 		Priority: math.MaxUint32,
 	}
 }

@@ -1022,16 +1022,20 @@ one. The analyzer checks every 10 seconds, on totals over the last
 - `record` and `full` require `-scrub-client-names`: other clients could otherwise
   report a flood that does not exist, to have less recorded for an address. They
   do not need `-enable-rule-api`.
-- Rules pushed by you or a controller win for every option they set, and always get
+- Rules pushed by you or a controller win for every option they set (the last
+  `priority`, 4294967295, is reserved and refused in `TUNE` rules), and always get
   their room: if they would not fit otherwise, all automatic rules are dropped until
   there is room again. The scope `analyzer-auto` is reserved and shows in
   `yeetctl rules list`.
 - With `-dry-run` or the kill switch, the analyzer only logs, and withdraws the
   automatic rules it had pushed.
+- They never make a node record more: where its own flags are higher, those apply
+  (`only_reduce` in the rule, which your rules can set too).
 - `full` makes the scrub nodes answer SYNs, with the limits described under
   [SYN cookies](#syn-cookies) and only on nodes that did not start with
   `-scrub-syn-cookies off`.
-- At most 64 addresses are tuned at once, the largest floods first. A flood spread
+- At most 64 addresses are tuned at once. A flood twice as large as the smallest of
+  them takes its place, and a log line says when others are left out. A flood spread
   over a whole prefix, with little per address, is not detected; push a rule for
   the prefix instead.
 - It needs collectors of this release with `-fingerprint-interval` above 0. While a

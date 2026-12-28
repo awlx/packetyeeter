@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"math"
 	"slices"
 	"strings"
 	"sync"
@@ -342,6 +343,9 @@ func wireRules(scope string, rules []*apiv1.Rule, now time.Time) (map[string]*ap
 	for _, r := range rules {
 		if err := checkRule(r, now); err != nil {
 			return nil, status.Error(codes.InvalidArgument, err.Error())
+		}
+		if r.GetAction() == apiv1.RuleAction_RULE_ACTION_TUNE && r.GetPriority() == math.MaxUint32 {
+			return nil, status.Errorf(codes.InvalidArgument, "rule %q: priority %d of TUNE rules is reserved for -auto-tune", r.GetId(), uint32(math.MaxUint32))
 		}
 		w := proto.Clone(r).(*apiv1.Rule)
 		w.Id = scope + ruleScopeSep + r.GetId()

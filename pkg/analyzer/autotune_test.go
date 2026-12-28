@@ -122,6 +122,40 @@ func TestAutoTuneLimitsDestinations(t *testing.T) {
 	}
 }
 
+// Small floods must not keep a large one out.
+func TestAutoTuneLargeFloodReplacesSmallest(t *testing.T) {
+	tu := testTuner(AutoTuneRecord)
+	now := time.Unix(1_800_000_000, 0)
+	for i := range autoTuneMaxDestinations {
+		report(tu, "a", netip.AddrFrom4([4]byte{192, 0, 2, byte(i)}), 2000+uint64(i), 0, now)
+	}
+	tu.evaluate(now)
+	similar, large := netip.MustParseAddr("198.51.100.1"), netip.MustParseAddr("198.51.100.2")
+	report(tu, "a", similar, 3000, 0, now)
+	if started, _ := tu.evaluate(now); len(started) != 0 || !tu.full {
+		t.Fatalf("started %v, full %v; a similar flood must not displace one", started, tu.full)
+	}
+	report(tu, "a", large, 50000, 0, now)
+	started, _ := tu.evaluate(now)
+	_, smallest := tu.tuned[netip.MustParseAddr("192.0.2.0")]
+	if len(started) != 1 || started[0] != large || smallest || len(tu.tuned) != autoTuneMaxDestinations {
+		t.Errorf("started %v, smallest kept %v, %d tuned", started, smallest, len(tu.tuned))
+	}
+}
+
+func TestAutoTuneReconnectCountsOnce(t *testing.T) {
+	a := newRuleAnalyzer(t)
+	a.autoTune = testTuner(AutoTuneRecord)
+	now := time.Now()
+	id := a.registerCollector(context.Background(), &collectorStream{stream: newFakeCollectorStream()})
+	report(a.autoTune, id, floodedIP, 600, 0, now)
+	a.unregisterCollector(id)
+	report(a.autoTune, "its new stream", floodedIP, 600, 0, now)
+	if r := a.autoTune.rates(now)[floodedIP]; r.syn != 600 {
+		t.Errorf("rate %v after a reconnect, want 600", r.syn)
+	}
+}
+
 func TestAutoTuneIgnoresThresholdZero(t *testing.T) {
 	tu := newAutoTuner(AutoTuneConfig{Mode: AutoTuneFull, DropPPS: 1000})
 	now := time.Unix(1_800_000_000, 0)
@@ -157,7 +191,7 @@ func TestAutoTunePushesRule(t *testing.T) {
 	assertIDs(t, "upsert", upsertIDs(d), []string{"analyzer-auto/192.0.2.10"})
 	r := d.GetUpsert()[0]
 	if r.GetDstPrefix() != "192.0.2.10/32" || r.GetPriority() != math.MaxUint32 ||
-		r.GetTuning().GetSynCookieMode() != apiv1.SynCookieMode_SYN_COOKIE_MODE_ON {
+		!r.GetTuning().GetOnlyReduce() || r.GetTuning().GetSynCookieMode() != apiv1.SynCookieMode_SYN_COOKIE_MODE_ON {
 		t.Errorf("rule = %v", r)
 	}
 
@@ -194,6 +228,11 @@ func TestAutoTuneScopeIsReserved(t *testing.T) {
 	_, err := a.PushRules(context.Background(), &apiv1.RuleSet{Scope: autoTuneScope, Rules: []*apiv1.Rule{dropRule("r")}})
 	if status.Code(err) != codes.InvalidArgument {
 		t.Errorf("PushRules: %v", err)
+	}
+	last := testRule("t", "192.0.2.10/32", apiv1.RuleAction_RULE_ACTION_TUNE)
+	last.Tuning, last.Priority = &apiv1.RuleTuning{FingerprintSample: proto.Uint32(2)}, math.MaxUint32
+	if _, err := a.PushRules(context.Background(), &apiv1.RuleSet{Scope: "ctl", Rules: []*apiv1.Rule{last}}); status.Code(err) != codes.InvalidArgument {
+		t.Errorf("TUNE rule at the reserved priority: %v", err)
 	}
 	_, err = a.UpdateRules(context.Background(), &apiv1.UpdateRulesRequest{Scope: autoTuneScope, Remove: []string{"192.0.2.10"}})
 	if status.Code(err) != codes.InvalidArgument {

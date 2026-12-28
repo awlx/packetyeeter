@@ -99,6 +99,25 @@ type RuleTuning struct {
 	FingerprintSample     uint32 // one in N; 0: not set
 	FingerprintDropSample uint32
 	SynCookies            SynCookieMode // "": not set
+	OnlyReduce            bool          // see Reduce; not merged
+}
+
+// Reduce raises the values that t sets to those of the collector's flags, if t
+// asks for it, so that it never makes a collector record more.
+func (t RuleTuning) Reduce(handshakeMinSYNs, sample, dropSample uint32) RuleTuning {
+	if !t.OnlyReduce {
+		return t
+	}
+	if n := t.HandshakeMinSYNs; n != nil && *n < handshakeMinSYNs {
+		t.HandshakeMinSYNs = &handshakeMinSYNs
+	}
+	if t.FingerprintSample != 0 {
+		t.FingerprintSample = max(t.FingerprintSample, sample)
+	}
+	if t.FingerprintDropSample != 0 {
+		t.FingerprintDropSample = max(t.FingerprintDropSample, dropSample)
+	}
+	return t
 }
 
 // Merge fills what t leaves unset from o.

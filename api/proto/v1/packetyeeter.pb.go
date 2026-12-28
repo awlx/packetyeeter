@@ -1599,6 +1599,9 @@ type RuleTuning struct {
 	// syn_cookie_syn_pps is 0. While the analyzer is not enforcing, a mode that
 	// challenges more than the collector's own is ignored.
 	SynCookieMode *SynCookieMode `protobuf:"varint,4,opt,name=syn_cookie_mode,json=synCookieMode,proto3,enum=packetyeeter.v1.SynCookieMode,oneof" json:"syn_cookie_mode,omitempty"`
+	// Never record more than the collector's own flags do: where its value of
+	// handshake_min_syns or a sample is higher, that one applies.
+	OnlyReduce    bool `protobuf:"varint,5,opt,name=only_reduce,json=onlyReduce,proto3" json:"only_reduce,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1659,6 +1662,13 @@ func (x *RuleTuning) GetSynCookieMode() SynCookieMode {
 		return *x.SynCookieMode
 	}
 	return SynCookieMode_SYN_COOKIE_MODE_UNSPECIFIED
+}
+
+func (x *RuleTuning) GetOnlyReduce() bool {
+	if x != nil {
+		return x.OnlyReduce
+	}
+	return false
 }
 
 type PortRange struct {
@@ -4369,13 +4379,15 @@ const file_v1_packetyeeter_proto_rawDesc = "" +
 	"expires_at\x18\r \x01(\v2\x1a.google.protobuf.TimestampR\texpiresAt\x12\x1a\n" +
 	"\bpriority\x18\x0e \x01(\rR\bpriority\x123\n" +
 	"\x06tuning\x18\x0f \x01(\v2\x1b.packetyeeter.v1.RuleTuningR\x06tuningB\v\n" +
-	"\t_fragment\"\xdb\x02\n" +
+	"\t_fragment\"\xfc\x02\n" +
 	"\n" +
 	"RuleTuning\x121\n" +
 	"\x12handshake_min_syns\x18\x01 \x01(\rH\x00R\x10handshakeMinSyns\x88\x01\x01\x122\n" +
 	"\x12fingerprint_sample\x18\x02 \x01(\rH\x01R\x11fingerprintSample\x88\x01\x01\x12;\n" +
 	"\x17fingerprint_drop_sample\x18\x03 \x01(\rH\x02R\x15fingerprintDropSample\x88\x01\x01\x12K\n" +
-	"\x0fsyn_cookie_mode\x18\x04 \x01(\x0e2\x1e.packetyeeter.v1.SynCookieModeH\x03R\rsynCookieMode\x88\x01\x01B\x15\n" +
+	"\x0fsyn_cookie_mode\x18\x04 \x01(\x0e2\x1e.packetyeeter.v1.SynCookieModeH\x03R\rsynCookieMode\x88\x01\x01\x12\x1f\n" +
+	"\vonly_reduce\x18\x05 \x01(\bR\n" +
+	"onlyReduceB\x15\n" +
 	"\x13_handshake_min_synsB\x15\n" +
 	"\x13_fingerprint_sampleB\x1a\n" +
 	"\x18_fingerprint_drop_sampleB\x12\n" +
