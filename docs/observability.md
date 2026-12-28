@@ -194,16 +194,16 @@ blocking without enabling high-cardinality IP metrics.
 
 ### Runtime rule distribution
 
-Analyzer-side, for `PushRules`:
+Analyzer-side, for the rule API:
 
 - `packetyeeter_rules_desired{scope}` (gauge): rules currently pushed by each
   scope (expired rules drop out).
 - `packetyeeter_rule_state_errors_total{op}` (counter): failures saving
-  (`op="save"`) or restoring (`op="load"`) persisted rules with
-  `-rule-state-dir`. A save failure means the current rules will not survive a
-  restart.
+  (`op="save"`) or restoring (`op="load"`) persisted rules or scrub filter
+  settings with `-rule-state-dir`. A save failure means the current ones will
+  not survive a restart.
 - `packetyeeter_rule_deltas_sent_total` (counter): complete rule sets sent to
-  scrub collectors (on each push, on connect and once a minute). Compare with
+  scrub collectors (on each change, on connect and once a minute). Compare with
   the collectors' `packetyeeter_scrub_rules_active` to confirm they converged.
 - `packetyeeter_scrub_command_fanout_total` (counter): fan-out commands
   successfully sent to scrub collectors other than the originating one, one
@@ -232,9 +232,19 @@ Analyzer-side, for `PushRules`:
   `packetyeeter_rate_limit_exceeded_total` or the currently-blocked gauges. A
   steady rise means collectors outside `-scrub-client-names` are driving a
   source the scrub nodes see little of. Zero without `-scrub-client-names`.
+- `packetyeeter_scrub_unproven_signals_total{type}` (counter): signals from
+  scrub collectors about a source that had not answered their SYN cookie, by
+  signal type (`other` for types this version does not know). They count in
+  metrics and campaigns but never lead to a block; see
+  [Blocks need proof of the source address](operations.md#blocks-need-proof-of-the-source-address).
+- `packetyeeter_scrub_unproven_blocks_withheld_total` (counter): how many of those
+  signals would have tripped the analyzer's rate limit and blocked their
+  source. Counts signals, not sources, and also counts in `-dry-run`. A spoofed
+  flood raises it too, so a rise does not mean that real attackers get
+  through. Would-be reputation and AI blocks are not estimated.
 - `packetyeeter_scrub_evidence_entries` (gauge): only with
   `-scrub-broadcast-requires-trusted-evidence`; sources a trusted scrub
-  collector reported in the last 10 minutes, which admit `Broadcast` blocks
+  collector reported, with proof of the address, in the last 10 minutes, which admit `Broadcast` blocks
   to trusted scrub collectors. Capped at 200000. Zero without the flag.
 - `packetyeeter_scrub_evidence_evictions_total` (counter): only with
   `-scrub-broadcast-requires-trusted-evidence`; entries evicted from that set
@@ -420,6 +430,12 @@ time:
   allowlist exempts them from it. Rule drops (and, in
   monitor mode, would-be drops) are also logged as incidents with reason
   `rule_match`, sampled like all incidents.
+- `packetyeeter_scrub_settings_overridden` (gauge): built-in filter settings
+  that currently differ from the collector's startup flags (see
+  [built-in filter settings](operations.md#built-in-filter-settings)).
+- `packetyeeter_scrub_settings_failed` (gauge): settings from the last analyzer
+  update that could not be applied. Above 0 means the node runs with something
+  else than requested; `yeetctl settings get` shows the reason.
 - `packetyeeter_scrub_rules_active{family}` (gauge): rules installed, `ipv4`
   or `ipv6`.
 - `packetyeeter_scrub_fingerprint_buckets` (gauge): fingerprint buckets read

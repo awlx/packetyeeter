@@ -529,7 +529,7 @@ func TestWatchDecisionsLeavesNoGoroutines(t *testing.T) {
 }
 
 func TestWatchDecisionsPublishesPushedRuleSetOnce(t *testing.T) {
-	a := newWatchAnalyzer(t, Config{EnableRuleAPI: true})
+	a := newWatchAnalyzer(t, Config{EnableRuleAPI: true, InsecureRuleAPI: true})
 	addCollector(t, a, "scrub")
 	addCollector(t, a, "scrub")
 	w := startWatch(t, a, "ctl", nil, 8)
