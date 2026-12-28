@@ -47,7 +47,7 @@ GEOIP_ASN_PATH=/var/lib/GeoIP/GeoLite2-ASN.mmdb
 # AI and sustained-download (Broadcast) blocks reach every collector, scrub
 # nodes included. -scrub-broadcast-requires-trusted-evidence (off by default)
 # sends them to listed scrub collectors only for sources one of them reported
-# in the last 10 minutes; scrub nodes report few such sources, so most of
+# in the last 10 minutes and that answered its SYN cookie; scrub nodes report few such sources, so most of
 # those blocks then stay off the scrub layer.
 #
 # gRPC connections are closed after -grpc-max-connection-age (default 1h; 0 =

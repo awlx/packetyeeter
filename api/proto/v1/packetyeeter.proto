@@ -97,6 +97,12 @@ message Signal {
 
   // SIGNAL_SCRUB_FINGERPRINT: traffic seen by a scrub collector, per bucket.
   ScrubFingerprint fingerprint = 17;
+
+  // Set by scrub collectors: ip answered this node's SYN cookie before the
+  // traffic reported here, so the address was not simply made up. The analyzer
+  // blocks no address on a scrub collector's packet evidence without it.
+  // Host-mode collectors leave it unset. (18 is taken by a pending change.)
+  bool source_verified = 19;
 }
 
 enum SignalType {

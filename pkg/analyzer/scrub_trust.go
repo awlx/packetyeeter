@@ -5,6 +5,7 @@ import (
 	"sync"
 	"time"
 
+	apiv1 "PacketYeeter/api/proto/v1"
 	"PacketYeeter/pkg/analyzer/reputation"
 	"PacketYeeter/pkg/metrics"
 )
@@ -81,6 +82,48 @@ func (a *Analyzer) reputationVerdict(cs *collectorStream, ip net.IP) (score floa
 		metrics.ScrubSharedOnlyBlocksSkipped.WithLabelValues("reputation").Inc()
 	}
 	return score, exceeded, exceeded
+}
+
+// unprovenScrubEvidence reports whether sig is a scrub node's packet
+// evidence about a source address nobody has checked. A scrub node sees no
+// replies, so a sender can put any address on the packets it counts, open
+// handshakes and finished ones alike; only an answer to the node's own SYN
+// cookie shows that the address receives its traffic. HAProxy evidence, told by
+// the signal's source and not its type, needs a real connection, and host-mode collectors see both directions; neither is
+// affected.
+func unprovenScrubEvidence(cs *collectorStream, sig *apiv1.Signal) bool {
+	if cs == nil || !cs.isScrub() || sig.GetSourceVerified() {
+		return false
+	}
+	switch sig.GetSource() {
+	case apiv1.SignalSource_SOURCE_SPOE, apiv1.SignalSource_SOURCE_HAPROXY:
+		return false
+	}
+	return true
+}
+
+// observeUnproven takes unproven scrub evidence into metrics and attack
+// campaigns, which never block. It must not reach anything a block is decided
+// on, now or later and for this source or another: not the rate limiters
+// (their ASN buckets are shared by a whole network), reputation, AI windows,
+// baselines or patterns.
+func (a *Analyzer) observeUnproven(sig *apiv1.Signal, ip net.IP, asn string) {
+	metrics.ScrubUnprovenSignals.WithLabelValues(signalTypeLabel(sig.GetType())).Inc()
+	if a.unprovenRateLimiter != nil && !a.unprovenRateLimiter.Allow(ip, asn) {
+		metrics.ScrubUnprovenBlocksWithheld.Inc()
+	}
+	if a.AIEngine != nil {
+		a.AIEngine.RecordCampaignSignal(newAISignal(sig, ip, asn))
+	}
+}
+
+// signalTypeLabel is t's name, or "other" for values this version does not
+// know, so a peer cannot create metric series at will.
+func signalTypeLabel(t apiv1.SignalType) string {
+	if name, ok := apiv1.SignalType_name[int32(t)]; ok {
+		return name
+	}
+	return "other"
 }
 
 // penalizeRateLimited records a rate-limit trip in the shared reputation

@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"net"
 	"time"
 
 	"github.com/cilium/ebpf"
@@ -176,6 +177,49 @@ func (m *Maps) ReadSynCookieStats() (SynCookieStats, error) {
 		}
 	}
 	return sumSynCookieStats(perIndex), nil
+}
+
+// SourceVerified reports whether ip was verified by a SYN cookie answer when
+// the traffic that began at sinceNS (CLOCK_MONOTONIC) was seen. A 4-byte ip is
+// looked up among the IPv4 sources and a 16-byte one among the IPv6 sources,
+// IPv4-mapped or not: the kernel keeps them apart. It uses the mode and TTL
+// xdp_scrub runs with, so it is false while challenges are off.
+func (m *Maps) SourceVerified(ip net.IP, sinceNS uint64) (bool, error) {
+	if m.SynCookieVerifiedV4 == nil || m.SynCookieVerifiedV6 == nil || m.ConfigMap == nil {
+		return false, nil
+	}
+	var verifiedNS uint64
+	var err error
+	switch len(ip) {
+	case net.IPv4len:
+		err = m.SynCookieVerifiedV4.Lookup([4]byte(ip), &verifiedNS)
+	case net.IPv6len:
+		err = m.SynCookieVerifiedV6.Lookup([16]byte(ip), &verifiedNS)
+	default:
+		return false, fmt.Errorf("invalid IP address of %d bytes", len(ip))
+	}
+	if errors.Is(err, ebpf.ErrKeyNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("look up verified source: %w", err)
+	}
+	var mode, ttl uint32
+	if err := m.ConfigMap.Lookup(configKeySCMode, &mode); err != nil {
+		return false, fmt.Errorf("read SYN cookie mode: %w", err)
+	}
+	if err := m.ConfigMap.Lookup(configKeySCTTL, &ttl); err != nil {
+		return false, fmt.Errorf("read SYN cookie TTL: %w", err)
+	}
+	return mode != 0 && verificationCovers(verifiedNS, sinceNS, ttl), nil
+}
+
+// verificationCovers reports whether a verification at verifiedNS, valid for
+// ttl seconds, held at sinceNS. A source that proved itself only after the
+// traffic did not prove that it sent it. Reports come seconds after the
+// traffic, so the TTL is not checked against the time of the report.
+func verificationCovers(verifiedNS, sinceNS uint64, ttl uint32) bool {
+	return verifiedNS <= sinceNS && sinceNS-verifiedNS < uint64(ttl)*uint64(time.Second)
 }
 
 // CountVerifiedSources counts sources verified less than ttl ago. nowNS is
