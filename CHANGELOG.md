@@ -17,9 +17,10 @@ default settings. Floods from random sources run on 4 cores, the rest on 1:
 Differences of up to about 30 ns are noise.
 
 - Sources that send at most 24 SYNs per second no longer enter the handshake
-  maps, except for one in 16 of their handshakes. Per-source detection at the
-  analyzer's default threshold is unchanged, but totals over many slow sources
-  are lower. **If you run the analyzer with `-ddos-min-incomplete` below 240,
+  maps, except for one in 16 of their handshakes. Busier sources are reported as
+  before. Quiet ones that leave handshakes open lose reputation up to 16 times
+  slower, so they are blocked later or not at all, and totals over many of them
+  are lower. **If you rely on blocking such sources, or run the analyzer with `-ddos-min-incomplete` below 240,
   lower `-scrub-handshake-min-syns` as well, or set it to `0` for the old
   behaviour.**
 - Fingerprints count one in 16 dropped packets and scale the counts up. Forwarded

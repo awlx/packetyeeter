@@ -828,9 +828,10 @@ On by default:
 
 - `-scrub-handshake-min-syns N` (default 24, up to 1000, `0` = off) treats
   sources that send at most N SYNs per second as quiet and tracks only one in 16
-  of their handshakes. The reports for them are not scaled up, so
-  per-ASN totals and campaign detection see less of an attack from
-  many sources sending little each. Above N a source is tracked in full for as
+  of their handshakes. The reports for them are not scaled up. A source that
+  leaves that few handshakes open therefore loses reputation up to 16 times
+  slower and is blocked later or not at all, and per-ASN totals and campaign
+  detection see less of an attack from many such sources. Above N a source is tracked in full for as
   long as it stays above; only the first N SYNs of a burst are mostly missed.
   Sources count in the fixed table of the
   [rate limiter](#scrub-mode), with 1M slots, so sources that share a slot are
