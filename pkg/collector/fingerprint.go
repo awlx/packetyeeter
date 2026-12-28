@@ -191,7 +191,10 @@ func compareFingerprints(a, b ebpf.Fingerprint) int {
 }
 
 func fingerprintSignal(collectorID string, fp ebpf.Fingerprint, interval time.Duration, now time.Time, seq int) *apiv1.Signal {
-	secs := intervalSeconds(interval)
+	secs := uint32(interval.Round(time.Second) / time.Second)
+	if secs == 0 {
+		secs = 1
+	}
 	return &apiv1.Signal{
 		Id:        fmt.Sprintf("fingerprint-%d-%d", now.UnixNano(), seq),
 		Timestamp: timestamppb.New(now),
@@ -216,10 +219,6 @@ func fingerprintSignal(collectorID string, fp ebpf.Fingerprint, interval time.Du
 	}
 }
 
-// overflowMinShare is the share of all buckets (1/N) a destination needs to be
-// credited with packets that found no room in the map.
-const overflowMinShare = 100
-
 // destinationTotals sums the buckets of each destination and returns the
 // busiest limit ones. A flood from random sources fills the map with buckets of
 // its own, and most of its packets are then only counted in missed. They are
@@ -232,7 +231,7 @@ func destinationTotals(fps []ebpf.Fingerprint, missed uint64, interval time.Dura
 		// By whether the packets were dropped, which decides the sampling.
 		sides [2]struct{ buckets, syn, bits, sample uint64 }
 	}
-	secs := intervalSeconds(interval)
+	ms := uint32(max(int(interval.Milliseconds()), 1))
 	byDst := map[[17]byte]*total{}
 	for _, fp := range fps {
 		var k [17]byte
@@ -240,7 +239,7 @@ func destinationTotals(fps []ebpf.Fingerprint, missed uint64, interval time.Dura
 		copy(k[1:], fp.Key.Dst[:])
 		d := byDst[k]
 		if d == nil {
-			d = &total{ScrubDestination: &apiv1.ScrubDestination{DstIp: fp.Key.DstIP(), IntervalSeconds: secs}}
+			d = &total{ScrubDestination: &apiv1.ScrubDestination{DstIp: fp.Key.DstIP(), IntervalMs: ms}}
 			byDst[k] = d
 		}
 		d.Packets += fp.Packets
@@ -269,7 +268,7 @@ func destinationTotals(fps []ebpf.Fingerprint, missed uint64, interval time.Dura
 	}
 	for _, d := range byDst {
 		forwarded, dropped := d.sides[0].buckets*d.sides[0].sample, d.sides[1].buckets*d.sides[1].sample
-		if missed > 0 && (forwarded+dropped)*overflowMinShare >= all {
+		if missed > 0 {
 			share := func(buckets uint64) uint64 {
 				return uint64(float64(missed) * float64(buckets) / float64(all))
 			}
@@ -283,14 +282,6 @@ func destinationTotals(fps []ebpf.Fingerprint, missed uint64, interval time.Dura
 		return cmp.Or(cmp.Compare(b.Packets, a.Packets), bytes.Compare(a.DstIp, b.DstIp))
 	})
 	return out[:min(len(out), limit)]
-}
-
-func intervalSeconds(d time.Duration) uint32 {
-	secs := uint32(d.Round(time.Second) / time.Second)
-	if secs == 0 {
-		return 1
-	}
-	return secs
 }
 
 func (c *Collector) runFingerprints() {

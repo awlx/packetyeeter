@@ -655,7 +655,7 @@ message ScrubDestination {
   uint64 packets = 2;
   uint64 dropped_packets = 3;   // included in packets
   uint64 syn_packets = 4;       // TCP SYNs without ACK, dropped or not
-  uint32 interval_seconds = 5;
+  uint32 interval_ms = 5;
 }
 
 message WatchRequest {

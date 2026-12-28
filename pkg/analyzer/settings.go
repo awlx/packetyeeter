@@ -161,7 +161,7 @@ type scrubStatusReport struct {
 // It is only shown to API clients, never used for a decision.
 func (a *Analyzer) handleScrubStatus(collectorID string, cs *collectorStream, sig *apiv1.Signal) {
 	st := sig.GetScrubStatus()
-	if st == nil || !a.receivesRules(cs) || !a.Config.EnableRuleAPI {
+	if st == nil || !a.receivesRules(cs) || (!a.Config.EnableRuleAPI && a.autoTune == nil) {
 		return
 	}
 	log := logrus.WithField("collector", collectorID)

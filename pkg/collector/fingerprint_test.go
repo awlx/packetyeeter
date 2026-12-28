@@ -2,6 +2,7 @@ package collector
 
 import (
 	"errors"
+	"fmt"
 	"net"
 	"testing"
 	"time"
@@ -237,11 +238,11 @@ func TestDestinationTotals(t *testing.T) {
 	fps[1].Key.TTLSyn = 2 | 8
 	fps[2].Key.TTLSyn = 8
 
-	got := destinationTotals(fps, 0, 10*time.Second, 10)
+	got := destinationTotals(fps, 0, 1400*time.Millisecond, 10)
 	if len(got) != 2 || !net.IP(got[0].DstIp).Equal(net.ParseIP("2001:db8::1")) || got[0].Packets != 100 || got[0].SynPackets != 0 {
 		t.Fatalf("totals = %v, want the IPv6 destination first", got)
 	}
-	if d := got[1]; d.Packets != 60 || d.DroppedPackets != 20 || d.SynPackets != 50 || d.IntervalSeconds != 10 || len(d.DstIp) != 4 {
+	if d := got[1]; d.Packets != 60 || d.DroppedPackets != 20 || d.SynPackets != 50 || d.IntervalMs != 1400 || len(d.DstIp) != 4 {
 		t.Errorf("totals = %v", d)
 	}
 	if got := destinationTotals(fps, 0, time.Second, 1); len(got) != 1 {
@@ -264,8 +265,21 @@ func TestDestinationTotalsSplitsOverflow(t *testing.T) {
 	if len(got) != 2 || got[0].Packets != 100495 || got[0].SynPackets != 100495 || got[0].DroppedPackets != 0 {
 		t.Errorf("flooded destination = %v, want 995 plus 99.5%% of the overflow", got)
 	}
-	if got[1].Packets != 5010 {
-		t.Errorf("busy destination with few buckets = %v, want its own packets only", got[1])
+	if got[1].Packets != 5510 {
+		t.Errorf("busy destination with few buckets = %v, want its own and 0.5%% of the overflow", got[1])
+	}
+}
+
+// A flood over many addresses fills the map too; each gets its part.
+func TestDestinationTotalsManyTargets(t *testing.T) {
+	var fps []ebpf.Fingerprint
+	for i := range 2000 {
+		fps = append(fps, fpFor(fmt.Sprintf("192.0.2.%d", i%200), uint16(i), 1))
+	}
+	for _, d := range destinationTotals(fps, 200000, 10*time.Second, 256) {
+		if d.Packets != 1010 {
+			t.Fatalf("%v, want 10 plus a 200th of the overflow", d)
+		}
 	}
 }
 

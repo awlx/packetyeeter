@@ -71,11 +71,46 @@ func (s *ruleStore) update(scope string, upsert map[string]*apiv1.Rule, remove [
 	return s.replaceLocked(scope, next, now)
 }
 
-// count returns how many rules a scope holds, expired ones included.
-func (s *ruleStore) count(scope string) int {
+// replaceAutoTune sets the rules of -auto-tune, which must have distinct ids,
+// and returns whether they changed. Where not all fit next to the other scopes,
+// it leaves some out, the last ones first.
+func (s *ruleStore) replaceAutoTune(rules []*apiv1.Rule, now time.Time) (changed bool, leftOut int, err error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return len(s.scopes[scope])
+	next := map[string]*apiv1.Rule{}
+	// Halving finds the few that do not fit without checking each alone.
+	var add func([]*apiv1.Rule)
+	add = func(part []*apiv1.Rule) {
+		if len(part) == 0 {
+			return
+		}
+		try := maps.Clone(next)
+		for _, r := range part {
+			try[r.GetId()] = r
+		}
+		parsed, size, tryErr := s.unionLocked(autoTuneScope, "", try, now)
+		if tryErr == nil {
+			tryErr = checkFit(parsed, size)
+		}
+		switch {
+		case tryErr == nil:
+			next = try
+		case len(part) == 1:
+			leftOut++
+			err = tryErr
+		default:
+			add(part[:len(part)/2])
+			add(part[len(part)/2:])
+		}
+	}
+	add(rules)
+	if maps.EqualFunc(s.scopes[autoTuneScope], next, func(a, b *apiv1.Rule) bool { return proto.Equal(a, b) }) {
+		return false, leftOut, err
+	}
+	if replaceErr := s.replaceLocked(autoTuneScope, next, now); replaceErr != nil {
+		return false, len(rules), replaceErr
+	}
+	return true, leftOut, err
 }
 
 var errUnknownRule = errors.New("no such rule")
@@ -515,6 +550,7 @@ func (a *Analyzer) runRuleResync() {
 // handleRoleSignal records a collector's announced role. It is never scored:
 // it says what the collector is, not what it saw.
 func (a *Analyzer) handleRoleSignal(collectorID string, cs *collectorStream, sig *apiv1.Signal) {
+	cs.node = cutText(sig.GetMetadata()["node"])
 	role := sig.GetMetadata()["role"]
 	cs.tunes.Store(sig.GetMetadata()[scrubrules.FeatureTune] == "true")
 	prev := cs.setRole(role)

@@ -395,6 +395,9 @@ type collectorStream struct {
 	// statusProblems are the errors last reported, so that only changes are
 	// logged. Only the stream's receive goroutine uses it.
 	statusProblems string
+	// node is the host name from the role signal. Only the receive goroutine
+	// uses it.
+	node string
 
 	// certTrusted is set once at registration: the verified client
 	// certificate matched -scrub-client-names.

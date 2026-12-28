@@ -75,28 +75,26 @@ func (c AutoTuneConfig) validate(namedCollectors bool) error {
 	return nil
 }
 
+type floodRates struct{ syn, dropped float64 } // per second
+
+// size ranks floods. Dropped SYNs are in both rates.
+func (r floodRates) size() float64 { return max(r.syn, r.dropped) }
+
 type destinationReport struct {
-	syn, dropped float64 // per second
-	until        time.Time
+	floodRates
+	stream string
+	until  time.Time
 }
 
 type reportKey struct {
-	dst       netip.Addr
-	collector string
-}
-
-// floodKinds are the reasons to tune a destination.
-type floodKinds struct{ syn, drop bool }
-
-func (k floodKinds) any() bool { return k.syn || k.drop }
-
-func (k floodKinds) or(o floodKinds) floodKinds {
-	return floodKinds{syn: k.syn || o.syn, drop: k.drop || o.drop}
+	dst  netip.Addr
+	node string
 }
 
 type tunedDestination struct {
-	kinds   floodKinds
-	expires time.Time
+	// When the tuning against each kind of flood ends; zero if there is none.
+	syn, drop time.Time
+	size      float64 // now, not when it started
 }
 
 // autoTuner decides from the collectors' per-destination totals which
@@ -108,46 +106,50 @@ type autoTuner struct {
 	reports map[reportKey]destinationReport
 
 	// Only the evaluator touches these.
-	tuned   map[netip.Addr]tunedDestination
-	full    bool // the last evaluation had to leave a flood out
-	pushed  bool // tuned is, or may be, in the rule store
-	lastErr string
+	tuned map[netip.Addr]tunedDestination
+	full  bool // the last evaluation had to leave a flood out
+	// noRoom: some rules did not fit, which is logged once.
+	noRoom bool
 }
 
 func newAutoTuner(cfg AutoTuneConfig) *autoTuner {
 	return &autoTuner{cfg: cfg, reports: map[reportKey]destinationReport{}, tuned: map[netip.Addr]tunedDestination{}}
 }
 
-// record keeps the latest report of each collector for each destination.
-func (t *autoTuner) record(collector string, dst netip.Addr, d *apiv1.ScrubDestination, now time.Time) {
-	secs := float64(d.GetIntervalSeconds())
-	key := reportKey{dst: dst, collector: collector}
+// record keeps the latest report of each node for each destination. Keyed by
+// node, a collector that reconnects before its old stream is found dead does not
+// count twice.
+func (t *autoTuner) record(stream, node string, dst netip.Addr, d *apiv1.ScrubDestination, now time.Time) {
+	interval := time.Duration(d.GetIntervalMs()) * time.Millisecond
+	key := reportKey{dst: dst, node: cmp.Or(node, stream)}
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if _, ok := t.reports[key]; !ok && len(t.reports) >= autoTuneMaxReports {
 		return
 	}
 	t.reports[key] = destinationReport{
-		syn:     float64(d.GetSynPackets()) / secs,
-		dropped: float64(d.GetDroppedPackets()) / secs,
+		floodRates: floodRates{
+			syn:     float64(d.GetSynPackets()) / interval.Seconds(),
+			dropped: float64(d.GetDroppedPackets()) / interval.Seconds(),
+		},
+		stream: stream,
 		// Until the next report is overdue.
-		until: now.Add(time.Duration(d.GetIntervalSeconds())*time.Second*3/2 + time.Second),
+		until: now.Add(interval*3/2 + time.Second),
 	}
 }
 
-// forget drops the reports of a stream that ended: its collector reports under
-// a new ID when it reconnects, and must not count twice.
-func (t *autoTuner) forget(collector string) {
+// forget drops the reports of a stream that ended.
+func (t *autoTuner) forget(stream string) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	maps.DeleteFunc(t.reports, func(k reportKey, _ destinationReport) bool { return k.collector == collector })
+	maps.DeleteFunc(t.reports, func(_ reportKey, r destinationReport) bool { return r.stream == stream })
 }
 
-// rates sums the current reports per destination over all collectors.
-func (t *autoTuner) rates(now time.Time) map[netip.Addr]destinationReport {
+// rates sums the current reports per destination over all nodes.
+func (t *autoTuner) rates(now time.Time) map[netip.Addr]floodRates {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	out := map[netip.Addr]destinationReport{}
+	out := map[netip.Addr]floodRates{}
 	for key, r := range t.reports {
 		if !now.Before(r.until) {
 			delete(t.reports, key)
@@ -161,88 +163,107 @@ func (t *autoTuner) rates(now time.Time) map[netip.Addr]destinationReport {
 	return out
 }
 
-func (t *autoTuner) flooded(r destinationReport, factor float64) floodKinds {
-	over := func(rate float64, limit uint64) bool { return limit > 0 && rate >= float64(limit)*factor }
-	return floodKinds{syn: over(r.syn, t.cfg.SYNPPS), drop: over(r.dropped, t.cfg.DropPPS)}
+// extend returns until when to tune against one kind of flood, given its rate
+// and the current end, and whether that starts now.
+func extend(end time.Time, rate float64, threshold uint64, now time.Time) (time.Time, bool) {
+	limit := float64(threshold)
+	switch active := !end.IsZero(); {
+	case threshold == 0:
+	case !active && rate >= limit:
+		return now.Add(autoTuneTTL), true
+	// Down to half the threshold a flood goes on, so that one close to it does
+	// not come and go.
+	case active && rate >= limit/2 && end.Sub(now) < autoTuneTTL/2:
+		return now.Add(autoTuneTTL), false
+	}
+	return end, false
 }
 
 // evaluate updates the tuned destinations and returns those that are new or
-// tuned for another reason, and whether the rules have to be sent again.
-func (t *autoTuner) evaluate(now time.Time) (started []netip.Addr, changed bool) {
+// tuned for another reason.
+func (t *autoTuner) evaluate(now time.Time) (started []netip.Addr) {
+	rates := t.rates(now)
 	for dst, d := range t.tuned {
-		if !now.Before(d.expires) {
+		if !now.Before(d.syn) {
+			d.syn = time.Time{}
+		}
+		if !now.Before(d.drop) {
+			d.drop = time.Time{}
+		}
+		d.size = rates[dst].size()
+		if d.syn.IsZero() && d.drop.IsZero() {
 			delete(t.tuned, dst)
-			changed = true
+		} else {
+			t.tuned[dst] = d
 		}
 	}
-	rates := t.rates(now)
 	// The largest floods first, for when there are more than fit.
 	dsts := slices.SortedFunc(maps.Keys(rates), func(a, b netip.Addr) int {
-		ra, rb := rates[a], rates[b]
-		return cmp.Or(cmp.Compare(rb.syn+rb.dropped, ra.syn+ra.dropped), a.Compare(b))
+		return cmp.Or(cmp.Compare(rates[b].size(), rates[a].size()), a.Compare(b))
 	})
-	size := func(dst netip.Addr) float64 { return rates[dst].syn + rates[dst].dropped }
 	leftOut := false
 	for _, dst := range dsts {
-		cur, ok := t.tuned[dst]
-		kinds := t.flooded(rates[dst], 1)
-		if !ok && !kinds.any() {
+		rate := rates[dst]
+		d, ok := t.tuned[dst]
+		var newSYN, newDrop bool
+		d.syn, newSYN = extend(d.syn, rate.syn, t.cfg.SYNPPS, now)
+		d.drop, newDrop = extend(d.drop, rate.dropped, t.cfg.DropPPS, now)
+		d.size = rate.size()
+		if !ok && !newSYN && !newDrop {
 			continue
 		}
 		if !ok && len(t.tuned) >= autoTuneMaxDestinations {
-			smallest := slices.MinFunc(slices.Collect(maps.Keys(t.tuned)), func(a, b netip.Addr) int {
-				return cmp.Or(cmp.Compare(size(a), size(b)), a.Compare(b))
-			})
+			order := t.bySize()
+			smallest := order[len(order)-1]
 			// Twice as large, so that similar floods do not take turns.
-			if size(dst) < 2*size(smallest) {
+			if d.size < 2*t.tuned[smallest].size {
 				leftOut = true
 				continue
 			}
 			delete(t.tuned, smallest)
 		}
-		more := cur.kinds.or(kinds) != cur.kinds
-		// Down to half the threshold a flood goes on, so that one close to it
-		// does not come and go.
-		ongoing := t.flooded(rates[dst], 0.5)
-		renew := cur.expires.Sub(now) < autoTuneTTL/2 && (floodKinds{syn: ongoing.syn && cur.kinds.syn, drop: ongoing.drop && cur.kinds.drop}).any()
-		switch {
-		case more:
-			kinds = cur.kinds.or(kinds)
+		t.tuned[dst] = d
+		if newSYN || newDrop {
 			started = append(started, dst)
-		case renew:
-			kinds = kinds.or(floodKinds{syn: ongoing.syn && cur.kinds.syn, drop: ongoing.drop && cur.kinds.drop})
-		default:
-			continue
 		}
-		t.tuned[dst] = tunedDestination{kinds: kinds, expires: now.Add(autoTuneTTL)}
-		changed = true
 	}
 	if leftOut && !t.full {
-		logrus.WithField("limit", autoTuneMaxDestinations).Warn("More flooded destinations than -auto-tune handles; the largest ones have rules")
+		logrus.WithField("limit", autoTuneMaxDestinations).Warn("More flooded destinations than -auto-tune handles; some get no rule")
 	}
 	t.full = leftOut
-	return started, changed
+	return started
+}
+
+// bySize returns the tuned destinations, the largest flood first.
+func (t *autoTuner) bySize() []netip.Addr {
+	return slices.SortedFunc(maps.Keys(t.tuned), func(a, b netip.Addr) int {
+		return cmp.Or(cmp.Compare(t.tuned[b].size, t.tuned[a].size), a.Compare(b))
+	})
 }
 
 // rule is the TUNE rule for a tuned destination.
 func (t *autoTuner) rule(dst netip.Addr) *apiv1.Rule {
 	d := t.tuned[dst]
 	tuning := &apiv1.RuleTuning{OnlyReduce: true}
-	if d.kinds.syn {
+	if !d.syn.IsZero() {
 		tuning.HandshakeMinSyns = proto.Uint32(autoTuneMinSYNs)
 		if t.cfg.Mode == AutoTuneFull {
 			tuning.SynCookieMode = apiv1.SynCookieMode_SYN_COOKIE_MODE_ON.Enum()
 		}
 	}
-	if d.kinds.drop {
+	if !d.drop.IsZero() {
 		tuning.FingerprintDropSample = proto.Uint32(autoTuneDropSample)
+	}
+	expires := d.syn
+	if d.drop.After(expires) {
+		expires = d.drop
 	}
 	return &apiv1.Rule{
 		Id:        dst.String(),
 		DstPrefix: netip.PrefixFrom(dst, dst.BitLen()).String(),
 		Action:    apiv1.RuleAction_RULE_ACTION_TUNE,
 		Tuning:    tuning,
-		ExpiresAt: timestamppb.New(d.expires),
+		ExpiresAt: timestamppb.New(expires),
 		// Every option that a client's rule sets wins; wireRules keeps this
 		// priority free.
 		Priority: math.MaxUint32,
@@ -257,11 +278,11 @@ func (a *Analyzer) handleDestinationSignal(collectorID string, cs *collectorStre
 		return
 	}
 	dst, ok := netip.AddrFromSlice(d.GetDstIp())
-	if !ok || dst.Is4In6() || d.GetIntervalSeconds() == 0 || d.GetIntervalSeconds() > maxFingerprintIntervalSeconds {
+	if !ok || dst.Is4In6() || d.GetIntervalMs() == 0 || d.GetIntervalMs() > maxFingerprintIntervalSeconds*1000 {
 		logrus.WithField("collector", collectorID).Debug("Dropping invalid scrub destination totals")
 		return
 	}
-	a.autoTune.record(collectorID, dst, d, time.Now())
+	a.autoTune.record(collectorID, cs.node, dst, d, time.Now())
 }
 
 func (a *Analyzer) runAutoTune() {
@@ -280,13 +301,13 @@ func (a *Analyzer) runAutoTune() {
 
 func (a *Analyzer) autoTuneOnce(now time.Time) {
 	t := a.autoTune
-	started, changed := t.evaluate(now)
+	started := t.evaluate(now)
 	var syn, drop int
 	for _, d := range t.tuned {
-		if d.kinds.syn {
+		if !d.syn.IsZero() {
 			syn++
 		}
-		if d.kinds.drop {
+		if !d.drop.IsZero() {
 			drop++
 		}
 	}
@@ -307,37 +328,26 @@ func (a *Analyzer) autoTuneOnce(now time.Time) {
 		logrus.WithFields(logrus.Fields{"destination": dst.String(), "rule": string(rule)}).Warn(msg)
 	}
 
-	if !push {
-		if t.pushed {
-			a.setAutoTuneRules(nil, now)
+	// Compared with the store on every tick: a client's push may have taken the
+	// room of these rules, or made room for one that did not fit.
+	var rules []*apiv1.Rule
+	if push {
+		for _, dst := range t.bySize() {
+			r := t.rule(dst)
+			r.Id = autoTuneScope + ruleScopeSep + r.Id
+			rules = append(rules, r)
 		}
-		return
 	}
-	// A client's push may have taken the room of these rules.
-	if !changed && t.pushed == (len(t.tuned) > 0) && a.rules.count(autoTuneScope) == len(t.tuned) {
-		return
-	}
-	rules := make(map[string]*apiv1.Rule, len(t.tuned))
-	for dst := range t.tuned {
-		r := t.rule(dst)
-		r.Id = autoTuneScope + ruleScopeSep + r.Id
-		rules[r.Id] = r
-	}
-	a.setAutoTuneRules(rules, now)
-}
-
-func (a *Analyzer) setAutoTuneRules(rules map[string]*apiv1.Rule, now time.Time) {
-	t := a.autoTune
-	if err := a.rules.replace(autoTuneScope, rules, now); err != nil {
+	changed, leftOut, err := a.rules.replaceAutoTune(rules, now)
+	if err != nil {
 		metrics.AutoTunePushes.WithLabelValues("rejected").Inc()
-		if err.Error() != t.lastErr {
-			logrus.WithError(err).Warn("Could not add the rules of -auto-tune; trying again")
+		if !t.noRoom {
+			logrus.WithError(err).WithField("destinations", leftOut).Warn("Not all rules of -auto-tune fit; trying again")
 		}
-		t.lastErr = err.Error()
-		return
 	}
-	t.lastErr = ""
-	t.pushed = len(rules) > 0
-	metrics.AutoTunePushes.WithLabelValues("sent").Inc()
-	a.distribute(a.ctx, logrus.Fields{"scope": autoTuneScope, "rules": len(rules)}, "Rules of -auto-tune changed")
+	t.noRoom = err != nil
+	if changed {
+		metrics.AutoTunePushes.WithLabelValues("sent").Inc()
+		a.distribute(a.ctx, logrus.Fields{"scope": autoTuneScope, "rules": len(rules) - leftOut}, "Rules of -auto-tune changed")
+	}
 }

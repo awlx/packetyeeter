@@ -3965,14 +3965,14 @@ func (x *ScrubFingerprint) GetTcpSyn() bool {
 // interval, all buckets together. During a flood that fills the fingerprint map
 // the numbers are estimates.
 type ScrubDestination struct {
-	state           protoimpl.MessageState `protogen:"open.v1"`
-	DstIp           []byte                 `protobuf:"bytes,1,opt,name=dst_ip,json=dstIp,proto3" json:"dst_ip,omitempty"`
-	Packets         uint64                 `protobuf:"varint,2,opt,name=packets,proto3" json:"packets,omitempty"`
-	DroppedPackets  uint64                 `protobuf:"varint,3,opt,name=dropped_packets,json=droppedPackets,proto3" json:"dropped_packets,omitempty"` // included in packets
-	SynPackets      uint64                 `protobuf:"varint,4,opt,name=syn_packets,json=synPackets,proto3" json:"syn_packets,omitempty"`             // TCP SYNs without ACK, dropped or not
-	IntervalSeconds uint32                 `protobuf:"varint,5,opt,name=interval_seconds,json=intervalSeconds,proto3" json:"interval_seconds,omitempty"`
-	unknownFields   protoimpl.UnknownFields
-	sizeCache       protoimpl.SizeCache
+	state          protoimpl.MessageState `protogen:"open.v1"`
+	DstIp          []byte                 `protobuf:"bytes,1,opt,name=dst_ip,json=dstIp,proto3" json:"dst_ip,omitempty"`
+	Packets        uint64                 `protobuf:"varint,2,opt,name=packets,proto3" json:"packets,omitempty"`
+	DroppedPackets uint64                 `protobuf:"varint,3,opt,name=dropped_packets,json=droppedPackets,proto3" json:"dropped_packets,omitempty"` // included in packets
+	SynPackets     uint64                 `protobuf:"varint,4,opt,name=syn_packets,json=synPackets,proto3" json:"syn_packets,omitempty"`             // TCP SYNs without ACK, dropped or not
+	IntervalMs     uint32                 `protobuf:"varint,5,opt,name=interval_ms,json=intervalMs,proto3" json:"interval_ms,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
 }
 
 func (x *ScrubDestination) Reset() {
@@ -4033,9 +4033,9 @@ func (x *ScrubDestination) GetSynPackets() uint64 {
 	return 0
 }
 
-func (x *ScrubDestination) GetIntervalSeconds() uint32 {
+func (x *ScrubDestination) GetIntervalMs() uint32 {
 	if x != nil {
-		return x.IntervalSeconds
+		return x.IntervalMs
 	}
 	return 0
 }
@@ -4607,14 +4607,15 @@ const file_v1_packetyeeter_proto_rawDesc = "" +
 	"\x10interval_seconds\x18\n" +
 	" \x01(\rR\x0fintervalSeconds\x12\x14\n" +
 	"\x05bytes\x18\v \x01(\x04R\x05bytes\x12\x17\n" +
-	"\atcp_syn\x18\r \x01(\bR\x06tcpSyn\"\xb8\x01\n" +
+	"\atcp_syn\x18\r \x01(\bR\x06tcpSyn\"\xae\x01\n" +
 	"\x10ScrubDestination\x12\x15\n" +
 	"\x06dst_ip\x18\x01 \x01(\fR\x05dstIp\x12\x18\n" +
 	"\apackets\x18\x02 \x01(\x04R\apackets\x12'\n" +
 	"\x0fdropped_packets\x18\x03 \x01(\x04R\x0edroppedPackets\x12\x1f\n" +
 	"\vsyn_packets\x18\x04 \x01(\x04R\n" +
-	"synPackets\x12)\n" +
-	"\x10interval_seconds\x18\x05 \x01(\rR\x0fintervalSeconds\".\n" +
+	"synPackets\x12\x1f\n" +
+	"\vinterval_ms\x18\x05 \x01(\rR\n" +
+	"intervalMs\".\n" +
 	"\fWatchRequest\x12\x1e\n" +
 	"\n" +
 	"subscriber\x18\x01 \x01(\tR\n" +

@@ -203,8 +203,8 @@ Analyzer-side, for the rule API:
   `dropped_flood`; one can count as both. Also set in `log` mode and without
   enforcement, when no rules are pushed.
 - `packetyeeter_auto_tune_pushes_total{result}` (counter): changes to the automatic
-  rules, `sent` or `rejected` (no room next to the pushed rules; tried again every
-  10 seconds).
+  rules that were `sent`, and checks (every 10 seconds) in which some were `rejected`
+  because they do not fit next to the pushed rules.
 - `packetyeeter_rule_state_errors_total{op}` (counter): failures saving
   (`op="save"`) or restoring (`op="load"`) persisted rules or scrub filter
   settings with `-rule-state-dir`. A save failure means the current ones will

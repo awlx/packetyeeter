@@ -25,7 +25,7 @@ func testTuner(mode string) *autoTuner {
 
 // report sends rates per second as a 10 second total.
 func report(t *autoTuner, collector string, dst netip.Addr, syn, dropped uint64, now time.Time) {
-	t.record(collector, dst, &apiv1.ScrubDestination{SynPackets: syn * 10, DroppedPackets: dropped * 10, IntervalSeconds: 10}, now)
+	t.record(collector, "", dst, &apiv1.ScrubDestination{SynPackets: syn * 10, DroppedPackets: dropped * 10, IntervalMs: 10000}, now)
 }
 
 func TestAutoTuneConfigValidate(t *testing.T) {
@@ -53,48 +53,53 @@ func TestAutoTuneConfigValidate(t *testing.T) {
 func TestAutoTuneLifecycle(t *testing.T) {
 	tu := testTuner(AutoTuneRecord)
 	now := time.Unix(1_800_000_000, 0)
+	step := func(syn, dropped uint64) []netip.Addr {
+		now = now.Add(10 * time.Second)
+		report(tu, "a", floodedIP, syn, dropped, now)
+		return tu.evaluate(now)
+	}
 
-	report(tu, "a", floodedIP, 600, 0, now)
-	if started, changed := tu.evaluate(now); len(started) != 0 || changed {
+	if started := step(600, 0); len(started) != 0 {
 		t.Fatalf("tuned below the threshold: %v", started)
 	}
 	report(tu, "b", floodedIP, 600, 0, now) // 1200 over both collectors
-	started, changed := tu.evaluate(now)
-	if len(started) != 1 || !changed {
-		t.Fatalf("started %v, changed %v; want the flooded destination", started, changed)
+	if started := tu.evaluate(now); len(started) != 1 {
+		t.Fatalf("started %v; want the flooded destination", started)
 	}
 	if r := tu.rule(floodedIP); r.GetTuning().GetHandshakeMinSyns() != autoTuneMinSYNs || r.GetTuning().FingerprintDropSample != nil {
 		t.Errorf("SYN flood rule = %v", r)
 	}
 
-	// The flood is also dropped now: one more option.
-	now = now.Add(10 * time.Second)
-	report(tu, "a", floodedIP, 1200, 5000, now)
-	if started, _ := tu.evaluate(now); len(started) != 1 || !tu.tuned[floodedIP].kinds.drop || !tu.tuned[floodedIP].kinds.syn {
-		t.Fatalf("started %v, tuned %+v; want both kinds", started, tu.tuned)
-	}
-
-	// Above half the threshold the SYN flood goes on; the drops have ended.
+	// Above half the threshold it goes on.
 	for range 60 {
-		now = now.Add(10 * time.Second)
-		report(tu, "a", floodedIP, 600, 0, now)
-		tu.evaluate(now)
+		step(600, 0)
 	}
-	if k := tu.tuned[floodedIP].kinds; !k.syn || k.drop {
-		t.Fatalf("after 10 minutes: %+v, want only the SYN flood", tu.tuned)
+	synEnds := tu.tuned[floodedIP].syn
+	if !synEnds.After(now) {
+		t.Fatalf("after 10 minutes: %+v, want the SYN flood tuned", tu.tuned)
 	}
 
-	// Below it the rule runs out.
-	expires := tu.tuned[floodedIP].expires
-	for now.Before(expires) {
+	// It ends while another kind starts, which must not prolong it.
+	if started := step(0, 5000); len(started) != 1 || tu.tuned[floodedIP].syn != synEnds {
+		t.Fatalf("started %v, tuned %+v; want drops added and the SYN flood to end as before", started, tu.tuned)
+	}
+	if r := tu.rule(floodedIP).GetTuning(); r.HandshakeMinSyns == nil || r.FingerprintDropSample == nil {
+		t.Errorf("rule = %v, want both options", r)
+	}
+	for now.Before(synEnds) {
+		step(0, 5000)
+	}
+	if r := tu.rule(floodedIP).GetTuning(); r.HandshakeMinSyns != nil || r.FingerprintDropSample == nil {
+		t.Errorf("rule = %v, want only the drop sampling", r)
+	}
+
+	for end := tu.tuned[floodedIP].drop; now.Before(end); step(0, 100) {
 		if len(tu.tuned) != 1 {
 			t.Fatal("rule gone before it expired")
 		}
-		now = now.Add(10 * time.Second)
-		report(tu, "a", floodedIP, 100, 0, now)
-		_, changed = tu.evaluate(now)
 	}
-	if len(tu.tuned) != 0 || !changed {
+	step(0, 100)
+	if len(tu.tuned) != 0 {
 		t.Fatalf("still tuned after the flood: %+v", tu.tuned)
 	}
 }
@@ -103,7 +108,7 @@ func TestAutoTuneForgetsOldReports(t *testing.T) {
 	tu := testTuner(AutoTuneRecord)
 	now := time.Unix(1_800_000_000, 0)
 	report(tu, "gone", floodedIP, 5000, 0, now)
-	if started, _ := tu.evaluate(now.Add(17 * time.Second)); len(started) != 0 || len(tu.reports) != 0 {
+	if started := tu.evaluate(now.Add(17 * time.Second)); len(started) != 0 || len(tu.reports) != 0 {
 		t.Errorf("a report from a silent collector still counts: %v", started)
 	}
 }
@@ -131,12 +136,12 @@ func TestAutoTuneLargeFloodReplacesSmallest(t *testing.T) {
 	}
 	tu.evaluate(now)
 	similar, large := netip.MustParseAddr("198.51.100.1"), netip.MustParseAddr("198.51.100.2")
-	report(tu, "a", similar, 3000, 0, now)
-	if started, _ := tu.evaluate(now); len(started) != 0 || !tu.full {
+	report(tu, "a", similar, 3000, 3000, now)
+	if started := tu.evaluate(now); len(started) != 0 || !tu.full {
 		t.Fatalf("started %v, full %v; a similar flood must not displace one", started, tu.full)
 	}
 	report(tu, "a", large, 50000, 0, now)
-	started, _ := tu.evaluate(now)
+	started := tu.evaluate(now)
 	_, smallest := tu.tuned[netip.MustParseAddr("192.0.2.0")]
 	if len(started) != 1 || started[0] != large || smallest || len(tu.tuned) != autoTuneMaxDestinations {
 		t.Errorf("started %v, smallest kept %v, %d tuned", started, smallest, len(tu.tuned))
@@ -154,13 +159,22 @@ func TestAutoTuneReconnectCountsOnce(t *testing.T) {
 	if r := a.autoTune.rates(now)[floodedIP]; r.syn != 600 {
 		t.Errorf("rate %v after a reconnect, want 600", r.syn)
 	}
+
+	// The old stream may be found dead only after the new one reports.
+	tu := testTuner(AutoTuneRecord)
+	d := &apiv1.ScrubDestination{SynPackets: 6000, IntervalMs: 10000}
+	tu.record("old", "node", floodedIP, d, now)
+	tu.record("new", "node", floodedIP, d, now)
+	if tu.forget("old"); tu.rates(now)[floodedIP].syn != 600 {
+		t.Errorf("rates %v, want 600 from the new stream", tu.rates(now))
+	}
 }
 
 func TestAutoTuneIgnoresThresholdZero(t *testing.T) {
 	tu := newAutoTuner(AutoTuneConfig{Mode: AutoTuneFull, DropPPS: 1000})
 	now := time.Unix(1_800_000_000, 0)
 	report(tu, "a", floodedIP, 1e6, 0, now)
-	if started, _ := tu.evaluate(now); len(started) != 0 {
+	if started := tu.evaluate(now); len(started) != 0 {
 		t.Error("SYNs count although their threshold is 0")
 	}
 }
@@ -217,8 +231,8 @@ func TestAutoTuneLogPushesNothing(t *testing.T) {
 	now := time.Now()
 	flood(a, now)
 	a.autoTuneOnce(now)
-	if len(a.autoTune.tuned) != 1 || a.rules.count(autoTuneScope) != 0 {
-		t.Errorf("tuned %v, %d rules; want the flood seen and no rule", a.autoTune.tuned, a.rules.count(autoTuneScope))
+	if len(a.autoTune.tuned) != 1 || len(a.rules.scopes[autoTuneScope]) != 0 {
+		t.Errorf("tuned %v, %d rules; want the flood seen and no rule", a.autoTune.tuned, len(a.rules.scopes[autoTuneScope]))
 	}
 	fake.expectNoCommand(t)
 }
@@ -246,7 +260,7 @@ func TestAutoTuneMakesRoomForClients(t *testing.T) {
 	now := time.Now()
 	flood(a, now)
 	a.autoTuneOnce(now)
-	if a.rules.count(autoTuneScope) != 1 {
+	if len(a.rules.scopes[autoTuneScope]) != 1 {
 		t.Fatal("no automatic rule")
 	}
 	var rules []*apiv1.Rule
@@ -256,19 +270,45 @@ func TestAutoTuneMakesRoomForClients(t *testing.T) {
 		rules = append(rules, r)
 	}
 	push(t, a, "ctl", rules...)
-	if a.rules.count(autoTuneScope) != 0 || a.rules.count("ctl") != 32 {
-		t.Errorf("%d automatic and %d pushed rules, want 0 and 32", a.rules.count(autoTuneScope), a.rules.count("ctl"))
+	if len(a.rules.scopes[autoTuneScope]) != 0 || len(a.rules.scopes["ctl"]) != 32 {
+		t.Errorf("%d automatic and %d pushed rules, want 0 and 32", len(a.rules.scopes[autoTuneScope]), len(a.rules.scopes["ctl"]))
 	}
 
 	// It cannot come back until there is room again.
 	a.autoTuneOnce(now.Add(time.Second))
-	if a.rules.count(autoTuneScope) != 0 {
+	if len(a.rules.scopes[autoTuneScope]) != 0 {
 		t.Error("automatic rule added beyond the limit")
 	}
 	push(t, a, "ctl", rules[:5]...)
 	a.autoTuneOnce(now.Add(2 * time.Second))
-	if a.rules.count(autoTuneScope) != 1 {
+	if len(a.rules.scopes[autoTuneScope]) != 1 {
 		t.Error("automatic rule did not return")
+	}
+}
+
+// One destination without room must not cost the others their rules.
+func TestAutoTuneLeavesOutOnlyWhatDoesNotFit(t *testing.T) {
+	a, _ := newAutoTuneAnalyzer(t, AutoTuneRecord)
+	now := time.Now()
+	var rules []*apiv1.Rule
+	for i := range 32 {
+		r := testRule(fmt.Sprintf("r%d", i), "192.0.2.10/32", apiv1.RuleAction_RULE_ACTION_TUNE)
+		r.Tuning = &apiv1.RuleTuning{FingerprintSample: proto.Uint32(2)}
+		rules = append(rules, r)
+	}
+	push(t, a, "ctl", rules...)
+	flood(a, now)
+	for i := range 20 {
+		report(a.autoTune, "a", netip.AddrFrom4([4]byte{198, 51, 100, byte(i)}), 2000, 0, now)
+	}
+	a.autoTuneOnce(now)
+	if n := len(a.rules.scopes[autoTuneScope]); n != 20 || !a.autoTune.noRoom {
+		t.Fatalf("%d automatic rules, noRoom %v; want 20 and one left out", n, a.autoTune.noRoom)
+	}
+	push(t, a, "ctl", rules[:5]...)
+	a.autoTuneOnce(now.Add(time.Second))
+	if n := len(a.rules.scopes[autoTuneScope]); n != 21 || a.autoTune.noRoom {
+		t.Errorf("%d automatic rules, want 21 once there is room", n)
 	}
 }
 
@@ -281,8 +321,8 @@ func TestAutoTuneRulesAreNotPersisted(t *testing.T) {
 	push(t, a, "ctl", dropRule("r"))
 
 	restored := ruleStore{scopes: map[string]map[string]*apiv1.Rule{}}
-	if n, err := a.rulePersister.load(&restored, now); err != nil || n != 1 || restored.count(autoTuneScope) != 0 {
-		t.Errorf("restored %d rules, %d automatic, err %v; want only the pushed one", n, restored.count(autoTuneScope), err)
+	if n, err := a.rulePersister.load(&restored, now); err != nil || n != 1 || len(restored.scopes[autoTuneScope]) != 0 {
+		t.Errorf("restored %d rules, %d automatic, err %v; want only the pushed one", n, len(restored.scopes[autoTuneScope]), err)
 	}
 }
 
@@ -292,7 +332,7 @@ func TestDestinationSignalOnlyFromListedCollectors(t *testing.T) {
 	a.Config.ScrubClientNames = []string{"scrub-1"}
 	sig := func(dst []byte, secs uint32) *apiv1.Signal {
 		return &apiv1.Signal{Type: apiv1.SignalType_SIGNAL_SCRUB_DESTINATION,
-			ScrubDestination: &apiv1.ScrubDestination{DstIp: dst, SynPackets: 1, IntervalSeconds: secs}}
+			ScrubDestination: &apiv1.ScrubDestination{DstIp: dst, SynPackets: 1, IntervalMs: secs * 1000}}
 	}
 	connect := func(trusted bool) (string, *collectorStream) {
 		cs := &collectorStream{stream: newFakeCollectorStream(), certTrusted: trusted}

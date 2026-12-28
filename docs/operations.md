@@ -1021,11 +1021,12 @@ one. The analyzer checks every 10 seconds, on totals over the last
   rate stays above half the threshold.
 - `record` and `full` require `-scrub-client-names`: other clients could otherwise
   report a flood that does not exist, to have less recorded for an address. They
-  do not need `-enable-rule-api`.
+  do not need `-enable-rule-api`; without it, the analyzer's log shows what a
+  collector could not apply.
 - Rules pushed by you or a controller win for every option they set (the last
   `priority`, 4294967295, is reserved and refused in `TUNE` rules), and always get
-  their room: if they would not fit otherwise, all automatic rules are dropped until
-  there is room again. The scope `analyzer-auto` is reserved and shows in
+  their room: automatic rules that do not fit next to them are left out until there
+  is room again. The scope `analyzer-auto` is reserved and shows in
   `yeetctl rules list`.
 - With `-dry-run` or the kill switch, the analyzer only logs, and withdraws the
   automatic rules it had pushed.
@@ -1038,7 +1039,8 @@ one. The analyzer checks every 10 seconds, on totals over the last
   them takes its place, and a log line says when others are left out. A flood spread
   over a whole prefix, with little per address, is not detected; push a rule for
   the prefix instead.
-- It needs collectors of this release with `-fingerprint-interval` above 0. While a
+- It needs collectors of this release with `-fingerprint-interval` above 0 and
+  different host names. While a
   flood fills the fingerprint map, the totals are estimates.
 - `packetyeeter_auto_tune_destinations` shows how many destinations are tuned.
 
