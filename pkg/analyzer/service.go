@@ -102,8 +102,10 @@ type Config struct {
 	// InsecureRuleAPI serves the RPCs of checkRuleAccess without
 	// ControlClientNames, to every client that can connect. For labs.
 	InsecureRuleAPI bool
-	RuleStateDir    string // Persist pushed rules here across restarts; empty disables
-	Sustained       sustained.Config
+	// AutoTune pushes TUNE rules for attacked destinations by itself.
+	AutoTune     AutoTuneConfig
+	RuleStateDir string // Persist pushed rules here across restarts; empty disables
+	Sustained    sustained.Config
 
 	// TLS on the gRPC listener; zero value is plaintext.
 	TLS grpctls.ServerConfig
@@ -335,7 +337,8 @@ type Analyzer struct {
 	httpErrorMu      sync.Mutex
 
 	// WatchDecisions subscribers; nil when the API is disabled.
-	watch *watchHub
+	watch    *watchHub
+	autoTune *autoTuner // nil with -auto-tune off
 	// Desired scrub-mode runtime rules, by scope
 	rules         ruleStore
 	rulePersister *ruleStatePersister // nil unless -rule-state-dir is set
@@ -497,6 +500,9 @@ func New(cfg Config) (*Analyzer, error) {
 	if cfg.ScrubBroadcastRequiresTrustedEvidence && len(cfg.ScrubClientNames) == 0 {
 		return nil, errors.New("-scrub-broadcast-requires-trusted-evidence requires -scrub-client-names (it gates Broadcast to trusted scrub collectors)")
 	}
+	if err := cfg.AutoTune.validate(len(cfg.ScrubClientNames) > 0); err != nil {
+		return nil, err
+	}
 	grpcCreds, err := grpctls.NewServerCredentials(cfg.TLS, logrus.StandardLogger())
 	if err != nil {
 		return nil, fmt.Errorf("gRPC TLS: %w", err)
@@ -546,6 +552,9 @@ func New(cfg Config) (*Analyzer, error) {
 		ctx:                    ctx,
 		cancel:                 cancel,
 		startTime:              time.Now(),
+	}
+	if cfg.AutoTune.enabled() {
+		a.autoTune = newAutoTuner(cfg.AutoTune)
 	}
 	if cfg.EnableWatchAPI {
 		a.watch = newWatchHub(cfg.WatchMaxSubscribers, cfg.WatchBufferSize)
@@ -854,8 +863,14 @@ func (a *Analyzer) Start() error {
 	a.restoreSettings()
 	if a.Config.EnableRuleAPI {
 		a.logRuleAPIAccess()
+	}
+	if a.Config.EnableRuleAPI || a.autoTune != nil {
 		a.wg.Add(1)
 		go a.runRuleResync()
+	}
+	if a.autoTune != nil {
+		a.wg.Add(1)
+		go a.runAutoTune()
 	}
 
 	if a.Sustained != nil {
@@ -1090,6 +1105,11 @@ func (a *Analyzer) recvSignals(ctx context.Context, collectorID string, cs *coll
 
 		if sig.GetType() == apiv1.SignalType_SIGNAL_SCRUB_FINGERPRINT {
 			a.handleFingerprintSignal(collectorID, sig)
+			continue
+		}
+
+		if sig.GetType() == apiv1.SignalType_SIGNAL_SCRUB_DESTINATION {
+			a.handleDestinationSignal(collectorID, cs, sig)
 			continue
 		}
 

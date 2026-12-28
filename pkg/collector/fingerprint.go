@@ -31,6 +31,7 @@ const (
 type fingerprintStore interface {
 	SetFingerprintGeneration(gen uint32) error
 	DrainFingerprints(gen uint32) ([]ebpf.Fingerprint, error)
+	FingerprintOverflow() (uint64, error)
 }
 
 // fingerprinter alternates XDP between the two fingerprint maps, so one is
@@ -40,6 +41,7 @@ type fingerprinter struct {
 	gen    uint32
 	retry  uint32 // generation whose map was not fully drained; 0 = none
 	since  time.Time
+	missed uint64 // overflow counter at the last flip
 	settle time.Duration
 	sleep  func(time.Duration)
 	now    func() time.Time
@@ -98,6 +100,17 @@ func (f *fingerprinter) flip() ([]ebpf.Fingerprint, time.Duration, error) {
 		f.retry = old
 	}
 	return append(leftover, fps...), elapsed, errors.Join(retryErr, err)
+}
+
+// overflow returns how many packets found no room in a map since the last call.
+func (f *fingerprinter) overflow() (uint64, error) {
+	total, err := f.store.FingerprintOverflow()
+	if err != nil {
+		return 0, err
+	}
+	n := total - f.missed
+	f.missed = total
+	return n, nil
 }
 
 type fingerprintCut struct {
@@ -171,16 +184,13 @@ func compareFingerprints(a, b ebpf.Fingerprint) int {
 		cmp.Compare(ka.Proto, kb.Proto),
 		cmp.Compare(ka.DstPort, kb.DstPort),
 		cmp.Compare(ka.SizeBucket, kb.SizeBucket),
-		cmp.Compare(ka.TTLBucket, kb.TTLBucket),
+		cmp.Compare(ka.TTLSyn, kb.TTLSyn),
 		cmp.Compare(ka.Dropped, kb.Dropped),
 	)
 }
 
 func fingerprintSignal(collectorID string, fp ebpf.Fingerprint, interval time.Duration, now time.Time, seq int) *apiv1.Signal {
-	secs := uint32(interval.Round(time.Second) / time.Second)
-	if secs == 0 {
-		secs = 1
-	}
+	secs := intervalSeconds(interval)
 	return &apiv1.Signal{
 		Id:        fmt.Sprintf("fingerprint-%d-%d", now.UnixNano(), seq),
 		Timestamp: timestamppb.New(now),
@@ -194,14 +204,78 @@ func fingerprintSignal(collectorID string, fp ebpf.Fingerprint, interval time.Du
 			Protocol:        uint32(fp.Key.Proto),
 			DstPort:         uint32(fp.Key.DstPort),
 			SizeBucket:      uint32(fp.Key.SizeBucket),
-			TtlBucket:       uint32(fp.Key.TTLBucket),
+			TtlBucket:       uint32(fp.Key.TTLBucket()),
 			SrcNet:          fp.Key.SrcNetIP(),
 			Dropped:         fp.Key.Dropped != 0,
 			Packets:         fp.Packets,
 			Bytes:           fp.Bytes,
 			IntervalSeconds: secs,
+			TcpSyn:          fp.Key.Syn(),
 		},
 	}
+}
+
+// overflowMinShare is the share of all buckets (1/N) a destination needs to be
+// credited with packets that found no room in the map.
+const overflowMinShare = 10
+
+// destinationTotals sums the buckets of each destination and returns the
+// busiest limit ones. A flood from random sources fills the map with buckets of
+// its own, and most of its packets are then only counted in missed. They are
+// split by the number of buckets, not of packets, since only traffic that keeps
+// opening new buckets misses any.
+func destinationTotals(fps []ebpf.Fingerprint, missed uint64, interval time.Duration, limit int) []*apiv1.ScrubDestination {
+	type total struct {
+		*apiv1.ScrubDestination
+		buckets, dropped, syn uint64
+	}
+	secs := intervalSeconds(interval)
+	byDst := map[[17]byte]*total{}
+	for _, fp := range fps {
+		var k [17]byte
+		k[0] = fp.Key.Family
+		copy(k[1:], fp.Key.Dst[:])
+		d := byDst[k]
+		if d == nil {
+			d = &total{ScrubDestination: &apiv1.ScrubDestination{DstIp: fp.Key.DstIP(), IntervalSeconds: secs}}
+			byDst[k] = d
+		}
+		d.Packets += fp.Packets
+		d.buckets++
+		if fp.Key.Dropped != 0 {
+			d.DroppedPackets += fp.Packets
+			d.dropped++
+		}
+		if fp.Key.Syn() {
+			d.SynPackets += fp.Packets
+			d.syn++
+		}
+	}
+	out := make([]*apiv1.ScrubDestination, 0, len(byDst))
+	all := uint64(len(fps))
+	for _, d := range byDst {
+		if missed > 0 && d.buckets*overflowMinShare >= all {
+			share := func(buckets uint64) uint64 {
+				return uint64(float64(missed) * float64(buckets) / float64(all))
+			}
+			d.Packets += share(d.buckets)
+			d.DroppedPackets += share(d.dropped)
+			d.SynPackets += share(d.syn)
+		}
+		out = append(out, d.ScrubDestination)
+	}
+	slices.SortFunc(out, func(a, b *apiv1.ScrubDestination) int {
+		return cmp.Or(cmp.Compare(b.Packets, a.Packets), bytes.Compare(a.DstIp, b.DstIp))
+	})
+	return out[:min(len(out), limit)]
+}
+
+func intervalSeconds(d time.Duration) uint32 {
+	secs := uint32(d.Round(time.Second) / time.Second)
+	if secs == 0 {
+		return 1
+	}
+	return secs
 }
 
 func (c *Collector) runFingerprints() {
@@ -229,7 +303,12 @@ func (c *Collector) flushFingerprints() {
 			return
 		}
 	}
+	missed, err := c.fingerprints.overflow()
+	if err != nil {
+		c.Logger.WithError(err).Warn("Failed to read the fingerprint overflow counter; destination totals may be too low")
+	}
 	metrics.ScrubFingerprintBuckets.Set(float64(len(fps)))
+	totals := destinationTotals(fps, missed, elapsed, fingerprintMaxDestinations)
 	kept, cut := selectTopFingerprints(fps, c.Config.FingerprintTop, fingerprintMaxDestinations)
 	metrics.ScrubFingerprintCapped.WithLabelValues("bucket").Add(float64(cut.buckets))
 	metrics.ScrubFingerprintCapped.WithLabelValues("destination").Add(float64(cut.destinations))
@@ -238,6 +317,17 @@ func (c *Collector) flushFingerprints() {
 		return
 	}
 	now := time.Now()
+	// First, so that a nearly full queue drops buckets rather than totals.
+	for i, d := range totals {
+		c.offerSignal(&apiv1.Signal{
+			Id:        fmt.Sprintf("destination-%d-%d", now.UnixNano(), i),
+			Timestamp: timestamppb.New(now),
+			Type:      apiv1.SignalType_SIGNAL_SCRUB_DESTINATION,
+			Source:    apiv1.SignalSource_SOURCE_EBPF,
+			// Ip stays empty, as for fingerprints.
+			ScrubDestination: d,
+		})
+	}
 	for i, fp := range kept {
 		c.offerSignal(fingerprintSignal(c.collectorID, fp, elapsed, now, i))
 	}

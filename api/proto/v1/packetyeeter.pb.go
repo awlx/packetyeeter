@@ -66,6 +66,7 @@ const (
 	SignalType_SIGNAL_BASELINE_ANOMALY   SignalType = 52
 	// Scrub-mode signals
 	SignalType_SIGNAL_SCRUB_FINGERPRINT SignalType = 60 // per-destination traffic buckets, not scored
+	SignalType_SIGNAL_SCRUB_DESTINATION SignalType = 62 // per-destination totals, not scored
 	SignalType_SIGNAL_SCRUB_STATUS      SignalType = 61 // settings and rule state after each COMMAND_SET_RULES, not scored
 )
 
@@ -107,6 +108,7 @@ var (
 		51: "SIGNAL_ENTROPY_ANOMALY",
 		52: "SIGNAL_BASELINE_ANOMALY",
 		60: "SIGNAL_SCRUB_FINGERPRINT",
+		62: "SIGNAL_SCRUB_DESTINATION",
 		61: "SIGNAL_SCRUB_STATUS",
 	}
 	SignalType_value = map[string]int32{
@@ -145,6 +147,7 @@ var (
 		"SIGNAL_ENTROPY_ANOMALY":        51,
 		"SIGNAL_BASELINE_ANOMALY":       52,
 		"SIGNAL_SCRUB_FINGERPRINT":      60,
+		"SIGNAL_SCRUB_DESTINATION":      62,
 		"SIGNAL_SCRUB_STATUS":           61,
 	}
 )
@@ -707,8 +710,10 @@ type Signal struct {
 	// blocks no address on a scrub collector's packet evidence without it.
 	// Host-mode collectors leave it unset.
 	SourceVerified bool `protobuf:"varint,19,opt,name=source_verified,json=sourceVerified,proto3" json:"source_verified,omitempty"`
-	unknownFields  protoimpl.UnknownFields
-	sizeCache      protoimpl.SizeCache
+	// SIGNAL_SCRUB_DESTINATION: totals for one destination.
+	ScrubDestination *ScrubDestination `protobuf:"bytes,20,opt,name=scrub_destination,json=scrubDestination,proto3" json:"scrub_destination,omitempty"`
+	unknownFields    protoimpl.UnknownFields
+	sizeCache        protoimpl.SizeCache
 }
 
 func (x *Signal) Reset() {
@@ -872,6 +877,13 @@ func (x *Signal) GetSourceVerified() bool {
 		return x.SourceVerified
 	}
 	return false
+}
+
+func (x *Signal) GetScrubDestination() *ScrubDestination {
+	if x != nil {
+		return x.ScrubDestination
+	}
+	return nil
 }
 
 type HTTPContext struct {
@@ -3820,6 +3832,7 @@ type ScrubFingerprint struct {
 	Packets         uint64                 `protobuf:"varint,9,opt,name=packets,proto3" json:"packets,omitempty"`
 	IntervalSeconds uint32                 `protobuf:"varint,10,opt,name=interval_seconds,json=intervalSeconds,proto3" json:"interval_seconds,omitempty"`
 	Bytes           uint64                 `protobuf:"varint,11,opt,name=bytes,proto3" json:"bytes,omitempty"`
+	TcpSyn          bool                   `protobuf:"varint,13,opt,name=tcp_syn,json=tcpSyn,proto3" json:"tcp_syn,omitempty"` // TCP SYNs without ACK; 12 is used by another pending change
 	unknownFields   protoimpl.UnknownFields
 	sizeCache       protoimpl.SizeCache
 }
@@ -3931,6 +3944,92 @@ func (x *ScrubFingerprint) GetBytes() uint64 {
 	return 0
 }
 
+func (x *ScrubFingerprint) GetTcpSyn() bool {
+	if x != nil {
+		return x.TcpSyn
+	}
+	return false
+}
+
+// ScrubDestination is what a scrub collector saw for one destination over one
+// interval, all buckets together. During a flood that fills the fingerprint map
+// the numbers are estimates.
+type ScrubDestination struct {
+	state           protoimpl.MessageState `protogen:"open.v1"`
+	DstIp           []byte                 `protobuf:"bytes,1,opt,name=dst_ip,json=dstIp,proto3" json:"dst_ip,omitempty"`
+	Packets         uint64                 `protobuf:"varint,2,opt,name=packets,proto3" json:"packets,omitempty"`
+	DroppedPackets  uint64                 `protobuf:"varint,3,opt,name=dropped_packets,json=droppedPackets,proto3" json:"dropped_packets,omitempty"` // included in packets
+	SynPackets      uint64                 `protobuf:"varint,4,opt,name=syn_packets,json=synPackets,proto3" json:"syn_packets,omitempty"`             // TCP SYNs without ACK, dropped or not
+	IntervalSeconds uint32                 `protobuf:"varint,5,opt,name=interval_seconds,json=intervalSeconds,proto3" json:"interval_seconds,omitempty"`
+	unknownFields   protoimpl.UnknownFields
+	sizeCache       protoimpl.SizeCache
+}
+
+func (x *ScrubDestination) Reset() {
+	*x = ScrubDestination{}
+	mi := &file_v1_packetyeeter_proto_msgTypes[41]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ScrubDestination) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ScrubDestination) ProtoMessage() {}
+
+func (x *ScrubDestination) ProtoReflect() protoreflect.Message {
+	mi := &file_v1_packetyeeter_proto_msgTypes[41]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ScrubDestination.ProtoReflect.Descriptor instead.
+func (*ScrubDestination) Descriptor() ([]byte, []int) {
+	return file_v1_packetyeeter_proto_rawDescGZIP(), []int{41}
+}
+
+func (x *ScrubDestination) GetDstIp() []byte {
+	if x != nil {
+		return x.DstIp
+	}
+	return nil
+}
+
+func (x *ScrubDestination) GetPackets() uint64 {
+	if x != nil {
+		return x.Packets
+	}
+	return 0
+}
+
+func (x *ScrubDestination) GetDroppedPackets() uint64 {
+	if x != nil {
+		return x.DroppedPackets
+	}
+	return 0
+}
+
+func (x *ScrubDestination) GetSynPackets() uint64 {
+	if x != nil {
+		return x.SynPackets
+	}
+	return 0
+}
+
+func (x *ScrubDestination) GetIntervalSeconds() uint32 {
+	if x != nil {
+		return x.IntervalSeconds
+	}
+	return 0
+}
+
 type WatchRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Subscriber    string                 `protobuf:"bytes,1,opt,name=subscriber,proto3" json:"subscriber,omitempty"` // name for logs and metrics
@@ -3940,7 +4039,7 @@ type WatchRequest struct {
 
 func (x *WatchRequest) Reset() {
 	*x = WatchRequest{}
-	mi := &file_v1_packetyeeter_proto_msgTypes[41]
+	mi := &file_v1_packetyeeter_proto_msgTypes[42]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3952,7 +4051,7 @@ func (x *WatchRequest) String() string {
 func (*WatchRequest) ProtoMessage() {}
 
 func (x *WatchRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_v1_packetyeeter_proto_msgTypes[41]
+	mi := &file_v1_packetyeeter_proto_msgTypes[42]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3965,7 +4064,7 @@ func (x *WatchRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use WatchRequest.ProtoReflect.Descriptor instead.
 func (*WatchRequest) Descriptor() ([]byte, []int) {
-	return file_v1_packetyeeter_proto_rawDescGZIP(), []int{41}
+	return file_v1_packetyeeter_proto_rawDescGZIP(), []int{42}
 }
 
 func (x *WatchRequest) GetSubscriber() string {
@@ -3989,7 +4088,7 @@ type Decision struct {
 
 func (x *Decision) Reset() {
 	*x = Decision{}
-	mi := &file_v1_packetyeeter_proto_msgTypes[42]
+	mi := &file_v1_packetyeeter_proto_msgTypes[43]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4001,7 +4100,7 @@ func (x *Decision) String() string {
 func (*Decision) ProtoMessage() {}
 
 func (x *Decision) ProtoReflect() protoreflect.Message {
-	mi := &file_v1_packetyeeter_proto_msgTypes[42]
+	mi := &file_v1_packetyeeter_proto_msgTypes[43]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4014,7 +4113,7 @@ func (x *Decision) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Decision.ProtoReflect.Descriptor instead.
 func (*Decision) Descriptor() ([]byte, []int) {
-	return file_v1_packetyeeter_proto_rawDescGZIP(), []int{42}
+	return file_v1_packetyeeter_proto_rawDescGZIP(), []int{43}
 }
 
 func (x *Decision) GetKind() isDecision_Kind {
@@ -4087,7 +4186,7 @@ type CampaignObservation struct {
 
 func (x *CampaignObservation) Reset() {
 	*x = CampaignObservation{}
-	mi := &file_v1_packetyeeter_proto_msgTypes[43]
+	mi := &file_v1_packetyeeter_proto_msgTypes[44]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4099,7 +4198,7 @@ func (x *CampaignObservation) String() string {
 func (*CampaignObservation) ProtoMessage() {}
 
 func (x *CampaignObservation) ProtoReflect() protoreflect.Message {
-	mi := &file_v1_packetyeeter_proto_msgTypes[43]
+	mi := &file_v1_packetyeeter_proto_msgTypes[44]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4112,7 +4211,7 @@ func (x *CampaignObservation) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CampaignObservation.ProtoReflect.Descriptor instead.
 func (*CampaignObservation) Descriptor() ([]byte, []int) {
-	return file_v1_packetyeeter_proto_rawDescGZIP(), []int{43}
+	return file_v1_packetyeeter_proto_rawDescGZIP(), []int{44}
 }
 
 func (x *CampaignObservation) GetVector() string {
@@ -4161,7 +4260,7 @@ var File_v1_packetyeeter_proto protoreflect.FileDescriptor
 
 const file_v1_packetyeeter_proto_rawDesc = "" +
 	"\n" +
-	"\x15v1/packetyeeter.proto\x12\x0fpacketyeeter.v1\x1a\x1fgoogle/protobuf/timestamp.proto\x1a\x1bgoogle/protobuf/empty.proto\"\xc9\x06\n" +
+	"\x15v1/packetyeeter.proto\x12\x0fpacketyeeter.v1\x1a\x1fgoogle/protobuf/timestamp.proto\x1a\x1bgoogle/protobuf/empty.proto\"\x99\a\n" +
 	"\x06Signal\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\tR\x02id\x128\n" +
 	"\ttimestamp\x18\x02 \x01(\v2\x1a.google.protobuf.TimestampR\ttimestamp\x12/\n" +
@@ -4183,7 +4282,8 @@ const file_v1_packetyeeter_proto_rawDesc = "" +
 	"\x0eegress_context\x18\x10 \x01(\v2\x1e.packetyeeter.v1.EgressContextR\regressContext\x12C\n" +
 	"\vfingerprint\x18\x11 \x01(\v2!.packetyeeter.v1.ScrubFingerprintR\vfingerprint\x12?\n" +
 	"\fscrub_status\x18\x12 \x01(\v2\x1c.packetyeeter.v1.ScrubStatusR\vscrubStatus\x12'\n" +
-	"\x0fsource_verified\x18\x13 \x01(\bR\x0esourceVerified\x1a;\n" +
+	"\x0fsource_verified\x18\x13 \x01(\bR\x0esourceVerified\x12N\n" +
+	"\x11scrub_destination\x18\x14 \x01(\v2!.packetyeeter.v1.ScrubDestinationR\x10scrubDestination\x1a;\n" +
 	"\rMetadataEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\xb2\x05\n" +
@@ -4479,7 +4579,7 @@ const file_v1_packetyeeter_proto_rawDesc = "" +
 	"components\x1a=\n" +
 	"\x0fComponentsEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
-	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\xd1\x02\n" +
+	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\xea\x02\n" +
 	"\x10ScrubFingerprint\x12!\n" +
 	"\fcollector_id\x18\x01 \x01(\tR\vcollectorId\x12\x15\n" +
 	"\x06dst_ip\x18\x02 \x01(\fR\x05dstIp\x12\x1a\n" +
@@ -4494,7 +4594,15 @@ const file_v1_packetyeeter_proto_rawDesc = "" +
 	"\apackets\x18\t \x01(\x04R\apackets\x12)\n" +
 	"\x10interval_seconds\x18\n" +
 	" \x01(\rR\x0fintervalSeconds\x12\x14\n" +
-	"\x05bytes\x18\v \x01(\x04R\x05bytes\".\n" +
+	"\x05bytes\x18\v \x01(\x04R\x05bytes\x12\x17\n" +
+	"\atcp_syn\x18\r \x01(\bR\x06tcpSyn\"\xb8\x01\n" +
+	"\x10ScrubDestination\x12\x15\n" +
+	"\x06dst_ip\x18\x01 \x01(\fR\x05dstIp\x12\x18\n" +
+	"\apackets\x18\x02 \x01(\x04R\apackets\x12'\n" +
+	"\x0fdropped_packets\x18\x03 \x01(\x04R\x0edroppedPackets\x12\x1f\n" +
+	"\vsyn_packets\x18\x04 \x01(\x04R\n" +
+	"synPackets\x12)\n" +
+	"\x10interval_seconds\x18\x05 \x01(\rR\x0fintervalSeconds\".\n" +
 	"\fWatchRequest\x12\x1e\n" +
 	"\n" +
 	"subscriber\x18\x01 \x01(\tR\n" +
@@ -4512,7 +4620,7 @@ const file_v1_packetyeeter_proto_rawDesc = "" +
 	"dst_prefix\x18\x04 \x01(\tR\tdstPrefix\x12\x19\n" +
 	"\brate_pps\x18\x05 \x01(\x01R\aratePps\x12;\n" +
 	"\vobserved_at\x18\x06 \x01(\v2\x1a.google.protobuf.TimestampR\n" +
-	"observedAt*\xbc\a\n" +
+	"observedAt*\xda\a\n" +
 	"\n" +
 	"SignalType\x12\x12\n" +
 	"\x0eSIGNAL_UNKNOWN\x10\x00\x12\x14\n" +
@@ -4550,7 +4658,8 @@ const file_v1_packetyeeter_proto_rawDesc = "" +
 	"\x19SIGNAL_CLOCK_SKEW_ANOMALY\x102\x12\x1a\n" +
 	"\x16SIGNAL_ENTROPY_ANOMALY\x103\x12\x1b\n" +
 	"\x17SIGNAL_BASELINE_ANOMALY\x104\x12\x1c\n" +
-	"\x18SIGNAL_SCRUB_FINGERPRINT\x10<\x12\x17\n" +
+	"\x18SIGNAL_SCRUB_FINGERPRINT\x10<\x12\x1c\n" +
+	"\x18SIGNAL_SCRUB_DESTINATION\x10>\x12\x17\n" +
 	"\x13SIGNAL_SCRUB_STATUS\x10=*\x87\x01\n" +
 	"\fSignalSource\x12\x12\n" +
 	"\x0eSOURCE_UNKNOWN\x10\x00\x12\x0f\n" +
@@ -4641,7 +4750,7 @@ func file_v1_packetyeeter_proto_rawDescGZIP() []byte {
 }
 
 var file_v1_packetyeeter_proto_enumTypes = make([]protoimpl.EnumInfo, 10)
-var file_v1_packetyeeter_proto_msgTypes = make([]protoimpl.MessageInfo, 48)
+var file_v1_packetyeeter_proto_msgTypes = make([]protoimpl.MessageInfo, 49)
 var file_v1_packetyeeter_proto_goTypes = []any{
 	(SignalType)(0),                     // 0: packetyeeter.v1.SignalType
 	(SignalSource)(0),                   // 1: packetyeeter.v1.SignalSource
@@ -4694,106 +4803,108 @@ var file_v1_packetyeeter_proto_goTypes = []any{
 	(*BlockReport)(nil),                 // 48: packetyeeter.v1.BlockReport
 	(*HealthResponse)(nil),              // 49: packetyeeter.v1.HealthResponse
 	(*ScrubFingerprint)(nil),            // 50: packetyeeter.v1.ScrubFingerprint
-	(*WatchRequest)(nil),                // 51: packetyeeter.v1.WatchRequest
-	(*Decision)(nil),                    // 52: packetyeeter.v1.Decision
-	(*CampaignObservation)(nil),         // 53: packetyeeter.v1.CampaignObservation
-	nil,                                 // 54: packetyeeter.v1.Signal.MetadataEntry
-	nil,                                 // 55: packetyeeter.v1.GetScrubSettingsResponse.ExpiresAtEntry
-	nil,                                 // 56: packetyeeter.v1.UpdateScrubSettingsResponse.ExpiresAtEntry
-	nil,                                 // 57: packetyeeter.v1.HealthResponse.ComponentsEntry
-	(*timestamppb.Timestamp)(nil),       // 58: google.protobuf.Timestamp
-	(*emptypb.Empty)(nil),               // 59: google.protobuf.Empty
+	(*ScrubDestination)(nil),            // 51: packetyeeter.v1.ScrubDestination
+	(*WatchRequest)(nil),                // 52: packetyeeter.v1.WatchRequest
+	(*Decision)(nil),                    // 53: packetyeeter.v1.Decision
+	(*CampaignObservation)(nil),         // 54: packetyeeter.v1.CampaignObservation
+	nil,                                 // 55: packetyeeter.v1.Signal.MetadataEntry
+	nil,                                 // 56: packetyeeter.v1.GetScrubSettingsResponse.ExpiresAtEntry
+	nil,                                 // 57: packetyeeter.v1.UpdateScrubSettingsResponse.ExpiresAtEntry
+	nil,                                 // 58: packetyeeter.v1.HealthResponse.ComponentsEntry
+	(*timestamppb.Timestamp)(nil),       // 59: google.protobuf.Timestamp
+	(*emptypb.Empty)(nil),               // 60: google.protobuf.Empty
 }
 var file_v1_packetyeeter_proto_depIdxs = []int32{
-	58, // 0: packetyeeter.v1.Signal.timestamp:type_name -> google.protobuf.Timestamp
+	59, // 0: packetyeeter.v1.Signal.timestamp:type_name -> google.protobuf.Timestamp
 	0,  // 1: packetyeeter.v1.Signal.type:type_name -> packetyeeter.v1.SignalType
 	1,  // 2: packetyeeter.v1.Signal.source:type_name -> packetyeeter.v1.SignalSource
-	54, // 3: packetyeeter.v1.Signal.metadata:type_name -> packetyeeter.v1.Signal.MetadataEntry
+	55, // 3: packetyeeter.v1.Signal.metadata:type_name -> packetyeeter.v1.Signal.MetadataEntry
 	11, // 4: packetyeeter.v1.Signal.http_context:type_name -> packetyeeter.v1.HTTPContext
 	12, // 5: packetyeeter.v1.Signal.tcp_context:type_name -> packetyeeter.v1.TCPContext
 	13, // 6: packetyeeter.v1.Signal.egress_context:type_name -> packetyeeter.v1.EgressContext
 	50, // 7: packetyeeter.v1.Signal.fingerprint:type_name -> packetyeeter.v1.ScrubFingerprint
 	29, // 8: packetyeeter.v1.Signal.scrub_status:type_name -> packetyeeter.v1.ScrubStatus
-	58, // 9: packetyeeter.v1.Command.timestamp:type_name -> google.protobuf.Timestamp
-	2,  // 10: packetyeeter.v1.Command.type:type_name -> packetyeeter.v1.CommandType
-	35, // 11: packetyeeter.v1.Command.rules:type_name -> packetyeeter.v1.RuleSetDelta
-	28, // 12: packetyeeter.v1.Command.settings:type_name -> packetyeeter.v1.ScrubSettingsUpdate
-	17, // 13: packetyeeter.v1.Rule.src_ports:type_name -> packetyeeter.v1.PortRange
-	17, // 14: packetyeeter.v1.Rule.dst_ports:type_name -> packetyeeter.v1.PortRange
-	17, // 15: packetyeeter.v1.Rule.pkt_len:type_name -> packetyeeter.v1.PortRange
-	3,  // 16: packetyeeter.v1.Rule.action:type_name -> packetyeeter.v1.RuleAction
-	58, // 17: packetyeeter.v1.Rule.expires_at:type_name -> google.protobuf.Timestamp
-	16, // 18: packetyeeter.v1.Rule.tuning:type_name -> packetyeeter.v1.RuleTuning
-	6,  // 19: packetyeeter.v1.RuleTuning.syn_cookie_mode:type_name -> packetyeeter.v1.SynCookieMode
-	15, // 20: packetyeeter.v1.RuleSet.rules:type_name -> packetyeeter.v1.Rule
-	18, // 21: packetyeeter.v1.ListRulesResponse.rule_sets:type_name -> packetyeeter.v1.RuleSet
-	15, // 22: packetyeeter.v1.UpdateRulesRequest.upsert:type_name -> packetyeeter.v1.Rule
-	5,  // 23: packetyeeter.v1.ScrubSettings.udp_fragment_mode:type_name -> packetyeeter.v1.UdpFragmentMode
-	6,  // 24: packetyeeter.v1.ScrubSettings.syn_cookie_mode:type_name -> packetyeeter.v1.SynCookieMode
-	7,  // 25: packetyeeter.v1.ScrubSettings.syn_cookie_style:type_name -> packetyeeter.v1.SynCookieStyle
-	25, // 26: packetyeeter.v1.ScrubSettings.allowlist:type_name -> packetyeeter.v1.CidrList
-	26, // 27: packetyeeter.v1.ScrubSettings.policy:type_name -> packetyeeter.v1.PolicyList
-	27, // 28: packetyeeter.v1.PolicyList.entries:type_name -> packetyeeter.v1.PolicyEntry
-	4,  // 29: packetyeeter.v1.PolicyEntry.action:type_name -> packetyeeter.v1.PolicyAction
-	24, // 30: packetyeeter.v1.ScrubSettingsUpdate.overrides:type_name -> packetyeeter.v1.ScrubSettings
-	24, // 31: packetyeeter.v1.ScrubStatus.startup:type_name -> packetyeeter.v1.ScrubSettings
-	24, // 32: packetyeeter.v1.ScrubStatus.effective:type_name -> packetyeeter.v1.ScrubSettings
-	24, // 33: packetyeeter.v1.GetScrubSettingsResponse.overrides:type_name -> packetyeeter.v1.ScrubSettings
-	32, // 34: packetyeeter.v1.GetScrubSettingsResponse.collectors:type_name -> packetyeeter.v1.ScrubCollector
-	55, // 35: packetyeeter.v1.GetScrubSettingsResponse.expires_at:type_name -> packetyeeter.v1.GetScrubSettingsResponse.ExpiresAtEntry
-	29, // 36: packetyeeter.v1.ScrubCollector.status:type_name -> packetyeeter.v1.ScrubStatus
-	58, // 37: packetyeeter.v1.ScrubCollector.reported_at:type_name -> google.protobuf.Timestamp
-	24, // 38: packetyeeter.v1.UpdateScrubSettingsRequest.set:type_name -> packetyeeter.v1.ScrubSettings
-	58, // 39: packetyeeter.v1.UpdateScrubSettingsRequest.expires_at:type_name -> google.protobuf.Timestamp
-	24, // 40: packetyeeter.v1.UpdateScrubSettingsResponse.overrides:type_name -> packetyeeter.v1.ScrubSettings
-	56, // 41: packetyeeter.v1.UpdateScrubSettingsResponse.expires_at:type_name -> packetyeeter.v1.UpdateScrubSettingsResponse.ExpiresAtEntry
-	15, // 42: packetyeeter.v1.RuleSetDelta.upsert:type_name -> packetyeeter.v1.Rule
-	8,  // 43: packetyeeter.v1.BotVerifyResponse.category:type_name -> packetyeeter.v1.BotCategory
-	58, // 44: packetyeeter.v1.ReputationResponse.last_seen:type_name -> google.protobuf.Timestamp
-	58, // 45: packetyeeter.v1.BlockReport.timestamp:type_name -> google.protobuf.Timestamp
-	58, // 46: packetyeeter.v1.HealthResponse.uptime_since:type_name -> google.protobuf.Timestamp
-	57, // 47: packetyeeter.v1.HealthResponse.components:type_name -> packetyeeter.v1.HealthResponse.ComponentsEntry
-	14, // 48: packetyeeter.v1.Decision.command:type_name -> packetyeeter.v1.Command
-	53, // 49: packetyeeter.v1.Decision.campaign:type_name -> packetyeeter.v1.CampaignObservation
-	50, // 50: packetyeeter.v1.Decision.fingerprint:type_name -> packetyeeter.v1.ScrubFingerprint
-	58, // 51: packetyeeter.v1.CampaignObservation.observed_at:type_name -> google.protobuf.Timestamp
-	58, // 52: packetyeeter.v1.GetScrubSettingsResponse.ExpiresAtEntry.value:type_name -> google.protobuf.Timestamp
-	58, // 53: packetyeeter.v1.UpdateScrubSettingsResponse.ExpiresAtEntry.value:type_name -> google.protobuf.Timestamp
-	10, // 54: packetyeeter.v1.AnalyzerService.StreamSignals:input_type -> packetyeeter.v1.Signal
-	36, // 55: packetyeeter.v1.AnalyzerService.LookupJA4H:input_type -> packetyeeter.v1.JA4HLookupRequest
-	38, // 56: packetyeeter.v1.AnalyzerService.LookupJA4T:input_type -> packetyeeter.v1.JA4TLookupRequest
-	40, // 57: packetyeeter.v1.AnalyzerService.VerifyBot:input_type -> packetyeeter.v1.BotVerifyRequest
-	42, // 58: packetyeeter.v1.AnalyzerService.VerifyAICrawler:input_type -> packetyeeter.v1.AICrawlerVerifyRequest
-	44, // 59: packetyeeter.v1.AnalyzerService.GetThreatIntel:input_type -> packetyeeter.v1.ThreatIntelRequest
-	46, // 60: packetyeeter.v1.AnalyzerService.GetReputation:input_type -> packetyeeter.v1.ReputationRequest
-	48, // 61: packetyeeter.v1.AnalyzerService.ReportBlock:input_type -> packetyeeter.v1.BlockReport
-	59, // 62: packetyeeter.v1.AnalyzerService.Health:input_type -> google.protobuf.Empty
-	18, // 63: packetyeeter.v1.AnalyzerService.PushRules:input_type -> packetyeeter.v1.RuleSet
-	20, // 64: packetyeeter.v1.AnalyzerService.ListRules:input_type -> packetyeeter.v1.ListRulesRequest
-	22, // 65: packetyeeter.v1.AnalyzerService.UpdateRules:input_type -> packetyeeter.v1.UpdateRulesRequest
-	30, // 66: packetyeeter.v1.AnalyzerService.GetScrubSettings:input_type -> packetyeeter.v1.GetScrubSettingsRequest
-	33, // 67: packetyeeter.v1.AnalyzerService.UpdateScrubSettings:input_type -> packetyeeter.v1.UpdateScrubSettingsRequest
-	51, // 68: packetyeeter.v1.AnalyzerService.WatchDecisions:input_type -> packetyeeter.v1.WatchRequest
-	14, // 69: packetyeeter.v1.AnalyzerService.StreamSignals:output_type -> packetyeeter.v1.Command
-	37, // 70: packetyeeter.v1.AnalyzerService.LookupJA4H:output_type -> packetyeeter.v1.JA4HLookupResponse
-	39, // 71: packetyeeter.v1.AnalyzerService.LookupJA4T:output_type -> packetyeeter.v1.JA4TLookupResponse
-	41, // 72: packetyeeter.v1.AnalyzerService.VerifyBot:output_type -> packetyeeter.v1.BotVerifyResponse
-	43, // 73: packetyeeter.v1.AnalyzerService.VerifyAICrawler:output_type -> packetyeeter.v1.AICrawlerVerifyResponse
-	45, // 74: packetyeeter.v1.AnalyzerService.GetThreatIntel:output_type -> packetyeeter.v1.ThreatIntelResponse
-	47, // 75: packetyeeter.v1.AnalyzerService.GetReputation:output_type -> packetyeeter.v1.ReputationResponse
-	59, // 76: packetyeeter.v1.AnalyzerService.ReportBlock:output_type -> google.protobuf.Empty
-	49, // 77: packetyeeter.v1.AnalyzerService.Health:output_type -> packetyeeter.v1.HealthResponse
-	19, // 78: packetyeeter.v1.AnalyzerService.PushRules:output_type -> packetyeeter.v1.PushRulesAck
-	21, // 79: packetyeeter.v1.AnalyzerService.ListRules:output_type -> packetyeeter.v1.ListRulesResponse
-	23, // 80: packetyeeter.v1.AnalyzerService.UpdateRules:output_type -> packetyeeter.v1.UpdateRulesResponse
-	31, // 81: packetyeeter.v1.AnalyzerService.GetScrubSettings:output_type -> packetyeeter.v1.GetScrubSettingsResponse
-	34, // 82: packetyeeter.v1.AnalyzerService.UpdateScrubSettings:output_type -> packetyeeter.v1.UpdateScrubSettingsResponse
-	52, // 83: packetyeeter.v1.AnalyzerService.WatchDecisions:output_type -> packetyeeter.v1.Decision
-	69, // [69:84] is the sub-list for method output_type
-	54, // [54:69] is the sub-list for method input_type
-	54, // [54:54] is the sub-list for extension type_name
-	54, // [54:54] is the sub-list for extension extendee
-	0,  // [0:54] is the sub-list for field type_name
+	51, // 9: packetyeeter.v1.Signal.scrub_destination:type_name -> packetyeeter.v1.ScrubDestination
+	59, // 10: packetyeeter.v1.Command.timestamp:type_name -> google.protobuf.Timestamp
+	2,  // 11: packetyeeter.v1.Command.type:type_name -> packetyeeter.v1.CommandType
+	35, // 12: packetyeeter.v1.Command.rules:type_name -> packetyeeter.v1.RuleSetDelta
+	28, // 13: packetyeeter.v1.Command.settings:type_name -> packetyeeter.v1.ScrubSettingsUpdate
+	17, // 14: packetyeeter.v1.Rule.src_ports:type_name -> packetyeeter.v1.PortRange
+	17, // 15: packetyeeter.v1.Rule.dst_ports:type_name -> packetyeeter.v1.PortRange
+	17, // 16: packetyeeter.v1.Rule.pkt_len:type_name -> packetyeeter.v1.PortRange
+	3,  // 17: packetyeeter.v1.Rule.action:type_name -> packetyeeter.v1.RuleAction
+	59, // 18: packetyeeter.v1.Rule.expires_at:type_name -> google.protobuf.Timestamp
+	16, // 19: packetyeeter.v1.Rule.tuning:type_name -> packetyeeter.v1.RuleTuning
+	6,  // 20: packetyeeter.v1.RuleTuning.syn_cookie_mode:type_name -> packetyeeter.v1.SynCookieMode
+	15, // 21: packetyeeter.v1.RuleSet.rules:type_name -> packetyeeter.v1.Rule
+	18, // 22: packetyeeter.v1.ListRulesResponse.rule_sets:type_name -> packetyeeter.v1.RuleSet
+	15, // 23: packetyeeter.v1.UpdateRulesRequest.upsert:type_name -> packetyeeter.v1.Rule
+	5,  // 24: packetyeeter.v1.ScrubSettings.udp_fragment_mode:type_name -> packetyeeter.v1.UdpFragmentMode
+	6,  // 25: packetyeeter.v1.ScrubSettings.syn_cookie_mode:type_name -> packetyeeter.v1.SynCookieMode
+	7,  // 26: packetyeeter.v1.ScrubSettings.syn_cookie_style:type_name -> packetyeeter.v1.SynCookieStyle
+	25, // 27: packetyeeter.v1.ScrubSettings.allowlist:type_name -> packetyeeter.v1.CidrList
+	26, // 28: packetyeeter.v1.ScrubSettings.policy:type_name -> packetyeeter.v1.PolicyList
+	27, // 29: packetyeeter.v1.PolicyList.entries:type_name -> packetyeeter.v1.PolicyEntry
+	4,  // 30: packetyeeter.v1.PolicyEntry.action:type_name -> packetyeeter.v1.PolicyAction
+	24, // 31: packetyeeter.v1.ScrubSettingsUpdate.overrides:type_name -> packetyeeter.v1.ScrubSettings
+	24, // 32: packetyeeter.v1.ScrubStatus.startup:type_name -> packetyeeter.v1.ScrubSettings
+	24, // 33: packetyeeter.v1.ScrubStatus.effective:type_name -> packetyeeter.v1.ScrubSettings
+	24, // 34: packetyeeter.v1.GetScrubSettingsResponse.overrides:type_name -> packetyeeter.v1.ScrubSettings
+	32, // 35: packetyeeter.v1.GetScrubSettingsResponse.collectors:type_name -> packetyeeter.v1.ScrubCollector
+	56, // 36: packetyeeter.v1.GetScrubSettingsResponse.expires_at:type_name -> packetyeeter.v1.GetScrubSettingsResponse.ExpiresAtEntry
+	29, // 37: packetyeeter.v1.ScrubCollector.status:type_name -> packetyeeter.v1.ScrubStatus
+	59, // 38: packetyeeter.v1.ScrubCollector.reported_at:type_name -> google.protobuf.Timestamp
+	24, // 39: packetyeeter.v1.UpdateScrubSettingsRequest.set:type_name -> packetyeeter.v1.ScrubSettings
+	59, // 40: packetyeeter.v1.UpdateScrubSettingsRequest.expires_at:type_name -> google.protobuf.Timestamp
+	24, // 41: packetyeeter.v1.UpdateScrubSettingsResponse.overrides:type_name -> packetyeeter.v1.ScrubSettings
+	57, // 42: packetyeeter.v1.UpdateScrubSettingsResponse.expires_at:type_name -> packetyeeter.v1.UpdateScrubSettingsResponse.ExpiresAtEntry
+	15, // 43: packetyeeter.v1.RuleSetDelta.upsert:type_name -> packetyeeter.v1.Rule
+	8,  // 44: packetyeeter.v1.BotVerifyResponse.category:type_name -> packetyeeter.v1.BotCategory
+	59, // 45: packetyeeter.v1.ReputationResponse.last_seen:type_name -> google.protobuf.Timestamp
+	59, // 46: packetyeeter.v1.BlockReport.timestamp:type_name -> google.protobuf.Timestamp
+	59, // 47: packetyeeter.v1.HealthResponse.uptime_since:type_name -> google.protobuf.Timestamp
+	58, // 48: packetyeeter.v1.HealthResponse.components:type_name -> packetyeeter.v1.HealthResponse.ComponentsEntry
+	14, // 49: packetyeeter.v1.Decision.command:type_name -> packetyeeter.v1.Command
+	54, // 50: packetyeeter.v1.Decision.campaign:type_name -> packetyeeter.v1.CampaignObservation
+	50, // 51: packetyeeter.v1.Decision.fingerprint:type_name -> packetyeeter.v1.ScrubFingerprint
+	59, // 52: packetyeeter.v1.CampaignObservation.observed_at:type_name -> google.protobuf.Timestamp
+	59, // 53: packetyeeter.v1.GetScrubSettingsResponse.ExpiresAtEntry.value:type_name -> google.protobuf.Timestamp
+	59, // 54: packetyeeter.v1.UpdateScrubSettingsResponse.ExpiresAtEntry.value:type_name -> google.protobuf.Timestamp
+	10, // 55: packetyeeter.v1.AnalyzerService.StreamSignals:input_type -> packetyeeter.v1.Signal
+	36, // 56: packetyeeter.v1.AnalyzerService.LookupJA4H:input_type -> packetyeeter.v1.JA4HLookupRequest
+	38, // 57: packetyeeter.v1.AnalyzerService.LookupJA4T:input_type -> packetyeeter.v1.JA4TLookupRequest
+	40, // 58: packetyeeter.v1.AnalyzerService.VerifyBot:input_type -> packetyeeter.v1.BotVerifyRequest
+	42, // 59: packetyeeter.v1.AnalyzerService.VerifyAICrawler:input_type -> packetyeeter.v1.AICrawlerVerifyRequest
+	44, // 60: packetyeeter.v1.AnalyzerService.GetThreatIntel:input_type -> packetyeeter.v1.ThreatIntelRequest
+	46, // 61: packetyeeter.v1.AnalyzerService.GetReputation:input_type -> packetyeeter.v1.ReputationRequest
+	48, // 62: packetyeeter.v1.AnalyzerService.ReportBlock:input_type -> packetyeeter.v1.BlockReport
+	60, // 63: packetyeeter.v1.AnalyzerService.Health:input_type -> google.protobuf.Empty
+	18, // 64: packetyeeter.v1.AnalyzerService.PushRules:input_type -> packetyeeter.v1.RuleSet
+	20, // 65: packetyeeter.v1.AnalyzerService.ListRules:input_type -> packetyeeter.v1.ListRulesRequest
+	22, // 66: packetyeeter.v1.AnalyzerService.UpdateRules:input_type -> packetyeeter.v1.UpdateRulesRequest
+	30, // 67: packetyeeter.v1.AnalyzerService.GetScrubSettings:input_type -> packetyeeter.v1.GetScrubSettingsRequest
+	33, // 68: packetyeeter.v1.AnalyzerService.UpdateScrubSettings:input_type -> packetyeeter.v1.UpdateScrubSettingsRequest
+	52, // 69: packetyeeter.v1.AnalyzerService.WatchDecisions:input_type -> packetyeeter.v1.WatchRequest
+	14, // 70: packetyeeter.v1.AnalyzerService.StreamSignals:output_type -> packetyeeter.v1.Command
+	37, // 71: packetyeeter.v1.AnalyzerService.LookupJA4H:output_type -> packetyeeter.v1.JA4HLookupResponse
+	39, // 72: packetyeeter.v1.AnalyzerService.LookupJA4T:output_type -> packetyeeter.v1.JA4TLookupResponse
+	41, // 73: packetyeeter.v1.AnalyzerService.VerifyBot:output_type -> packetyeeter.v1.BotVerifyResponse
+	43, // 74: packetyeeter.v1.AnalyzerService.VerifyAICrawler:output_type -> packetyeeter.v1.AICrawlerVerifyResponse
+	45, // 75: packetyeeter.v1.AnalyzerService.GetThreatIntel:output_type -> packetyeeter.v1.ThreatIntelResponse
+	47, // 76: packetyeeter.v1.AnalyzerService.GetReputation:output_type -> packetyeeter.v1.ReputationResponse
+	60, // 77: packetyeeter.v1.AnalyzerService.ReportBlock:output_type -> google.protobuf.Empty
+	49, // 78: packetyeeter.v1.AnalyzerService.Health:output_type -> packetyeeter.v1.HealthResponse
+	19, // 79: packetyeeter.v1.AnalyzerService.PushRules:output_type -> packetyeeter.v1.PushRulesAck
+	21, // 80: packetyeeter.v1.AnalyzerService.ListRules:output_type -> packetyeeter.v1.ListRulesResponse
+	23, // 81: packetyeeter.v1.AnalyzerService.UpdateRules:output_type -> packetyeeter.v1.UpdateRulesResponse
+	31, // 82: packetyeeter.v1.AnalyzerService.GetScrubSettings:output_type -> packetyeeter.v1.GetScrubSettingsResponse
+	34, // 83: packetyeeter.v1.AnalyzerService.UpdateScrubSettings:output_type -> packetyeeter.v1.UpdateScrubSettingsResponse
+	53, // 84: packetyeeter.v1.AnalyzerService.WatchDecisions:output_type -> packetyeeter.v1.Decision
+	70, // [70:85] is the sub-list for method output_type
+	55, // [55:70] is the sub-list for method input_type
+	55, // [55:55] is the sub-list for extension type_name
+	55, // [55:55] is the sub-list for extension extendee
+	0,  // [0:55] is the sub-list for field type_name
 }
 
 func init() { file_v1_packetyeeter_proto_init() }
@@ -4804,7 +4915,7 @@ func file_v1_packetyeeter_proto_init() {
 	file_v1_packetyeeter_proto_msgTypes[5].OneofWrappers = []any{}
 	file_v1_packetyeeter_proto_msgTypes[6].OneofWrappers = []any{}
 	file_v1_packetyeeter_proto_msgTypes[14].OneofWrappers = []any{}
-	file_v1_packetyeeter_proto_msgTypes[42].OneofWrappers = []any{
+	file_v1_packetyeeter_proto_msgTypes[43].OneofWrappers = []any{
 		(*Decision_Command)(nil),
 		(*Decision_Campaign)(nil),
 		(*Decision_Fingerprint)(nil),
@@ -4815,7 +4926,7 @@ func file_v1_packetyeeter_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_v1_packetyeeter_proto_rawDesc), len(file_v1_packetyeeter_proto_rawDesc)),
 			NumEnums:      10,
-			NumMessages:   48,
+			NumMessages:   49,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

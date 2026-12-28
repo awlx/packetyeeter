@@ -994,8 +994,49 @@ Push it with `yeetctl rules push`, and end it early with
 - Collectors older than this release would reject the whole rule set, so the
   analyzer does not send them `TUNE` rules. `yeetctl settings get` marks them.
   An older analyzer refuses `TUNE` rules.
-- Nothing pushes `TUNE` rules by itself: a controller or operator decides when an
-  attack justifies them.
+- A controller, an operator with `yeetctl`, or the analyzer itself can push
+  `TUNE` rules. The analyzer does so only with `-auto-tune`, below.
+
+#### Automatic `TUNE` rules
+
+With `-auto-tune` the analyzer watches how much traffic the scrub collectors see
+for each destination, and handles a flood without a controller. It is off by
+default.
+
+| `-auto-tune` | Effect while a destination is flooded |
+|---|---|
+| `off` | nothing |
+| `log` | logs the rule it would push |
+| `record` | pushes `handshake_min_syns: 24` for a SYN flood, `fingerprint_drop_sample: 16` for a flood that is mostly dropped already |
+| `full` | as `record`, and `syn_cookie_mode: ON` for a SYN flood |
+
+A SYN flood is `-auto-tune-syn-pps` SYNs per second to one address, a dropped
+flood `-auto-tune-drop-pps` dropped packets per second, both `100000` by default
+and summed over all scrub collectors. `0` ignores that kind. Start with `log` for
+a few days: a busy address that reaches a threshold in normal use needs a higher
+one. The analyzer checks every 10 seconds, on totals over the last
+`-fingerprint-interval` of the collectors.
+
+- Each rule covers one address and expires after 5 minutes. It is renewed while the
+  rate stays above half the threshold.
+- `record` and `full` require `-scrub-client-names`: other clients could otherwise
+  report a flood that does not exist, to have less recorded for an address. They
+  do not need `-enable-rule-api`.
+- Rules pushed by you or a controller win for every option they set, and always get
+  their room: if they would not fit otherwise, all automatic rules are dropped until
+  there is room again. The scope `analyzer-auto` is reserved and shows in
+  `yeetctl rules list`.
+- With `-dry-run` or the kill switch, the analyzer only logs, and withdraws the
+  automatic rules it had pushed.
+- `full` makes the scrub nodes answer SYNs, with the limits described under
+  [SYN cookies](#syn-cookies) and only on nodes that did not start with
+  `-scrub-syn-cookies off`.
+- At most 64 addresses are tuned at once, the largest floods first. A flood spread
+  over a whole prefix, with little per address, is not detected; push a rule for
+  the prefix instead.
+- It needs collectors of this release with `-fingerprint-interval` above 0. While a
+  flood fills the fingerprint map, the totals are estimates.
+- `packetyeeter_auto_tune_destinations` shows how many destinations are tuned.
 
 ### Built-in filter settings
 
@@ -1230,8 +1271,8 @@ traffic (forwarded, handed to the kernel, or dropped by a rule or per-source
 check) is counted in XDP into a bucket keyed by destination address,
 protocol, destination port (0 when not TCP/UDP or a later fragment), IP total
 length bucket (0: <128, 1: <256, 2: <512, 3: <1024, 4: larger), TTL or hop
-limit bucket (TTL / 32), source /24 (IPv4) or /48 (IPv6), and whether it was
-dropped. Traffic to the node's own, multicast and link-local addresses, and
+limit bucket (TTL / 32), source /24 (IPv4) or /48 (IPv6), whether it is a TCP SYN
+without ACK, and whether it was dropped. Traffic to the node's own, multicast and link-local addresses, and
 frames that cannot be parsed, are not counted. `dropped` is the filtering
 verdict: in `-dry-run` nothing is dropped, and slow-path packets over
 `-scrub-slow-path-pps` count as not dropped. Bytes are IP total lengths.
@@ -1242,7 +1283,10 @@ second map, reads and clears the first, and sends the busiest
 destinations to the analyzer as `SIGNAL_SCRUB_FINGERPRINT`, one signal per
 bucket with packets, bytes and the interval length. Fingerprints only enter a
 free slot of the signal queue, never displacing detection signals, and are
-skipped while the analyzer is disconnected. `-fingerprint-interval 0` turns
+skipped while the analyzer is disconnected. Before them it sends the packets,
+drops and SYNs of each of those destinations in total
+(`SIGNAL_SCRUB_DESTINATION`), which [`-auto-tune`](#automatic-tune-rules) uses.
+`-fingerprint-interval 0` turns
 fingerprinting off, including the per-packet work in XDP. Both flags only
 apply in scrub mode.
 

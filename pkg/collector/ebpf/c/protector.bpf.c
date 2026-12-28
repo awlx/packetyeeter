@@ -2408,7 +2408,8 @@ struct fp_key {
     __u16 dport;
     __u8  proto;
     __u8  size_bucket;
-    __u8  ttl_bucket;
+    __u8  ttl_bucket : 3;
+    __u8  syn        : 1;   // TCP SYN without ACK
     __u8  dropped;
     __u8  family;
     __u8  pad;
@@ -2521,6 +2522,7 @@ __attribute__((noinline)) int scrub_fingerprint(struct rule_pkt *p, __u32 droppe
     k.size_bucket = len < 128 ? 0 : len < 256 ? 1 : len < 512 ? 2 : len < 1024 ? 3 : 4;
     k.ttl_bucket = p->ttl_bucket;
     k.dropped = dropped != 0;
+    k.syn = p->proto == IPPROTO_TCP && (p->tcp_flags & 0x12) == 0x02;
 
     if (gen & 1)
         fp_bump(&fingerprints_a, &k, len * packets, gen, packets);

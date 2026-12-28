@@ -22,7 +22,10 @@ type fakeFPStore struct {
 	// drainFail makes the next drain return only the first entry and an
 	// error, keeping the rest in the map.
 	drainFail bool
+	missed    uint64
 }
+
+func (s *fakeFPStore) FingerprintOverflow() (uint64, error) { return s.missed, nil }
 
 func (s *fakeFPStore) SetFingerprintGeneration(gen uint32) error {
 	if s.setErr != nil {
@@ -200,7 +203,7 @@ func TestFingerprintSignal(t *testing.T) {
 	fp := fpFor("192.0.2.1", 5410, 7)
 	fp.Key.Proto = 17
 	fp.Key.SizeBucket = 2
-	fp.Key.TTLBucket = 2
+	fp.Key.TTLSyn = 2 | 8
 	fp.Key.Dropped = 1
 	copy(fp.Key.SrcNet[:], net.ParseIP("198.51.100.0").To4())
 	now := time.Unix(1700000000, 0)
@@ -214,7 +217,7 @@ func TestFingerprintSignal(t *testing.T) {
 	}
 	f := sig.Fingerprint
 	if f.CollectorId != "scrub-1" || f.Protocol != 17 || f.DstPort != 5410 || f.SizeBucket != 2 || f.TtlBucket != 2 ||
-		!f.Dropped || f.Packets != 7 || f.Bytes != 700 || f.IntervalSeconds != 10 {
+		!f.Dropped || !f.TcpSyn || f.Packets != 7 || f.Bytes != 700 || f.IntervalSeconds != 10 {
 		t.Errorf("fingerprint = %+v", f)
 	}
 	if !net.IP(f.DstIp).Equal(net.ParseIP("192.0.2.1")) || len(f.DstIp) != 4 {
@@ -225,6 +228,54 @@ func TestFingerprintSignal(t *testing.T) {
 	}
 	if s := fingerprintSignal("x", fp, 100*time.Millisecond, now, 0); s.Fingerprint.IntervalSeconds != 1 {
 		t.Errorf("sub-second interval reported as %d s, want 1", s.Fingerprint.IntervalSeconds)
+	}
+}
+
+func TestDestinationTotals(t *testing.T) {
+	fps := []ebpf.Fingerprint{fpFor("192.0.2.1", 1, 10), fpFor("192.0.2.1", 2, 20), fpFor("192.0.2.1", 3, 30), fpFor("2001:db8::1", 4, 100)}
+	fps[1].Key.Dropped = 1
+	fps[1].Key.TTLSyn = 2 | 8
+	fps[2].Key.TTLSyn = 8
+
+	got := destinationTotals(fps, 0, 10*time.Second, 10)
+	if len(got) != 2 || !net.IP(got[0].DstIp).Equal(net.ParseIP("2001:db8::1")) || got[0].Packets != 100 || got[0].SynPackets != 0 {
+		t.Fatalf("totals = %v, want the IPv6 destination first", got)
+	}
+	if d := got[1]; d.Packets != 60 || d.DroppedPackets != 20 || d.SynPackets != 50 || d.IntervalSeconds != 10 || len(d.DstIp) != 4 {
+		t.Errorf("totals = %v", d)
+	}
+	if got := destinationTotals(fps, 0, time.Second, 1); len(got) != 1 {
+		t.Errorf("limit 1 kept %d destinations", len(got))
+	}
+}
+
+// Packets without a bucket go to the destinations that fill the map.
+func TestDestinationTotalsSplitsOverflow(t *testing.T) {
+	var fps []ebpf.Fingerprint
+	for i := range 95 {
+		fp := fpFor("192.0.2.1", uint16(i), 1)
+		fp.Key.TTLSyn = 8
+		fps = append(fps, fp)
+	}
+	for i := range 5 {
+		fps = append(fps, fpFor("192.0.2.2", uint16(i), 1000))
+	}
+	got := destinationTotals(fps, 100000, 10*time.Second, 10)
+	if len(got) != 2 || got[0].Packets != 95095 || got[0].SynPackets != 95095 || got[0].DroppedPackets != 0 {
+		t.Errorf("flooded destination = %v, want 95 plus 95%% of the overflow", got)
+	}
+	if got[1].Packets != 5000 {
+		t.Errorf("busy destination with few buckets = %v, want its own packets only", got[1])
+	}
+}
+
+func TestFingerprinterOverflowIsPerInterval(t *testing.T) {
+	store := &fakeFPStore{missed: 5}
+	f := newFingerprinter(store)
+	for _, want := range []uint64{5, 0} {
+		if got, err := f.overflow(); err != nil || got != want {
+			t.Errorf("overflow = %d, %v; want %d", got, err, want)
+		}
 	}
 }
 

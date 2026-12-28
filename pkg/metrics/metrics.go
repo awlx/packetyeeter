@@ -119,6 +119,16 @@ var (
 		Help: "Runtime rules pushed for scrub collectors, by scope",
 	}, []string{"scope"})
 
+	AutoTuneDestinations = promauto.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "packetyeeter_auto_tune_destinations",
+		Help: "Destinations over an -auto-tune threshold, by reason; in log mode or without enforcement no rules are pushed for them",
+	}, []string{"reason"})
+
+	AutoTunePushes = promauto.NewCounterVec(prometheus.CounterOpts{
+		Name: "packetyeeter_auto_tune_pushes_total",
+		Help: "Changes to the rules of -auto-tune, by result",
+	}, []string{"result"})
+
 	RuleStateErrors = promauto.NewCounterVec(prometheus.CounterOpts{
 		Name: "packetyeeter_rule_state_errors_total",
 		Help: "Failures saving or restoring persisted scrub rules (-rule-state-dir), by operation",

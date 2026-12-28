@@ -11,6 +11,7 @@ import (
 	"math/rand/v2"
 	"net"
 	"testing"
+	"time"
 
 	cebpf "github.com/cilium/ebpf"
 	"github.com/sirupsen/logrus"
@@ -144,7 +145,7 @@ func TestScrubFingerprintKeys(t *testing.T) {
 			k.DstPort = p.dport
 		}
 		k.SizeBucket = ebpf.FingerprintSizeBucket(p.ipLen())
-		k.TTLBucket = ebpf.FingerprintTTLBucket(p.ttl)
+		k.TTLSyn = ebpf.FingerprintTTLBucket(p.ttl)
 		if c.dropped {
 			k.Dropped = 1
 		}
@@ -174,6 +175,42 @@ func TestScrubFingerprintKeys(t *testing.T) {
 	for _, gen := range []uint32{1, 2} {
 		if fps, err := maps.DrainFingerprints(gen); err != nil || len(fps) != 0 {
 			t.Errorf("off: generation %d map has %d buckets, err %v", gen, len(fps), err)
+		}
+	}
+}
+
+func TestScrubFingerprintSyn(t *testing.T) {
+	l, prog := loadScrubForTest(t, true)
+	f := newFingerprinter(l.GetMaps())
+	if err := f.start(); err != nil {
+		t.Fatal(err)
+	}
+	for _, v := range []struct {
+		src, dst string
+		l4       int
+	}{{"198.51.100.7", "192.0.2.10", 14 + 20}, {"2001:db8:aa::7", "2001:db8:1::10", 14 + 40}} {
+		for _, flags := range []byte{0x02, 0xc2, 0x12, 0x10} { // SYN, SYN with ECN, SYN-ACK, ACK
+			frame := fpPacket{net.ParseIP(v.src), net.ParseIP(v.dst), 6, 255, 1, 80, 32}.frame()
+			frame[v.l4+12] = 5 << 4
+			frame[v.l4+13] = flags
+			runPacket(t, prog, frame)
+		}
+	}
+	fps, _, err := f.flip()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(fps) != 4 {
+		t.Fatalf("%d buckets, want SYN and other for each family: %+v", len(fps), fps)
+	}
+	for _, fp := range fps {
+		if fp.Packets != 2 || fp.Key.TTLBucket() != 7 {
+			t.Errorf("bucket %+v: %d packets, TTL bucket %d; want 2 and 7", fp.Key, fp.Packets, fp.Key.TTLBucket())
+		}
+	}
+	for _, d := range destinationTotals(fps, 0, time.Second, 10) {
+		if d.Packets != 4 || d.SynPackets != 2 {
+			t.Errorf("totals = %v, want 2 SYNs of 4 packets", d)
 		}
 	}
 }

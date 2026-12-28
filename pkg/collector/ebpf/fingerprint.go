@@ -22,11 +22,17 @@ type FingerprintKey struct {
 	DstPort    uint16   // 0 when not TCP/UDP or a later fragment
 	Proto      uint8
 	SizeBucket uint8
-	TTLBucket  uint8
+	TTLSyn     uint8 // bits 0-2: TTL / 32; bit 3: TCP SYN without ACK
 	Dropped    uint8
 	Family     uint8 // 0 IPv4, 1 IPv6
 	Pad        uint8
 }
+
+// TTLBucket returns the TTL or hop limit divided by 32.
+func (k FingerprintKey) TTLBucket() uint8 { return k.TTLSyn & 7 }
+
+// Syn reports whether the packets are TCP SYNs without ACK.
+func (k FingerprintKey) Syn() bool { return k.TTLSyn&8 != 0 }
 
 // DstIP returns the destination as a 4- or 16-byte address.
 func (k FingerprintKey) DstIP() net.IP {

@@ -70,6 +70,13 @@ func (s *ruleStore) update(scope string, upsert map[string]*apiv1.Rule, remove [
 	return s.replaceLocked(scope, next, now)
 }
 
+// count returns how many rules a scope holds, expired ones included.
+func (s *ruleStore) count(scope string) int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.scopes[scope])
+}
+
 var errUnknownRule = errors.New("no such rule")
 
 // unexpired returns a copy of set without its expired rules.
@@ -108,11 +115,13 @@ func (s *ruleStore) list(scope string, now time.Time) []*apiv1.RuleSet {
 	return out
 }
 
-func (s *ruleStore) replaceLocked(scope string, rules map[string]*apiv1.Rule, now time.Time) error {
+// unionLocked parses rules, as the new set of scope, and those of all other
+// scopes except without, and returns their encoded size.
+func (s *ruleStore) unionLocked(scope, without string, rules map[string]*apiv1.Rule, now time.Time) (map[string]*scrubrules.Rule, int, error) {
 	parsed := map[string]*scrubrules.Rule{}
 	size := 0
 	for sc, set := range s.scopes {
-		if sc == scope {
+		if sc == scope || (without != "" && sc == without) {
 			continue
 		}
 		for id, r := range set {
@@ -125,18 +134,48 @@ func (s *ruleStore) replaceLocked(scope string, rules map[string]*apiv1.Rule, no
 	for id, r := range rules {
 		p, err := scrubrules.Parse(r, now)
 		if err != nil {
-			return err
+			return nil, 0, err
 		}
 		parsed[id] = p
 		size += proto.Size(r)
 	}
+	return parsed, size, nil
+}
+
+func checkFit(parsed map[string]*scrubrules.Rule, size int) error {
 	if err := scrubrules.CheckCapacity(parsed); err != nil {
 		return fmt.Errorf("rule set does not fit alongside the other scopes: %w", err)
 	}
 	if size > maxRuleSetBytes {
 		return fmt.Errorf("rule set does not fit alongside the other scopes: %d bytes encoded, at most %d", size, maxRuleSetBytes)
 	}
+	return nil
+}
 
+func (s *ruleStore) replaceLocked(scope string, rules map[string]*apiv1.Rule, now time.Time) error {
+	parsed, size, err := s.unionLocked(scope, "", rules, now)
+	if err != nil {
+		return err
+	}
+	evicted := false
+	if err := checkFit(parsed, size); err != nil {
+		// The analyzer's own rules must not keep anyone else's out.
+		if _, ok := s.scopes[autoTuneScope]; !ok || scope == autoTuneScope {
+			return err
+		}
+		if parsed, size, err = s.unionLocked(scope, autoTuneScope, rules, now); err != nil {
+			return err
+		}
+		if err := checkFit(parsed, size); err != nil {
+			return err
+		}
+		evicted = true
+	}
+
+	if evicted {
+		delete(s.scopes, autoTuneScope)
+		metrics.RulesDesired.DeleteLabelValues(autoTuneScope)
+	}
 	if len(rules) == 0 {
 		delete(s.scopes, scope)
 		metrics.RulesDesired.DeleteLabelValues(scope)
@@ -295,6 +334,9 @@ func checkRule(r *apiv1.Rule, now time.Time) error {
 func wireRules(scope string, rules []*apiv1.Rule, now time.Time) (map[string]*apiv1.Rule, error) {
 	if scope == "" || strings.Contains(scope, ruleScopeSep) {
 		return nil, status.Errorf(codes.InvalidArgument, "scope must be non-empty and must not contain %q", ruleScopeSep)
+	}
+	if scope == autoTuneScope {
+		return nil, status.Errorf(codes.InvalidArgument, "scope %q holds the rules of -auto-tune", scope)
 	}
 	wire := make(map[string]*apiv1.Rule, len(rules))
 	for _, r := range rules {

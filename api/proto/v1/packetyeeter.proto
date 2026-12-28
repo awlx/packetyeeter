@@ -122,6 +122,9 @@ message Signal {
   // blocks no address on a scrub collector's packet evidence without it.
   // Host-mode collectors leave it unset.
   bool source_verified = 19;
+
+  // SIGNAL_SCRUB_DESTINATION: totals for one destination.
+  ScrubDestination scrub_destination = 20;
 }
 
 enum SignalType {
@@ -170,6 +173,7 @@ enum SignalType {
 
   // Scrub-mode signals
   SIGNAL_SCRUB_FINGERPRINT = 60; // per-destination traffic buckets, not scored
+  SIGNAL_SCRUB_DESTINATION = 62; // per-destination totals, not scored
   SIGNAL_SCRUB_STATUS = 61; // settings and rule state after each COMMAND_SET_RULES, not scored
 }
 
@@ -637,6 +641,18 @@ message ScrubFingerprint {
   uint64 packets = 9;
   uint32 interval_seconds = 10;
   uint64 bytes = 11;
+  bool tcp_syn = 13;            // TCP SYNs without ACK; 12 is used by another pending change
+}
+
+// ScrubDestination is what a scrub collector saw for one destination over one
+// interval, all buckets together. During a flood that fills the fingerprint map
+// the numbers are estimates.
+message ScrubDestination {
+  bytes dst_ip = 1;
+  uint64 packets = 2;
+  uint64 dropped_packets = 3;   // included in packets
+  uint64 syn_packets = 4;       // TCP SYNs without ACK, dropped or not
+  uint32 interval_seconds = 5;
 }
 
 message WatchRequest {

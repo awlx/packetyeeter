@@ -47,6 +47,9 @@ func main() {
 		aiQueueSize    = flag.Int("ai-queue-size", 10000, "AI engine signal queue size")
 		maxCollectors  = flag.Int("max-collectors", 1024, "Maximum concurrent collector streams (bounds fan-out/goroutines on the unauthenticated signal plane)")
 		ruleStateDir   = flag.String("rule-state-dir", "", "With -enable-rule-api: directory to persist scrub rules and filter settings in, so they survive an analyzer restart (empty disables)")
+		autoTune       = flag.String("auto-tune", analyzer.AutoTuneOff, "Push TUNE rules for attacked destinations to scrub collectors by itself: off; log (only log the rule); record (record less about the flood); full (also challenge SYNs with SYN cookies). record and full require -scrub-client-names")
+		autoTuneSYN    = flag.Uint("auto-tune-syn-pps", analyzer.DefaultAutoTunePPS, "With -auto-tune: SYNs per second to one destination, over all scrub collectors, that count as a SYN flood (0 = ignore)")
+		autoTuneDrop   = flag.Uint("auto-tune-drop-pps", analyzer.DefaultAutoTunePPS, "With -auto-tune: dropped packets per second to one destination, over all scrub collectors, that count as a flood (0 = ignore)")
 		enableRuleAPI  = flag.Bool("enable-rule-api", false, "Let clients push, list and edit runtime rules and built-in filter settings of scrub collectors. Requires mTLS (-tls-client-ca) and -control-client-names, or -insecure-rule-api")
 		insecureRules  = flag.Bool("insecure-rule-api", false, "Lab use only: with -enable-rule-api, let every client that can connect push, list and edit rules and filter settings, without -control-client-names")
 		mlModelPath    = flag.String("ml-model", "", "Path to ONNX ML model file (optional, enables ML-based confidence adjustment)")
@@ -135,6 +138,7 @@ func main() {
 		EnableWatchAPI:               *enableWatch,
 		WatchMaxSubscribers:          *watchMaxSubs,
 		WatchBufferSize:              *watchBuffer,
+		AutoTune:                     analyzer.AutoTuneConfig{Mode: *autoTune, SYNPPS: uint64(*autoTuneSYN), DropPPS: uint64(*autoTuneDrop)},
 		EnableRuleAPI:                *enableRuleAPI,
 		InsecureRuleAPI:              *insecureRules,
 		RuleStateDir:                 *ruleStateDir,
