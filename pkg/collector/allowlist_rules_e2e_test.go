@@ -238,6 +238,7 @@ func TestScrubAllowlistRulesHiddenHeaders(t *testing.T) {
 		{"v6 fragment inside the tcp header, no rule", later6("9", 6, 1), false},
 		{"v6 later fragment, udp rule", later6("8", 17, 185), true},
 		{"v6 later fragment naming destopts, udp rule", later6("8", ipv6DestOptsNext, 185), true},
+		{"v6 later fragment naming a fragment header, udp rule", later6("8", ipv6FragmentNext, 185), true},
 		{"v6 later fragment naming destopts, port rule", later6("1", ipv6DestOptsNext, 185), false},
 		{"v6 later fragment naming destopts, no rule", later6("9", ipv6DestOptsNext, 185), false},
 		{"v6 whole header, other port", v6("1", 6, ack), false},
@@ -287,6 +288,47 @@ func TestScrubAllowlistRulesDecideAlone(t *testing.T) {
 		want := proto == 6
 		if got := runVerdict(t, l, pkt); (got == xdpDrop) != want {
 			t.Errorf("%s from an allowlisted source: verdict %d, want drop=%v", c.name, got, want)
+		}
+	}
+}
+
+// Rules and an allowlist that arrive together from the analyzer.
+func TestScrubAllowlistRulesFromAnalyzer(t *testing.T) {
+	requireRoot(t)
+	c := scrubTestCollector(t, func(c *Config) { c.SynCookies, c.AllowlistCIDRs, c.PolicyRules = ebpf.SynCookiesOff, "", "" })
+	l := ebpf.NewLoader(ebpf.LoaderConfig{Mode: ebpf.ModeScrub, Interface: "lo"})
+	if err := l.Load(); err != nil {
+		t.Fatalf("load eBPF: %v", err)
+	}
+	t.Cleanup(l.Close)
+	c.Maps = l.GetMaps()
+	c.rules = newRuleEngine(c.Maps)
+	c.settings = newSettingsEngine(c.Maps, c.startupSettings(), false, c.allowNet, c.disallowNet)
+
+	c.applyRuleCommand(&apiv1.Command{
+		Rules: &apiv1.RuleSetDelta{Replace: true, Upsert: []*apiv1.Rule{
+			allowRule("drop4", "10.98.0.1/32", 0, actDrop, nil),
+			allowRule("drop6", "2001:db8:a::1/128", 0, actDrop, nil),
+		}},
+		Settings: &apiv1.ScrubSettingsUpdate{Overrides: &apiv1.ScrubSettings{
+			Allowlist: &apiv1.CidrList{Cidrs: []string{vPolBlk4.String() + "/32", vPolBlk6.String() + "/128"}},
+			Policy: &apiv1.PolicyList{Entries: []*apiv1.PolicyEntry{
+				{Cidr: vPolBlk4.String() + "/32", Action: apiv1.PolicyAction_POLICY_ACTION_BLOCK},
+				{Cidr: vPolBlk6.String() + "/128", Action: apiv1.PolicyAction_POLICY_ACTION_BLOCK},
+			}},
+		}},
+	})
+	if _, errs := c.settings.snapshot(); len(errs) > 0 || c.lastRuleError != "" {
+		t.Fatalf("apply: settings %v, rules %q", errs, c.lastRuleError)
+	}
+	for _, tc := range []fragCase{
+		{"v4 drop rule", vIPv4(17, vPolBlk4, net.ParseIP("10.98.0.1"), vUDP()), true},
+		{"v4 no rule, policy exempted", vIPv4(17, vPolBlk4, net.ParseIP("10.98.0.9"), vUDP()), false},
+		{"v6 drop rule", vIPv6(17, vPolBlk6, net.ParseIP("2001:db8:a::1"), vUDP()), true},
+		{"v6 no rule, policy exempted", vIPv6(17, vPolBlk6, net.ParseIP("2001:db8:a::9"), vUDP()), false},
+	} {
+		if got := runVerdict(t, l, tc.pkt); (got == xdpDrop) != tc.drop {
+			t.Errorf("%s: verdict %d, want drop=%v", tc.name, got, tc.drop)
 		}
 	}
 }

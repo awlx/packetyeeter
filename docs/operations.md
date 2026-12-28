@@ -935,8 +935,8 @@ value`), fragment state and up to 8 source prefixes, and then:
 Rules run before the per-source checks; the first matching rule by `priority`
 (lower first, ties by `id`) decides, whatever the prefix lengths. `-dry-run`
 counts and logs rule drops but forwards. A per-source `-policy` `monitor` entry
-does not exempt a source from rules. Traffic to the node's own, multicast and link-local addresses
-is never matched against rules.
+does not exempt a source from rules. Traffic to the node's own, multicast and
+link-local addresses is never matched against rules.
 
 #### Rules and the allowlist
 
@@ -947,9 +947,9 @@ first match, it decides as usual, so the packet is forwarded and later rules are
 not consulted.
 
 A broad `DROP` rule, such as one for all UDP to a destination, can therefore hit
-your own monitoring, resolvers or peers. Narrow the rule, or put a `PASS` rule with a lower
-`priority` value in front, with `src_prefixes` set to those sources and as few
-protocols and ports as they need. Later fragments carry no ports, so sources
+your own monitoring, resolvers or peers. Narrow the rule, or put a `PASS` rule
+with a lower `priority` value in front, with `src_prefixes` set to those sources
+and as few protocols and ports as they need. Later fragments carry no ports, so sources
 that send fragmented packets, such as resolvers with large answers, need a
 second `PASS` rule for the same protocol with `fragment: true` and no ports.
 Whoever fakes one of these addresses gets
@@ -1001,7 +1001,7 @@ nothing changes until a client sets something:
 | `drop_bad_tcp_flags` | `true` | SYN+FIN, Xmas and NULL packets. No flag. |
 | `slow_path_pps` | `-scrub-slow-path-pps` | `0` = unlimited. |
 | `syn_cookie_mode`, `syn_cookie_style`, `syn_cookie_syn_pps`, `syn_cookie_max_pps`, `syn_cookie_ttl_seconds` | `-scrub-syn-cookie*` | See [SYN cookies](#syn-cookies). |
-| `allowlist` | `-allowlist` | Up to 1024 prefixes per address family. |
+| `allowlist` | `-allowlist` | Up to 1024 prefixes per address family. `DROP` rules still apply, see [Rules and the allowlist](#rules-and-the-allowlist). |
 | `policy` | `-policy` | Source prefixes to `BLOCK` or `MONITOR`; up to 1024 per address family. |
 
 - `UpdateScrubSettings` changes the settings present in `set` and stops
@@ -1040,7 +1040,7 @@ nothing changes until a client sets something:
   `yeetctl settings update -clear allowlist,policy`.
 - The overrides are sent like the rules: to every stream that announces itself
   as a scrub collector, or with `-scrub-client-names` only to the listed ones.
-  An overridden allowlist tells which source addresses pass unfiltered, so set
+  An overridden allowlist tells which source addresses only `DROP` rules stop, so set
   that list.
 - Each scrub collector reports its startup and effective settings, what it
   could not apply, its active rules and whether it runs with `-dry-run`.

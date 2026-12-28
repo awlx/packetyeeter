@@ -1894,8 +1894,7 @@ static __always_inline void rule_pkt_v6(struct rule_pkt *p, struct ipv6hdr *ip6,
             return;
         if (p->proto == IPPROTO_TCP && (bpf_ntohs(fh->frag_off) & IP6_FRAG_OFFSET) < sizeof(struct tcphdr))
             p->hidden = RULE_HIDDEN_L4;
-        else if (p->proto == IP6_EXT_HOPOPTS || p->proto == IP6_EXT_ROUTING ||
-                 p->proto == IP6_EXT_DSTOPTS || p->proto == IP6_EXT_FRAGMENT)
+        else if (p->proto == IP6_EXT_HOPOPTS || p->proto == IP6_EXT_ROUTING || p->proto == IP6_EXT_DSTOPTS)
             p->hidden = RULE_HIDDEN_PROTO;
         return;
     }
