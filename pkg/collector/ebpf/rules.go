@@ -39,6 +39,17 @@ const (
 	RuleFragNone = 2
 )
 
+// configKeyScrubRules is the config_map index of the word that says where the
+// live rules are (CONFIG_KEY_SCRUB_RULES in protector.bpf.c).
+const configKeyScrubRules uint32 = 14
+
+// Bits of that word by family (IPv4, IPv6); mirrors of SCRUB_RULES_*.
+var (
+	rulesNoHosts    = [2]uint32{1 << 0, 1 << 1}
+	rulesNoPrefixes = [2]uint32{1 << 2, 1 << 3}
+	rulesSet        = [2]uint32{1 << 4, 1 << 5} // which of the two sets is live
+)
+
 type RuleRange struct {
 	From, To uint16
 }
@@ -159,28 +170,42 @@ func (m *Maps) ResetRuleBucket(slot uint16) error {
 	return m.RuleBuckets.Put(uint32(slot), ruleBucket{})
 }
 
-// SwapRuleTrie builds a new destination trie and installs it with a single
-// outer-map update, so XDP sees either the old or the new rule set for the
-// family, never a mix. The slots' bodies must have been written with
-// PutRuleBody. Not safe for concurrent use with it.
-func (m *Maps) SwapRuleTrie(v6 bool, entries map[netip.Prefix][]uint16) error {
-	outer, spec := m.RulesV4, m.RulesTrieSpecV4
+// SwapRules replaces the rules of one family. It fills the set of tables XDP
+// is not using (single addresses in a hash table, wider prefixes in a trie) and
+// makes it the live one with a single write to config_map, so a packet sees
+// either the old or the new rules, never a mix. The slots' bodies must have
+// been written with PutRuleBody. Not safe for concurrent use with it.
+func (m *Maps) SwapRules(v6 bool, entries map[netip.Prefix][]uint16) error {
+	prefixes, prefixSpec := m.RulesV4, m.RulesTrieSpecV4
+	hosts, hostSpec := m.RuleHostsV4, m.RuleHostSpecV4
+	fam, bit := 0, emptyRulesV4
 	if v6 {
-		outer, spec = m.RulesV6, m.RulesTrieSpecV6
+		prefixes, prefixSpec = m.RulesV6, m.RulesTrieSpecV6
+		hosts, hostSpec = m.RuleHostsV6, m.RuleHostSpecV6
+		fam, bit = 1, emptyRulesV6
 	}
-	if outer == nil || spec == nil {
+	if prefixes == nil || prefixSpec == nil || hosts == nil || hostSpec == nil || m.ConfigMap == nil {
 		return errors.New("rules maps not loaded")
 	}
-	trie, err := ebpf.NewMap(spec)
+	trie, err := ebpf.NewMap(prefixSpec)
 	if err != nil {
 		return fmt.Errorf("create rule trie: %w", err)
 	}
 	defer trie.Close()
-
-	fam, bit := 0, emptyRulesV4
-	if v6 {
-		fam, bit = 1, emptyRulesV6
+	nHosts := 0
+	for prefix := range entries {
+		if prefix.IsSingleIP() {
+			nHosts++
+		}
 	}
+	// Sized to fit, so that a few rules touch little memory.
+	hostSpec = hostSpec.Copy()
+	hostSpec.MaxEntries = uint32(max(nHosts, 1))
+	table, err := ebpf.NewMap(hostSpec)
+	if err != nil {
+		return fmt.Errorf("create rule host table: %w", err)
+	}
+	defer table.Close()
 
 	for prefix, slots := range entries {
 		if len(slots) > RulesPerDst {
@@ -195,16 +220,42 @@ func (m *Maps) SwapRuleTrie(v6 bool, entries map[netip.Prefix][]uint16) error {
 				list.HasPass = 1
 			}
 		}
-		if err := trie.Put(lpmKey(prefix), list); err != nil {
-			return fmt.Errorf("add %s to rule trie: %w", prefix, err)
+		if prefix.IsSingleIP() {
+			err = table.Put(prefix.Addr().AsSlice(), list)
+		} else {
+			err = trie.Put(lpmKey(prefix), list)
+		}
+		if err != nil {
+			return fmt.Errorf("add %s to rule tables: %w", prefix, err)
 		}
 	}
-	// Whether the flag for an empty trie is set again is left to
-	// MarkEmptyTables: looking up an empty trie is only slower.
+	// Whether the flag for no rules at all is set again is left to
+	// MarkEmptyTables: looking up empty tables is only slower.
 	return m.insertInto(bit, func() error {
-		if err := outer.Put(uint32(0), trie); err != nil {
+		// The idle set went out of use with the previous swap. Creating the
+		// tables above took far longer than a packet that still read it.
+		flags := m.rulesWord ^ rulesSet[fam]
+		idle := uint32(0)
+		if flags&rulesSet[fam] != 0 {
+			idle = 1
+		}
+		if err := hosts.Put(idle, table); err != nil {
+			return fmt.Errorf("install rule host table: %w", err)
+		}
+		if err := prefixes.Put(idle, trie); err != nil {
 			return fmt.Errorf("install rule trie: %w", err)
 		}
+		flags &^= rulesNoHosts[fam] | rulesNoPrefixes[fam]
+		if nHosts == 0 {
+			flags |= rulesNoHosts[fam]
+		}
+		if nHosts == len(entries) {
+			flags |= rulesNoPrefixes[fam]
+		}
+		if err := m.ConfigMap.Put(configKeyScrubRules, flags); err != nil {
+			return fmt.Errorf("switch to the new rules: %w", err)
+		}
+		m.rulesWord = flags
 		m.rulesInstalled[fam] = len(entries) > 0
 		return nil
 	})

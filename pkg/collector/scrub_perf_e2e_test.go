@@ -443,6 +443,123 @@ func TestScrubFingerprintSample(t *testing.T) {
 	}
 }
 
+// Single addresses and prefixes sit in different tables. Whichever of them the
+// rules use, before and after swaps between them, the most specific destination
+// must win and nothing may be left over from an earlier rule set.
+func TestScrubRuleTables(t *testing.T) {
+	const drop, pass = apiv1.RuleAction_RULE_ACTION_DROP, apiv1.RuleAction_RULE_ACTION_PASS
+	type rule struct {
+		dst    string
+		action apiv1.RuleAction
+	}
+	for _, fam := range []struct {
+		name              string
+		src               net.IP
+		host, near, far   net.IP // near is in the wide prefix, far is not
+		single, wide      string
+		packet            func(src, dst net.IP) []byte
+		noHosts, noPrefix uint32
+	}{
+		{"v4", net.IPv4(11, 0, 0, 5), net.IPv4(198, 51, 100, 10), net.IPv4(198, 51, 100, 11), net.IPv4(203, 0, 113, 1), "198.51.100.10/32", "198.51.100.0/24",
+			func(src, dst net.IP) []byte { return vIPv4(17, src, dst, vUDP()) }, 1 << 0, 1 << 2},
+		{"v6", net.ParseIP("2001:db8:1::5"), net.ParseIP("2001:db8::10"), net.ParseIP("2001:db8::11"), net.ParseIP("2001:db8:9::1"), "2001:db8::10/128", "2001:db8::/64",
+			func(src, dst net.IP) []byte { return vIPv6(17, src, dst, vUDP()) }, 1 << 1, 1 << 3},
+	} {
+		t.Run(fam.name, func(t *testing.T) {
+			p, m := loadScrub(t, pyebpf.LoaderConfig{})
+			e := newRuleEngine(m)
+			for round, tc := range []struct {
+				rules      []rule
+				host, near bool // dropped
+				flags      uint32
+			}{
+				{[]rule{{fam.single, drop}}, true, false, fam.noPrefix},
+				{[]rule{{fam.wide, drop}}, true, true, fam.noHosts},
+				{[]rule{{fam.single, pass}, {fam.wide, drop}}, false, true, 0},
+				{[]rule{{fam.wide, drop}}, true, true, fam.noHosts},
+				{[]rule{{fam.single, drop}}, true, false, fam.noPrefix},
+				{nil, false, false, fam.noHosts | fam.noPrefix},
+				{[]rule{{fam.single, drop}, {fam.wide, drop}}, true, true, 0},
+				{nil, false, false, fam.noHosts | fam.noPrefix},
+			} {
+				var rules []*apiv1.Rule
+				for i, r := range tc.rules {
+					rules = append(rules, &apiv1.Rule{Id: string(rune('a' + i)), Priority: uint32(i), DstPrefix: r.dst, Action: r.action, ExpiresAt: timestamppb.New(time.Now().Add(time.Hour))})
+				}
+				if _, err := e.Apply(&apiv1.RuleSetDelta{Replace: true, Upsert: rules}, time.Now()); err != nil {
+					t.Fatal(err)
+				}
+				for _, dst := range []struct {
+					ip      net.IP
+					dropped bool
+				}{{fam.host, tc.host}, {fam.near, tc.near}, {fam.far, false}} {
+					if v := runProg(t, p, fam.packet(fam.src, dst.ip), 1); (v == xdpDrop) != dst.dropped {
+						t.Errorf("round %d, %s: verdict %d, want dropped=%v", round, dst.ip, v, dst.dropped)
+					}
+				}
+				var flags uint32
+				if err := m.ConfigMap.Lookup(uint32(14), &flags); err != nil {
+					t.Fatal(err)
+				}
+				if got := flags & (fam.noHosts | fam.noPrefix); got != tc.flags {
+					t.Errorf("round %d: table flags %#x, want %#x", round, got, tc.flags)
+				}
+			}
+		})
+	}
+}
+
+// Packets that arrive while the rules are swapped must match the old set or the
+// new one: every set here drops them, each from another table.
+func TestScrubRuleSwapIsAtomic(t *testing.T) {
+	src, dst := net.IPv4(11, 0, 0, 5), net.IPv4(198, 51, 100, 10)
+	p, m := loadScrub(t, pyebpf.LoaderConfig{})
+	e := newRuleEngine(m)
+	apply := func(prefix string) {
+		t.Helper()
+		if _, err := e.Apply(&apiv1.RuleSetDelta{Replace: true, Upsert: []*apiv1.Rule{{Id: "r", DstPrefix: prefix, Action: apiv1.RuleAction_RULE_ACTION_DROP,
+			ExpiresAt: timestamppb.New(time.Now().Add(time.Hour))}}}, time.Now()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	apply("198.51.100.10/32")
+	before := ruleMatchTotal(t, m)
+	const swaps = 40
+	stop, sent := make(chan struct{}), make(chan int)
+	pkt := vIPv4(17, src, dst, vUDP())
+	go func() {
+		n, bad := 0, 0
+		for {
+			select {
+			case <-stop:
+				if bad > 0 {
+					t.Errorf("%d of %d packets passed during a swap", bad, n)
+				}
+				sent <- n
+				return
+			default:
+			}
+			v, err := p.Run(&ebpf.RunOptions{Data: pkt})
+			if err != nil {
+				t.Error(err)
+			}
+			n++
+			if v != xdpDrop {
+				bad++
+			}
+		}
+	}()
+	for i := range swaps {
+		apply([]string{"198.51.100.0/24", "198.51.100.10/32"}[i%2])
+	}
+	close(stop)
+	n := <-sent
+	if got := ruleMatchTotal(t, m) - before; got < uint64(n) {
+		t.Errorf("%d packets, %d rule matches", n, got)
+	}
+	t.Logf("%d packets during %d swaps", n, swaps)
+}
+
 // A sampled SYN and the ACK that completes its handshake must be picked alike.
 // SYNs are only tracked when forwarded, so this needs the ports and routes
 // that scripts/scrub_regress.sh sets up.

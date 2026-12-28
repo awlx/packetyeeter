@@ -81,7 +81,7 @@ func g() { outer.Put(k, v) }`
 // The Maps fields behind the emptyXxx bits.
 var flaggedTables = []string{
 	"AllowListV4", "AllowListV6", "PolicyV4", "PolicyV6",
-	"BlockedIPs", "BlockedIPsV6", "RulesV4", "RulesV6",
+	"BlockedIPs", "BlockedIPsV6", "RulesV4", "RulesV6", "RuleHostsV4", "RuleHostsV6",
 }
 
 type tableWrite struct {

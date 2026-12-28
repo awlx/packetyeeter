@@ -185,7 +185,7 @@ one `bpf_ktime_get_ns` and one devmap redirect:
 | `config_map` | array |
 | `local_addrs` | hash |
 | allowlist | LPM, skipped while empty |
-| rules | array of maps + LPM, skipped while empty |
+| rules | array of maps + hash for single addresses, then array of maps + LPM for wider prefixes; each skipped while it has no rules |
 | policy | LPM, skipped while empty |
 | `blocked_ips` | hash, skipped while empty |
 | `rate_gate` | array |

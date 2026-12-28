@@ -425,6 +425,12 @@ func speedCases() []speedCase {
 			block("12.0.0.1")(t, m)
 			speedRules(t, m, func(uint32, *apiv1.Rule) {}, 1)
 		}},
+		{name: "4096-host-rules", cpus: 1, srcMask: pool, dstMask: 0xfff, pkt: udp, seed: func(t *testing.T, m *pyebpf.Maps) {
+			speedRules(t, m, func(i uint32, r *apiv1.Rule) {
+				r.DstPrefix = fmt.Sprintf("198.18.%d.%d/32", i>>8, i&255)
+				r.DstPorts = []*apiv1.PortRange{{From: 9, To: 9}}
+			}, 4096)
+		}},
 		{name: "blocked-32-rules", cpus: 1, pkt: udp, seed: func(t *testing.T, m *pyebpf.Maps) {
 			block("11.0.0.5")(t, m)
 			speedRules(t, m, missSource, 32)

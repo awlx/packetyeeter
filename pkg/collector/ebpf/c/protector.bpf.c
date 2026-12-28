@@ -337,7 +337,7 @@ struct {
 //   13 = scrub mode: tables known to be empty (see SCRUB_EMPTY_*)
 struct {
     __uint(type, BPF_MAP_TYPE_ARRAY);
-    __uint(max_entries, 14);
+    __uint(max_entries, 15);
     __type(key, __u32);
     __type(value, __u32);
 } config_map SEC(".maps");
@@ -1388,6 +1388,18 @@ int xdp_filter(struct xdp_md *ctx) {
 #define SCRUB_EMPTY_RULES_V4      (1 << 6)
 #define SCRUB_EMPTY_RULES_V6      (1 << 7)
 
+// Where the live rules are. Each family has two sets of a host table and a
+// prefix trie; userspace fills the idle set and then writes this word, so a
+// packet, which reads it once, never sees a mix. Written by SwapRules in
+// pkg/collector/ebpf/rules.go only.
+#define CONFIG_KEY_SCRUB_RULES     14
+#define SCRUB_RULES_NO_HOSTS_V4    (1 << 0)
+#define SCRUB_RULES_NO_HOSTS_V6    (1 << 1)
+#define SCRUB_RULES_NO_PREFIXES_V4 (1 << 2)
+#define SCRUB_RULES_NO_PREFIXES_V6 (1 << 3)
+#define SCRUB_RULES_SET_SHIFT_V4   4
+#define SCRUB_RULES_SET_SHIFT_V6   5
+
 // Set by the loader: 2^n - 1 to sample one in 2^n, 0 (the default) for all.
 // Handshakes are picked by a seeded 4-tuple hash, so a SYN and its ACK agree
 // on every CPU and a sender cannot tell which of its tuples are tracked.
@@ -1958,9 +1970,38 @@ struct {
     __type(value, __u64);
 } rule_matches SEC(".maps");
 
+// Rules for single addresses. An address found here needs no trie lookup: its
+// list already includes the rules of every wider prefix around it.
 struct {
     __uint(type, BPF_MAP_TYPE_ARRAY_OF_MAPS);
-    __uint(max_entries, 1);
+    __uint(max_entries, 2);
+    __type(key, __u32);
+    __array(values, struct {
+        __uint(type, BPF_MAP_TYPE_HASH);
+        __uint(max_entries, RULES_MAX);
+        __uint(map_flags, BPF_F_NO_PREALLOC);
+        __uint(key_size, sizeof(__u32));
+        __uint(value_size, sizeof(struct rule_list));
+    });
+} rule_hosts_v4 SEC(".maps");
+
+struct {
+    __uint(type, BPF_MAP_TYPE_ARRAY_OF_MAPS);
+    __uint(max_entries, 2);
+    __type(key, __u32);
+    __array(values, struct {
+        __uint(type, BPF_MAP_TYPE_HASH);
+        __uint(max_entries, RULES_MAX);
+        __uint(map_flags, BPF_F_NO_PREALLOC);
+        __uint(key_size, sizeof(struct in6_addr));
+        __uint(value_size, sizeof(struct rule_list));
+    });
+} rule_hosts_v6 SEC(".maps");
+
+// Rules for wider prefixes.
+struct {
+    __uint(type, BPF_MAP_TYPE_ARRAY_OF_MAPS);
+    __uint(max_entries, 2);
     __type(key, __u32);
     __array(values, struct {
         __uint(type, BPF_MAP_TYPE_LPM_TRIE);
@@ -1975,7 +2016,7 @@ struct {
 
 struct {
     __uint(type, BPF_MAP_TYPE_ARRAY_OF_MAPS);
-    __uint(max_entries, 1);
+    __uint(max_entries, 2);
     __type(key, __u32);
     __array(values, struct {
         __uint(type, BPF_MAP_TYPE_LPM_TRIE);
@@ -2187,21 +2228,43 @@ static __always_inline int rule_summary_match(struct rule_summary *s, struct rul
 #define RULES_BEFORE_SRC 4
 
 static __noinline struct rule_list *scrub_rule_list(struct rule_pkt *p) {
-    __u32 zero = 0;
+    struct rule_list *list;
+    void *table;
+    __u32 set = CONFIG_KEY_SCRUB_RULES;
+    __u32 *word = bpf_map_lookup_elem(&config_map, &set);
+    __u32 flags = word ? *word : 0;
     if (p->v6) {
-        void *trie = bpf_map_lookup_elem(&rules_v6, &zero);
-        if (!trie)
+        set = (flags >> SCRUB_RULES_SET_SHIFT_V6) & 1;
+        if (!(flags & SCRUB_RULES_NO_HOSTS_V6)) {
+            table = bpf_map_lookup_elem(&rule_hosts_v6, &set);
+            list = table ? bpf_map_lookup_elem(table, p->dst) : NULL;
+            if (list)
+                return list;
+        }
+        if (flags & SCRUB_RULES_NO_PREFIXES_V6)
+            return NULL;
+        table = bpf_map_lookup_elem(&rules_v6, &set);
+        if (!table)
             return NULL;
         struct lpm_key_v6 key;
         key.prefixlen = 128;
         __builtin_memcpy(key.data, p->dst, 16);
-        return bpf_map_lookup_elem(trie, &key);
+        return bpf_map_lookup_elem(table, &key);
     }
-    void *trie = bpf_map_lookup_elem(&rules_v4, &zero);
-    if (!trie)
+    set = (flags >> SCRUB_RULES_SET_SHIFT_V4) & 1;
+    if (!(flags & SCRUB_RULES_NO_HOSTS_V4)) {
+        table = bpf_map_lookup_elem(&rule_hosts_v4, &set);
+        list = table ? bpf_map_lookup_elem(table, p->dst) : NULL;
+        if (list)
+            return list;
+    }
+    if (flags & SCRUB_RULES_NO_PREFIXES_V4)
+        return NULL;
+    table = bpf_map_lookup_elem(&rules_v4, &set);
+    if (!table)
         return NULL;
     struct lpm_key_v4 key = { .prefixlen = 32, .data = p->dst[0] };
-    return bpf_map_lookup_elem(trie, &key);
+    return bpf_map_lookup_elem(table, &key);
 }
 
 // Returns ((slot + 1) << 2) | action for the first matching rule, or 0.

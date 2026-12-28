@@ -228,6 +228,8 @@ func (l *Loader) Load() error {
 		RuleMatchCounts:     l.coll.Maps["rule_matches"],
 		RulesV4:             l.coll.Maps["rules_v4"],
 		RulesV6:             l.coll.Maps["rules_v6"],
+		RuleHostsV4:         l.coll.Maps["rule_hosts_v4"],
+		RuleHostsV6:         l.coll.Maps["rule_hosts_v6"],
 		FingerprintsA:       l.coll.Maps["fingerprints_a"],
 		FingerprintsB:       l.coll.Maps["fingerprints_b"],
 		FPOverflow:          l.coll.Maps["fingerprint_overflow"],
@@ -236,6 +238,8 @@ func (l *Loader) Load() error {
 		SynCookieVerifiedV6: l.coll.Maps["syncookie_verified_v6"],
 		RulesTrieSpecV4:     innerSpec(spec, "rules_v4"),
 		RulesTrieSpecV6:     innerSpec(spec, "rules_v6"),
+		RuleHostSpecV4:      innerSpec(spec, "rule_hosts_v4"),
+		RuleHostSpecV6:      innerSpec(spec, "rule_hosts_v6"),
 	}
 
 	return nil
