@@ -71,15 +71,29 @@ func TestValidateModeConfig(t *testing.T) {
 			c.SynCookieSynPPS = 1
 			c.SynCookieTTL = time.Minute
 		}, true, 0},
-		"syn cookies auto, 0pps":  {func(c *Config) { c.SynCookies = ebpf.SynCookiesAuto; c.SynCookieTTL = time.Minute }, false, 0},
-		"syn cookie ttl < 1s":     {func(c *Config) { c.SynCookies = ebpf.SynCookiesOn; c.SynCookieTTL = time.Millisecond }, false, 0},
-		"syn cookies off, no ttl": {func(c *Config) { c.SynCookies = ebpf.SynCookiesOff }, true, 0},
-		"handshake lru empty":     {func(c *Config) { c.ScrubHandshakeLRU = "" }, true, 0},
-		"handshake lru auto":      {func(c *Config) { c.ScrubHandshakeLRU = ebpf.HandshakeLRUAuto }, true, 0},
-		"handshake lru percpu":    {func(c *Config) { c.ScrubHandshakeLRU = ebpf.HandshakeLRUPerCPU }, true, 0},
-		"handshake lru common":    {func(c *Config) { c.ScrubHandshakeLRU = ebpf.HandshakeLRUCommon }, true, 0},
-		"handshake lru invalid":   {func(c *Config) { c.ScrubHandshakeLRU = "shared" }, false, 0},
-		"host with handshake lru": {func(c *Config) { host(c); c.ScrubHandshakeLRU = ebpf.HandshakeLRUCommon }, true, 1},
+		"syn cookies auto, 0pps":      {func(c *Config) { c.SynCookies = ebpf.SynCookiesAuto; c.SynCookieTTL = time.Minute }, false, 0},
+		"syn cookie ttl < 1s":         {func(c *Config) { c.SynCookies = ebpf.SynCookiesOn; c.SynCookieTTL = time.Millisecond }, false, 0},
+		"syn cookies off, no ttl":     {func(c *Config) { c.SynCookies = ebpf.SynCookiesOff }, true, 0},
+		"handshake lru empty":         {func(c *Config) { c.ScrubHandshakeLRU = "" }, true, 0},
+		"handshake lru auto":          {func(c *Config) { c.ScrubHandshakeLRU = ebpf.HandshakeLRUAuto }, true, 0},
+		"handshake lru percpu":        {func(c *Config) { c.ScrubHandshakeLRU = ebpf.HandshakeLRUPerCPU }, true, 0},
+		"handshake lru common":        {func(c *Config) { c.ScrubHandshakeLRU = ebpf.HandshakeLRUCommon }, true, 0},
+		"handshake lru invalid":       {func(c *Config) { c.ScrubHandshakeLRU = "shared" }, false, 0},
+		"host with handshake lru":     {func(c *Config) { host(c); c.ScrubHandshakeLRU = ebpf.HandshakeLRUCommon }, true, 1},
+		"no sampling":                 {func(c *Config) { c.ScrubHandshakeSample = 1; c.FingerprintSample = 1 }, true, 0},
+		"sampling":                    {func(c *Config) { c.ScrubHandshakeSample = 1024; c.FingerprintSample = 16 }, true, 0},
+		"handshake sample 3":          {func(c *Config) { c.ScrubHandshakeSample = 3 }, false, 0},
+		"handshake sample 2048":       {func(c *Config) { c.ScrubHandshakeSample = 2048 }, false, 0},
+		"fingerprint sample 12":       {func(c *Config) { c.FingerprintSample = 12 }, false, 0},
+		"host with sample of 1":       {func(c *Config) { host(c); c.ScrubHandshakeSample = 1; c.FingerprintSample = 1 }, true, 0},
+		"host with sampling":          {func(c *Config) { host(c); c.ScrubHandshakeSample = 8; c.FingerprintSample = 8 }, true, 2},
+		"drop sample 12":              {func(c *Config) { c.FingerprintDropSample = 12 }, false, 0},
+		"min syns":                    {func(c *Config) { c.ScrubHandshakeMinSYNs = 1000; c.FingerprintDropSample = 16 }, true, 0},
+		"min syns over 1000":          {func(c *Config) { c.ScrubHandshakeMinSYNs = 1001 }, false, 0},
+		"host with sampling defaults": {func(c *Config) { host(c); c.ScrubHandshakeMinSYNs, c.FingerprintDropSample = 0, 1 }, true, 0},
+		"host with own gate":          {func(c *Config) { host(c); c.ScrubHandshakeMinSYNs, c.FingerprintDropSample = 20, 32 }, true, 2},
+		"route cache":                 {func(c *Config) { c.ScrubRouteCache = true }, true, 0},
+		"host with route cache":       {func(c *Config) { host(c); c.ScrubRouteCache = true }, true, 1},
 	} {
 		cfg := scrub
 		tc.mutate(&cfg)
@@ -418,5 +432,29 @@ packetyeeter_scrub_ttl_expired_total 3
 	}
 	if got := testutil.CollectAndCount(m, "packetyeeter_scrub_slow_path_total"); got != len(ebpf.ScrubSlowReasonNames) {
 		t.Errorf("scrub_slow_path_total series = %d, want %d", got, len(ebpf.ScrubSlowReasonNames))
+	}
+}
+
+func TestEstimatePending(t *testing.T) {
+	for _, tc := range []struct {
+		tracked int
+		sample  uint32
+		want    int
+	}{
+		{0, 16, 0}, {5, 0, 5}, {5, 1, 5},
+		// Too few to tell a flood from a stray lost ACK.
+		{1, 1024, 1}, {3, 16, 3},
+		{4, 16, 64}, {100, 8, 800},
+	} {
+		if got := estimatePending(tc.tracked, tc.sample); got != tc.want {
+			t.Errorf("estimatePending(%d, %d) = %d, want %d", tc.tracked, tc.sample, got, tc.want)
+		}
+	}
+}
+
+func TestHandshakeSampleIgnoredInHostMode(t *testing.T) {
+	c := &Collector{Config: Config{Mode: ebpf.ModeHost, ScrubHandshakeSample: 16}}
+	if got := c.handshakeSample(); got != 1 {
+		t.Errorf("host mode sample = %d, want 1", got)
 	}
 }

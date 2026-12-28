@@ -1,5 +1,60 @@
 # PacketYeeter Changelog
 
+## 2026-12-28 - Faster single-address rules, optional lighter flood recording in scrub mode
+
+Program time of `xdp_scrub` per packet, IPv4, 4 vCPU cloud VM (Xeon, 2.3 GHz)
+without a NIC, best of 6 runs of `TestScrubRegressSpeed`. Floods from random
+sources run on 4 cores, the rest on 1:
+
+| Traffic | Flags | before | after |
+| --- | --- | --- | --- |
+| Clean UDP, 4096 destinations with a rule each | defaults | 570 ns | 330 ns |
+| SYN flood, random sources | `-scrub-handshake-min-syns 24` | 689 ns | 415 ns |
+| Flood dropped by a rule | `-fingerprint-drop-sample 16` | 171 ns | 60 ns |
+
+"Before" is the previous version, which has neither flag. Other traffic, and
+floods without the flags, cost the same within noise (about 40 ns, more for SYN
+floods: in other runs they went from 868 to 336 ns and from 821 to 379 ns).
+
+- Rules for single addresses (/32 and /128) are looked up in a hash table, and
+  the prefix trie only for destinations without one. Matching is unchanged.
+- New `-scrub-handshake-min-syns`, off by default: sources that send at most this
+  many SYNs per second no longer enter the handshake maps, except for one in 16
+  of their handshakes. Such sources lose reputation up to 16 times slower, so
+  they are blocked later or not at all, and totals over many of them are lower.
+- New `-fingerprint-drop-sample`, off by default: fingerprints count one in this
+  many dropped packets and scale the counts up. Forwarded packets are still all
+  counted.
+- `make scrub-regress` also compares verdicts and speed with these two flags,
+  and measures 4096 rules for single addresses. See
+  [docs/operations.md](docs/operations.md#sampling).
+
+## 2026-12-26 - Cheaper UDP/ICMP limiter and optional route cache in scrub mode
+
+Program time of `xdp_scrub` per packet, IPv4, on a Ryzen 7 3800X (Linux 6.12)
+without a NIC, best of 3 runs of `TestScrubRegressSpeed`. Floods run on 4 cores,
+the rest on 1:
+
+| Traffic | before | after | with `-scrub-route-cache` |
+| --- | --- | --- | --- |
+| UDP flood, random sources | 557 ns | 464 ns | 316 ns |
+| SYN flood, random sources | 1014 ns | 1046 ns | 881 ns |
+| SYN flood, `-scrub-handshake-sample 8` | 483 ns | – | 361 ns |
+| Clean UDP | 384 ns | 325 ns | 189 ns |
+| Clean TCP | 347 ns | 365 ns | 200 ns |
+
+Differences of up to about 10% are noise.
+
+- The UDP/ICMP rate maps are only looked up for sources that recently sent a
+  noticeable rate. A source that pauses for one to two seconds gets its
+  untracked share (at most 64 packets) again, like a new one.
+- New `-scrub-route-cache`, off by default, reuses a destination's route and
+  neighbour for up to 67 ms. Leave it off with source-based routing or several
+  stateful next hops; see
+  [docs/operations.md](docs/operations.md#route-cache).
+- `make scrub-regress` also compares verdicts with the route cache on, and no
+  longer counts router solicitations from its own test ports.
+
 ## 2026-12-26 - `PushRules` needs a named client
 
 - **Breaking: an analyzer with `-enable-rule-api` but no
@@ -59,6 +114,38 @@
   settings, older analyzers ignore the reports.
 - See [docs/operations.md](docs/operations.md#built-in-filter-settings) for
   tuning and for what cannot be changed at runtime.
+
+## 2026-12-25 - Faster scrub mode under floods
+
+`xdp_scrub` spends less time per packet. Program time against the previous
+version, IPv4, 4 vCPU cloud VM without a NIC (`scripts/scrub_regress.sh`):
+
+| Traffic | before | after |
+| --- | --- | --- |
+| UDP flood, random sources | 1028 ns | 441 ns |
+| SYN flood, random sources | 1053 ns | 662 ns |
+| SYN flood, `-scrub-handshake-sample 16` | – | about 410 ns |
+| SYN flood, also `-fingerprint-sample 16` | – | about 240 ns |
+| Clean UDP / TCP | 310 / 310 ns | 229 / 210 ns |
+| 32 rules, port does not match | 420 ns | 220 ns |
+| 32 rules, only the source does not match | 650 ns | 710 ns |
+| Blocked source, 32 rules | 600 ns | 79 ns |
+
+- A source enters the UDP/ICMP rate maps only once it sends over an eighth of
+  the limit (at most 64 packets) in about a second. A new source may get that
+  many packets more through in its first second; nothing is limited earlier
+  than before. In scrub mode these maps hold 1M sources each instead of 3M.
+- New `-scrub-handshake-sample` and `-fingerprint-sample` record one in N
+  handshakes and packets and scale the reports up. Off by default. See
+  [docs/operations.md](docs/operations.md#sampling).
+- With more than 4 rules on a destination, the block list and `-policy` are
+  checked before the rules. `pass` rules still override both, but a packet from
+  a blocked source that also matches a `drop` or `rate_limit` rule now counts as
+  blocked, not as a rule match.
+- Lookups in empty tables (allowlist, policy, block list, rules) are skipped.
+- `make scrub-regress` compares the verdicts and speed of `xdp_scrub` with a
+  base commit; CI runs it on pull requests.
+- Host mode is unchanged.
 
 ## 2026-12-19 - Go 1.27.5 and module refresh
 

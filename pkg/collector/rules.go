@@ -21,7 +21,7 @@ import (
 type ruleMaps interface {
 	PutRuleBody(slot uint16, rule *ebpf.ScrubRule) error
 	ResetRuleBucket(slot uint16) error
-	SwapRuleTrie(v6 bool, entries map[netip.Prefix][]uint16) error
+	SwapRules(v6 bool, entries map[netip.Prefix][]uint16) error
 }
 
 // slotGrace is how long a replaced rule body stays reserved. XDP readers of
@@ -191,17 +191,17 @@ func (e *ruleEngine) install(next map[string]*scrubrules.Rule, now time.Time) er
 
 	// Each family's trie is swapped in one map update; a packet is only ever
 	// matched against one family.
-	if err := e.maps.SwapRuleTrie(false, slotEntries(entries4, slots)); err != nil {
+	if err := e.maps.SwapRules(false, slotEntries(entries4, slots)); err != nil {
 		rollback()
 		return err
 	}
-	if err := e.maps.SwapRuleTrie(true, slotEntries(entries6, slots)); err != nil {
+	if err := e.maps.SwapRules(true, slotEntries(entries6, slots)); err != nil {
 		// Put the previous IPv4 rules back. If that fails too, the next
 		// successful install rebuilds both tries from scratch.
 		old4, _ := scrubrules.SplitFamilies(e.rules)
 		prev, ferr := scrubrules.Flatten(old4)
 		if ferr == nil {
-			ferr = e.maps.SwapRuleTrie(false, slotEntries(prev, e.installedSlots()))
+			ferr = e.maps.SwapRules(false, slotEntries(prev, e.installedSlots()))
 		}
 		if ferr != nil {
 			// The live IPv4 trie may still point at the fresh slots, so they

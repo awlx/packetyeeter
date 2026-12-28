@@ -3,6 +3,7 @@ package ebpf
 import (
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/cilium/ebpf"
 )
@@ -221,3 +222,52 @@ func (m *Maps) SetBadFlagsCheck(enabled bool) error {
 	}
 	return m.ConfigMap.Put(configKeyBadFlagsOff, off)
 }
+
+// MaxSample bounds the scrub sampling rates: beyond it a source or bucket
+// needs hundreds of thousands of packets to show up at all.
+const MaxSample = 1024
+
+// sampleMask turns "one in n" into the mask XDP tests a random number with.
+func sampleMask(n uint32) (uint32, error) {
+	if n == 0 {
+		return 0, nil
+	}
+	if n&(n-1) != 0 || n > MaxSample {
+		return 0, fmt.Errorf("sampling rate must be a power of two from 1 to %d, got %d", MaxSample, n)
+	}
+	return n - 1, nil
+}
+
+// ValidateSample checks a "one in n" sampling rate; 0 means every packet.
+func ValidateSample(n uint32) error {
+	_, err := sampleMask(n)
+	return err
+}
+
+// MaxHandshakeMinSYNs keeps the SYNs a source can send unnoticed well below
+// any useful flood threshold.
+const MaxHandshakeMinSYNs = 1000
+
+// ValidateHandshakeMinSYNs checks LoaderConfig.HandshakeMinSYNs.
+func ValidateHandshakeMinSYNs(n uint32) error {
+	if n > MaxHandshakeMinSYNs {
+		return fmt.Errorf("must be at most %d, got %d", MaxHandshakeMinSYNs, n)
+	}
+	return nil
+}
+
+// handshakeGate returns scrub_hs_gate and scrub_hs_gate_windows. The gate only
+// counts sampled SYNs, so its limit shrinks with the sampling rate.
+func handshakeGate(minSYNs, sample uint32, maxAge time.Duration) (limit, windows uint32) {
+	if minSYNs == 0 {
+		return 0, 0
+	}
+	// Marks are up to a window older than the last handshake inserted under
+	// them. The rest is for a collector that polls late; the 15 bits of a mark
+	// cannot tell ages beyond 0x7FFF, where every marked slot is looked up.
+	const spare = 16
+	return max(minSYNs/max(sample, 1), 1), uint32(min(uint64(max(maxAge, 0))>>rateGateWindowShift+1+spare, 0x7FFF))
+}
+
+// rateGateWindowShift mirrors rate_gate_window in protector.bpf.c.
+const rateGateWindowShift = 30
