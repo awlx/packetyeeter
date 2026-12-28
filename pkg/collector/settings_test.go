@@ -63,7 +63,9 @@ func (f *fakeSettingsMaps) SetScrubSlowPathPPS(v uint32) error { return f.call("
 func (f *fakeSettingsMaps) SetSynCookies(c ebpf.SynCookieConfig) error {
 	return f.call("cookies %s %s %d %d %s", c.Mode, c.Style, c.SynPPS, c.MaxPPS, c.TTL)
 }
-func (f *fakeSettingsMaps) DisableSynCookies() error { return f.call("cookies off") }
+func (f *fakeSettingsMaps) DisableSynCookies(ebpf.SynCookieConfig) error {
+	return f.call("cookies off")
+}
 func (f *fakeSettingsMaps) AddPolicyRule(r ebpf.PolicyRule) error {
 	return f.put("policy", r.Net, "="+r.Action.String())
 }

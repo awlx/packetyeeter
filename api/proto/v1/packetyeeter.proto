@@ -291,6 +291,29 @@ message Rule {
   uint64 rate_pps = 12;                  // RULE_ACTION_RATE_LIMIT only
   google.protobuf.Timestamp expires_at = 13; // required
   uint32 priority = 14;                  // lower first, ties broken by id
+  // RULE_ACTION_TUNE only, which takes no conditions besides dst_prefix.
+  RuleTuning tuning = 15;
+}
+
+// RuleTuning overrides options of the scrub collectors for one destination
+// prefix. Unset fields keep the collector's own value; at least one must be
+// set. If several TUNE rules cover a destination, each option comes from the
+// first one, by priority, that sets it.
+message RuleTuning {
+  // Track only one in 16 handshakes of sources sending at most this many SYNs
+  // per second (up to 1000). Makes SYN floods cheaper to handle, but slow
+  // attackers go unnoticed. 0 tracks all.
+  optional uint32 handshake_min_syns = 1;
+  // Count one in this many packets in the fingerprints and scale the counts
+  // up. A power of two up to 1024; 1 counts all.
+  optional uint32 fingerprint_sample = 2;
+  // The same for dropped packets. The higher of the two applies to them.
+  optional uint32 fingerprint_drop_sample = 3;
+  // Challenge SYNs from unverified sources. Not applied, and reported as an
+  // error, by collectors started with -scrub-syn-cookies off, nor AUTO where
+  // syn_cookie_syn_pps is 0. While the analyzer is not enforcing, a mode that
+  // challenges more than the collector's own is ignored.
+  optional SynCookieMode syn_cookie_mode = 4;
 }
 
 message PortRange {
@@ -303,6 +326,10 @@ enum RuleAction {
   RULE_ACTION_DROP = 1;
   RULE_ACTION_RATE_LIMIT = 2;
   RULE_ACTION_PASS = 3;
+  // Change how scrub collectors treat traffic for dst_prefix, see
+  // Rule.tuning. Decides nothing about a packet: other rules apply as if this
+  // one did not exist. (4 and 5 are taken by a pending change.)
+  RULE_ACTION_TUNE = 6;
 }
 
 // RuleSet is the complete desired rule set of one scope; an empty set removes
@@ -432,6 +459,8 @@ message ScrubCollector {
   // The stream's certificate is on -scrub-client-names. If that list is set,
   // other streams get no rules or settings and their reports are ignored.
   bool trusted = 4;
+  // It understands RULE_ACTION_TUNE. Others are not sent such rules.
+  bool supports_tuning = 5;
 }
 
 message UpdateScrubSettingsRequest {

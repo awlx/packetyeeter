@@ -18,9 +18,11 @@ import (
 	apiv1 "PacketYeeter/api/proto/v1"
 	"PacketYeeter/pkg/metrics"
 	"PacketYeeter/pkg/patterns"
+	"PacketYeeter/pkg/scrubrules"
 
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
@@ -325,6 +327,54 @@ func TestStopEnforcementWithdrawsRestrictingRules(t *testing.T) {
 	push(t, a, "other", dropRule("d2"), testRule("p2", "192.0.2.0/24", apiv1.RuleAction_RULE_ACTION_PASS))
 	d = rulesDelta(t, fake.waitForCommand(t))
 	assertIDs(t, "upsert after stop", upsertIDs(d), []string{"ctl/pass", "other/p2"})
+}
+
+func tuneRule(id string, tuning *apiv1.RuleTuning) *apiv1.Rule {
+	r := testRule(id, "198.51.100.0/24", apiv1.RuleAction_RULE_ACTION_TUNE)
+	r.Tuning = tuning
+	return r
+}
+
+// Without enforcement, TUNE rules keep what only changes the recording and what
+// turns SYN cookies off, but must not start challenging SYNs.
+func TestNotEnforcingKeepsTuning(t *testing.T) {
+	a := newRuleAnalyzer(t)
+	push(t, a, "ctl", dropRule("d"),
+		tuneRule("t", &apiv1.RuleTuning{SynCookieMode: apiv1.SynCookieMode_SYN_COOKIE_MODE_AUTO.Enum()}))
+	got := a.rules.desired(time.Now(), false)
+	assertIDs(t, "not enforcing", slices.Collect(maps.Keys(got)), []string{"ctl/t"})
+	// Only the collector knows whether AUTO is more or less than its own mode.
+	if got["ctl/t"].GetTuning().SynCookieMode == nil {
+		t.Error("SYN cookie mode was not sent")
+	}
+}
+
+// A collector of an earlier release rejects every rule along with an action it
+// does not know.
+func TestTuneRulesOnlyGoToCollectorsThatKnowThem(t *testing.T) {
+	a := newRuleAnalyzer(t)
+	old, _ := addCollector(t, a, "scrub")
+	fake := newFakeCollectorStream()
+	cs := &collectorStream{stream: fake}
+	id := a.registerCollector(context.Background(), cs)
+	sig := roleSignal("scrub")
+	sig.Metadata[scrubrules.FeatureTune] = "true"
+	a.handleRoleSignal(id, cs, sig)
+	fake.waitForCommand(t)
+
+	push(t, a, "ctl", dropRule("d"), tuneRule("t", &apiv1.RuleTuning{HandshakeMinSyns: proto.Uint32(24)}))
+	assertIDs(t, "old collector", upsertIDs(rulesDelta(t, old.waitForCommand(t))), []string{"ctl/d"})
+	assertIDs(t, "new collector", upsertIDs(rulesDelta(t, fake.waitForCommand(t))), []string{"ctl/d", "ctl/t"})
+
+	resp, err := a.GetScrubSettings(context.Background(), &apiv1.GetScrubSettingsRequest{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range resp.GetCollectors() {
+		if c.GetSupportsTuning() != (c.GetId() == id) {
+			t.Errorf("collector %s: supports_tuning = %v", c.GetId(), c.GetSupportsTuning())
+		}
+	}
 }
 
 func TestRuleStoreDesiredDropsExpiredRules(t *testing.T) {

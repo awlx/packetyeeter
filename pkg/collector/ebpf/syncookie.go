@@ -18,6 +18,9 @@ const (
 	// the threshold.
 	SynCookiesAuto SynCookieMode = "auto"
 	SynCookiesOn   SynCookieMode = "on"
+	// SynCookiesNode is for RuleTuning only: the node's own mode, whatever rules
+	// of a later priority say.
+	SynCookiesNode SynCookieMode = "node"
 )
 
 func ParseSynCookieMode(s string) (SynCookieMode, error) {
@@ -129,6 +132,10 @@ func (m *Maps) SetSynCookies(cfg SynCookieConfig) error {
 	if m.ConfigMap == nil {
 		return errors.New("config_map not loaded")
 	}
+	return m.putSynCookies(cfg, configKeySCSynPPS, configKeySCTTL, configKeySCStyle, configKeySCMaxPPS, configKeySCMode)
+}
+
+func (m *Maps) putSynCookies(cfg SynCookieConfig, keys ...uint32) error {
 	cpus, err := ebpf.PossibleCPU()
 	if err != nil {
 		return fmt.Errorf("count CPUs: %w", err)
@@ -137,7 +144,7 @@ func (m *Maps) SetSynCookies(cfg SynCookieConfig) error {
 	if err != nil {
 		return err
 	}
-	for _, key := range []uint32{configKeySCSynPPS, configKeySCTTL, configKeySCStyle, configKeySCMaxPPS, configKeySCMode} {
+	for _, key := range keys {
 		if err := m.ConfigMap.Put(key, values[key]); err != nil {
 			return fmt.Errorf("write config_map[%d]: %w", key, err)
 		}
@@ -145,13 +152,18 @@ func (m *Maps) SetSynCookies(cfg SynCookieConfig) error {
 	return nil
 }
 
-// DisableSynCookies stops challenges at runtime. SetSynCookies starts them
-// again if the program was loaded with SYN cookies enabled.
-func (m *Maps) DisableSynCookies() error {
+// DisableSynCookies stops challenges at runtime, except for destinations where
+// a TUNE rule asks for them, to which the rest of cfg applies. SetSynCookies
+// starts them again if the program was loaded with SYN cookies enabled.
+func (m *Maps) DisableSynCookies(cfg SynCookieConfig) error {
 	if m.ConfigMap == nil {
 		return errors.New("config_map not loaded")
 	}
-	return m.ConfigMap.Put(configKeySCMode, uint32(0))
+	if err := m.ConfigMap.Put(configKeySCMode, uint32(0)); err != nil {
+		return err
+	}
+	cfg.Mode = SynCookiesOn // only for its checks; the mode is not written
+	return m.putSynCookies(cfg, configKeySCSynPPS, configKeySCTTL, configKeySCStyle, configKeySCMaxPPS)
 }
 
 // SynCookieStats is syncookie_stats summed over CPUs, [family][event].

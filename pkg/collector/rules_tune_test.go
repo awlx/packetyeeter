@@ -1,0 +1,126 @@
+package collector
+
+import (
+	"net/netip"
+	"reflect"
+	"strings"
+	"testing"
+	"time"
+
+	apiv1 "PacketYeeter/api/proto/v1"
+	"PacketYeeter/pkg/collector/ebpf"
+
+	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/timestamppb"
+)
+
+func tuneRule(t *apiv1.RuleTuning) func(*apiv1.Rule) {
+	return func(r *apiv1.Rule) { r.Action, r.Tuning = apiv1.RuleAction_RULE_ACTION_TUNE, t }
+}
+
+func TestTuneRulesReachEveryCoveredPrefix(t *testing.T) {
+	f := newFakeRuleMaps()
+	e := newRuleEngine(f)
+	res := mustApply(t, e, upsert(
+		testRule("wide", "198.51.0.0/16", 5, tuneRule(&apiv1.RuleTuning{
+			HandshakeMinSyns: proto.Uint32(24), FingerprintDropSample: proto.Uint32(16)})),
+		testRule("host", "198.51.100.10/32", 1, tuneRule(&apiv1.RuleTuning{
+			HandshakeMinSyns: proto.Uint32(0), SynCookieMode: apiv1.SynCookieMode_SYN_COOKIE_MODE_ON.Enum()})),
+		testRule("late", "198.51.100.10/32", 9, tuneRule(&apiv1.RuleTuning{FingerprintDropSample: proto.Uint32(64)})),
+		testRule("drop", "198.51.100.0/24", 3),
+	), ruleT0)
+	if res.ActiveV4 != 4 {
+		t.Errorf("%d active rules, want 4", res.ActiveV4)
+	}
+	wide := ebpf.RuleTuning{HandshakeMinSYNs: proto.Uint32(24), FingerprintDropSample: 16}
+	want := map[netip.Prefix]ebpf.RuleTuning{
+		netip.MustParsePrefix("198.51.0.0/16"):    wide,
+		netip.MustParsePrefix("198.51.100.0/24"):  wide,
+		netip.MustParsePrefix("198.51.100.10/32"): {HandshakeMinSYNs: proto.Uint32(0), FingerprintDropSample: 16, SynCookies: ebpf.SynCookiesOn},
+	}
+	if !reflect.DeepEqual(f.tunes[0], want) {
+		t.Errorf("tuning = %+v, want %+v", f.tunes[0], want)
+	}
+	drop := slotOf(t, e, "drop")
+	for p, slots := range f.tries[0] {
+		if p.Bits() == 16 && len(slots) != 0 || p.Bits() > 16 && !reflect.DeepEqual(slots, []uint16{drop}) {
+			t.Errorf("%s: rule slots %v; TUNE rules must not take any", p, slots)
+		}
+	}
+	if len(f.puts) != 1 {
+		t.Errorf("%d rule bodies written, want only the DROP rule's", len(f.puts))
+	}
+}
+
+func TestTuneRuleExpires(t *testing.T) {
+	f := newFakeRuleMaps()
+	e := newRuleEngine(f)
+	r := testRule("t", "198.51.100.10/32", 0, tuneRule(&apiv1.RuleTuning{HandshakeMinSyns: proto.Uint32(24)}))
+	r.ExpiresAt = timestamppb.New(ruleT0.Add(time.Minute))
+	mustApply(t, e, upsert(r), ruleT0)
+	expired, err := e.Expire(ruleT0.Add(time.Minute))
+	if err != nil || len(expired) != 1 {
+		t.Fatalf("Expire = %v, %v", expired, err)
+	}
+	if len(f.tunes[0]) != 0 {
+		t.Errorf("tuning left after expiry: %v", f.tunes[0])
+	}
+}
+
+// Which SYN cookie mode a TUNE rule gets depends on the node, and nobody would
+// notice a rule without effect unless the collector says so.
+func TestTunedSynCookieMode(t *testing.T) {
+	const off, auto, on, node = ebpf.SynCookiesOff, ebpf.SynCookiesAuto, ebpf.SynCookiesOn, ebpf.SynCookiesNode
+	wire := map[ebpf.SynCookieMode]apiv1.SynCookieMode{
+		off: apiv1.SynCookieMode_SYN_COOKIE_MODE_OFF, auto: apiv1.SynCookieMode_SYN_COOKIE_MODE_AUTO, on: apiv1.SynCookieMode_SYN_COOKIE_MODE_ON,
+	}
+	for _, tc := range []struct {
+		name       string
+		node, rule ebpf.SynCookieMode
+		synPPS     uint32
+		set        *apiv1.ScrubSettings
+		relaxOnly  bool
+		want       ebpf.SynCookieMode
+		problem    string
+	}{
+		{name: "on", node: auto, rule: on, synPPS: 1000, want: on},
+		{name: "not loaded", node: off, rule: on, want: node, problem: "-scrub-syn-cookies off"},
+		{name: "not loaded, off", node: off, rule: off, want: off},
+		{name: "auto without a threshold", node: on, rule: auto, want: node, problem: "syn_cookie_syn_pps"},
+		{name: "auto, threshold from the API", node: on, rule: auto, set: &apiv1.ScrubSettings{SynCookieSynPps: proto.Uint32(500)}, want: auto},
+		{name: "relax only, stricter", node: auto, rule: on, synPPS: 1000, relaxOnly: true, want: node},
+		{name: "relax only, milder", node: on, rule: auto, synPPS: 1000, relaxOnly: true, want: auto},
+		{name: "relax only, off", node: on, rule: off, synPPS: 1000, relaxOnly: true, want: off},
+		{name: "relax only, node turned off", node: on, rule: auto, synPPS: 1000, set: &apiv1.ScrubSettings{SynCookieMode: wire[off].Enum()}, relaxOnly: true, want: node},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := scrubTestCollector(t, func(cfg *Config) { cfg.SynCookies, cfg.SynCookieSynPPS = tc.node, tc.synPPS })
+			f := newFakeRuleMaps()
+			c.rules = newRuleEngine(f)
+			c.settings = newSettingsEngine(&fakeSettingsMaps{}, c.startupSettings(), tc.node != off, c.allowNet, c.disallowNet)
+			// The sampling stays in force whatever becomes of the mode.
+			r := testRule("ctl/t", "198.51.100.10/32", 0, tuneRule(&apiv1.RuleTuning{SynCookieMode: wire[tc.rule].Enum(), FingerprintSample: proto.Uint32(8)}))
+			r.ExpiresAt = timestamppb.New(time.Now().Add(time.Hour))
+			// A rule of a later priority must not take the place of a refused mode.
+			later := testRule("ctl/later", "198.51.100.0/24", 9, tuneRule(&apiv1.RuleTuning{SynCookieMode: wire[off].Enum()}))
+			later.ExpiresAt = r.ExpiresAt
+			c.executeCommand(&apiv1.Command{
+				Type:     apiv1.CommandType_COMMAND_SET_RULES,
+				Rules:    &apiv1.RuleSetDelta{Replace: true, Upsert: []*apiv1.Rule{later, r}},
+				Settings: &apiv1.ScrubSettingsUpdate{Overrides: tc.set, RelaxOnly: tc.relaxOnly},
+			})
+			st := (<-c.signalQueue).GetScrubStatus()
+			if st.GetRuleError() != "" || st.GetActiveRulesIpv4() != 2 {
+				t.Errorf("rule error %q, %d active", st.GetRuleError(), st.GetActiveRulesIpv4())
+			}
+			want := ebpf.RuleTuning{FingerprintSample: 8, SynCookies: tc.want}
+			if got := f.tunes[0][netip.MustParsePrefix("198.51.100.10/32")]; !reflect.DeepEqual(got, want) {
+				t.Errorf("tuning = %+v, want %+v", got, want)
+			}
+			errs := strings.Join(st.GetSettingErrors(), "\n")
+			if (tc.problem == "") != (errs == "") || !strings.Contains(errs, tc.problem) || (errs != "" && !strings.Contains(errs, "ctl/t")) {
+				t.Errorf("setting errors %q, want one with %q", errs, tc.problem)
+			}
+		})
+	}
+}

@@ -8,8 +8,8 @@
 # -scrub-handshake-min-syns 24 -fingerprint-drop-sample 16, which changes what is
 # recorded but must not change a verdict. The speed is measured with the
 # collector's defaults and with these two flags. It also runs
-# TestScrubHandshakeSample, TestScrubHandshakeGate and TestScrubRouteCache, which
-# need the same network setup.
+# TestScrubHandshakeSample, TestScrubHandshakeGate, TestScrubTuneHandshakes and
+# TestScrubRouteCache, which need the same network setup.
 # Both sides run through BPF_PROG_TEST_RUN, so no traffic generator is needed
 # and nothing outside a private network namespace is touched. The speed numbers
 # compare two builds on one machine; they are not capacity figures.
@@ -112,6 +112,8 @@ if [[ $WHAT != speed ]]; then
   run new TestScrubHandshakeSample
   grep -E '^ *--- ' "$WORK/new.log"
   run new TestScrubHandshakeGate
+  grep -E '^ *--- ' "$WORK/new.log"
+  run new TestScrubTuneHandshakes
   grep -E '^ *--- ' "$WORK/new.log"
   run new TestScrubRouteCache
   grep -E '^ *--- ' "$WORK/new.log"

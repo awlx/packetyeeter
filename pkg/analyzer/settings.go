@@ -296,7 +296,7 @@ func (a *Analyzer) GetScrubSettings(context.Context, *apiv1.GetScrubSettingsRequ
 		if !cs.isScrub() {
 			continue
 		}
-		c := &apiv1.ScrubCollector{Id: id, Trusted: cs.certTrusted}
+		c := &apiv1.ScrubCollector{Id: id, Trusted: cs.certTrusted, SupportsTuning: cs.tunes.Load()}
 		if r := cs.status.Load(); r != nil {
 			c.ReportedAt = timestamppb.New(r.at)
 			reports[c] = r.encoded

@@ -56,6 +56,7 @@ type Maps struct {
 	emptyTables    uint32     // bits last written to config_map
 	rulesWord      uint32     // word last written at configKeyScrubRules
 	rulesInstalled [2]bool    // IPv4, IPv6: there are live rules
+	tuneDefaults   tuneDefaults
 
 	ruleSummaries [RuleSlots]ruleSummary // of the bodies in ScrubRules
 }

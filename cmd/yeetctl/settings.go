@@ -97,6 +97,9 @@ func writeSettings(w io.Writer, resp *apiv1.GetScrubSettingsResponse) {
 		if st.GetDryRun() {
 			fmt.Fprintln(w, "  dry-run: nothing is dropped")
 		}
+		if !c.GetSupportsTuning() {
+			fmt.Fprintln(w, "  older release: is not sent TUNE rules")
+		}
 		fmt.Fprintf(w, "  %-24s %d IPv4, %d IPv6\n", "active rules", st.GetActiveRulesIpv4(), st.GetActiveRulesIpv6())
 		startup := map[string]string{}
 		eachSetting(st.GetStartup(), func(name, value string) { startup[name] = value })

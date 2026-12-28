@@ -21,6 +21,7 @@ import (
 	"PacketYeeter/pkg/grpctls"
 	"PacketYeeter/pkg/metrics"
 	"PacketYeeter/pkg/nic"
+	"PacketYeeter/pkg/scrubrules"
 
 	"github.com/cilium/ebpf/perf"
 	"github.com/prometheus/client_golang/prometheus"
@@ -206,7 +207,10 @@ type Collector struct {
 	settings *settingsEngine // scrub mode only
 	// lastRuleError is why the last rule set was rejected, empty once one
 	// applied. Only the command goroutine touches it.
-	lastRuleError   string
+	lastRuleError string
+	// tuneProblems are the TUNE options of the installed rules that this node
+	// could not follow; same goroutine.
+	tuneProblems    []string
 	fingerprints    *fingerprinter // scrub mode with -fingerprint-interval only
 	collectorID     string
 	readinessChecks []readinessCheck
@@ -331,7 +335,7 @@ func (c *Collector) Start(ctx context.Context) error {
 		HandshakeSample:   c.Config.ScrubHandshakeSample,
 		FingerprintSample: c.Config.FingerprintSample,
 
-		FingerprintDropSample: c.fingerprintDropSample(),
+		FingerprintDropSample: c.Config.FingerprintDropSample,
 		HandshakeMinSYNs:      c.Config.ScrubHandshakeMinSYNs,
 		HandshakeMaxAge:       c.handshakeTimeout() + c.Config.PollInterval,
 
@@ -712,7 +716,7 @@ func (c *Collector) roleSignal() *apiv1.Signal {
 		Timestamp: timestamppb.Now(),
 		Type:      apiv1.SignalType_SIGNAL_UNKNOWN,
 		Source:    apiv1.SignalSource_SOURCE_EBPF,
-		Metadata:  map[string]string{"role": role, "node": nodeName()},
+		Metadata:  map[string]string{"role": role, "node": nodeName(), scrubrules.FeatureTune: "true"},
 	}
 }
 
@@ -1264,15 +1268,6 @@ func (c *Collector) handshakeSample() uint32 {
 		return 1
 	}
 	return c.Config.ScrubHandshakeSample
-}
-
-// fingerprintDropSample keeps dropped packets from being sampled less than
-// forwarded ones.
-func (c *Collector) fingerprintDropSample() uint32 {
-	if c.Config.FingerprintSample > c.Config.FingerprintDropSample {
-		return c.Config.FingerprintSample
-	}
-	return c.Config.FingerprintDropSample
 }
 
 // markEmptyTables is only an optimisation, so failures are not fatal: XDP

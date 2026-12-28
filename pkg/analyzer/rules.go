@@ -150,7 +150,9 @@ func (s *ruleStore) replaceLocked(scope string, rules map[string]*apiv1.Rule, no
 // desired returns the rules every scrub collector should hold now. Expired
 // rules are dropped from the store, since a collector rejects a delta that
 // contains one. When the analyzer is not enforcing (-dry-run or the kill
-// switch), only PASS rules are sent: they relieve traffic, never restrict it.
+// switch), only PASS rules are sent, which relieve traffic and never restrict
+// it, and TUNE rules: they change what is recorded, and collectors that are told
+// to relax only do not let them turn on SYN cookies.
 func (s *ruleStore) desired(now time.Time, enforcing bool) map[string]*apiv1.Rule {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -166,7 +168,7 @@ func (s *ruleStore) desired(now time.Time, enforcing bool) map[string]*apiv1.Rul
 			if !now.Add(ruleExpiryMargin).Before(expires) {
 				continue
 			}
-			if enforcing || r.GetAction() == apiv1.RuleAction_RULE_ACTION_PASS {
+			if enforcing || isTune(r) || r.GetAction() == apiv1.RuleAction_RULE_ACTION_PASS {
 				out[id] = r
 			}
 		}
@@ -179,6 +181,8 @@ func (s *ruleStore) desired(now time.Time, enforcing bool) map[string]*apiv1.Rul
 	}
 	return out
 }
+
+func isTune(r *apiv1.Rule) bool { return r.GetAction() == apiv1.RuleAction_RULE_ACTION_TUNE }
 
 // PushRules replaces one scope's rules and sends the resulting changes to
 // every scrub collector.
@@ -411,6 +415,9 @@ func (a *Analyzer) runRuleSyncs(cs *collectorStream) {
 			// and lets its -readyz-analyzer-grace check pass.
 			cmd.Rules.Upsert, cmd.Settings = nil, nil
 		}
+		if !cs.tunes.Load() {
+			cmd.Rules.Upsert = slices.DeleteFunc(cmd.Rules.Upsert, isTune)
+		}
 		err := a.sendLocked(cs, cmd)
 		if err == nil {
 			metrics.RuleDeltasSent.Inc()
@@ -463,6 +470,7 @@ func (a *Analyzer) runRuleResync() {
 // it says what the collector is, not what it saw.
 func (a *Analyzer) handleRoleSignal(collectorID string, cs *collectorStream, sig *apiv1.Signal) {
 	role := sig.GetMetadata()["role"]
+	cs.tunes.Store(sig.GetMetadata()[scrubrules.FeatureTune] == "true")
 	prev := cs.setRole(role)
 	logrus.WithFields(logrus.Fields{
 		"collector": collectorID,
