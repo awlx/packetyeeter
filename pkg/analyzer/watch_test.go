@@ -572,3 +572,34 @@ func TestWatchDecisionsPublishesOnlySendableRules(t *testing.T) {
 	assertIDs(t, "one tracking collector", upsertIDs(w.next(t).GetCommand().GetRules()), []string{"ctl/acks", "ctl/x"})
 	w.expectNone(t)
 }
+
+// An event is an attempt: the set is published although every send fails, since
+// the collectors get it when they reconnect. The ack says that nobody has it.
+func TestWatchDecisionsPublishesRulesWhenSendsFail(t *testing.T) {
+	a := newWatchAnalyzer(t, Config{EnableRuleAPI: true, InsecureRuleAPI: true})
+	for range 2 {
+		broken := &collectorStream{stream: &failingStream{fakeCollectorStream: newFakeCollectorStream()}}
+		broken.setRole("scrub")
+		broken.connections.Store(true)
+		a.registerCollector(context.Background(), broken)
+	}
+	w := startWatch(t, a, "ctl", nil, 8)
+	acks := testRule("acks", "198.51.100.0/24", apiv1.RuleAction_RULE_ACTION_DROP_UNESTABLISHED)
+	acks.Protocols = []uint32{6}
+
+	ack := push(t, a, "ctl", acks)
+	if ack.GetCollectors() != 0 || ack.GetConnectionCollectors() != 0 {
+		t.Errorf("ack = %v, want no collectors", ack)
+	}
+	assertIDs(t, "published", upsertIDs(w.next(t).GetCommand().GetRules()), []string{"ctl/acks"})
+	w.expectNone(t)
+
+	// Reconnecting delivers the rule without another event.
+	tracking := newFakeCollectorStream()
+	cs := &collectorStream{stream: tracking}
+	sig := roleSignal("scrub")
+	sig.Metadata["connections"] = "true"
+	a.handleRoleSignal(a.registerCollector(context.Background(), cs), cs, sig)
+	assertIDs(t, "sent on reconnect", upsertIDs(rulesDelta(t, tracking.waitForCommand(t))), []string{"ctl/acks"})
+	w.expectNone(t)
+}

@@ -1099,14 +1099,17 @@ with `RESOURCE_EXHAUSTED`.
 Each `Decision` is one of:
 
 - `command`: every `Command` the analyzer sends to collectors, once per
-  decision however many collectors receive it. Only commands that are actually
-  sent are published: commands suppressed by `-dry-run`, by the enforcement
-  kill switch, or as a duplicate block within the dedup window are not, so the
-  stream reflects enforcement. With `-dry-run` the stream carries no blocks.
-  A pushed rule set is published as it is sent: not at all while no scrub
-  collector is connected (one that connects later is sent the rules without a
-  decision), and without the `UNESTABLISHED` rules unless at least one
-  connected scrub collector tracks connections.
+  decision however many collectors receive it. An event means that the
+  analyzer is about to send the command, not that a collector received or
+  applied it. Commands suppressed by `-dry-run`, by the enforcement
+  kill switch, or as a duplicate block within the dedup window are not
+  published. With `-dry-run` the stream carries no blocks.
+  A changed rule set is not published while no scrub collector is connected,
+  and leaves out the `UNESTABLISHED` rules unless a connected scrub collector
+  tracks connections. If the sends then fail, it has been published anyway:
+  collectors get the current set when they reconnect, and every minute, without
+  another event. How many were sent it at once is in the response of the call
+  that changed the rules (`collectors`, `connection_collectors`).
   Today the analyzer issues `BLOCK_IP` (not `BLOCK_CIDR`), unblock and
   allowlist commands.
 - `campaign`: each campaign observation the campaign engine logs as
