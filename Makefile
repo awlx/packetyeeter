@@ -105,12 +105,12 @@ e2e-test: proto
 # Run the Linux/eBPF kernel-enforcement, XDP verdict, fragment and scrub check e2e tests. Requires root (to
 # load/attach the real XDP program) and a Linux kernel with BPF support;
 # not runnable on macOS/portable environments. See pkg/collector/ebpf_e2e_test.go,
-# xdp_verdict_e2e_test.go, fragment_e2e_test.go and scrub_checks_e2e_test.go for
-# exactly what this does and does not verify. PATH is passed through
+# xdp_verdict_e2e_test.go, fragment_e2e_test.go, scrub_checks_e2e_test.go
+# and source_verified_e2e_test.go for what this verifies. PATH is passed through
 # because sudo's secure_path would otherwise pick the system go, not the
 # toolchain setup-go installed.
 e2e-ebpf-test: proto bpf
-	sudo -E env "PATH=$$PATH" $(GO) test -tags e2e_ebpf -run 'TestKernelBlockEnforcement|TestXDPVerdicts|Fragment|ScrubChecks' -v ./pkg/collector/...
+	sudo -E env "PATH=$$PATH" $(GO) test -tags e2e_ebpf -run 'TestKernelBlockEnforcement|TestScrubSourceVerified|TestXDPVerdicts|Fragment|ScrubChecks' -v ./pkg/collector/...
 
 # Check against the real kernel maps that a collector whose -dry-run,
 # -allowlist or -policy cannot be applied does not attach. Same requirements as

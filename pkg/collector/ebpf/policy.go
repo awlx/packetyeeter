@@ -4,6 +4,8 @@ import (
 	"errors"
 	"fmt"
 	"net"
+
+	"github.com/cilium/ebpf"
 )
 
 // PolicyAction mirrors the POLICY_* constants in protector.bpf.c.
@@ -92,23 +94,22 @@ type policyEntry struct {
 	Action uint32
 }
 
-// SetPolicies replaces the kernel-space policy engine maps with rules. It is
-// intended for one-time startup population from the configured -policy
-// flag; it does not attempt incremental add/remove semantics (unlike the
-// allowlist's AddAllowlistEntry/RemoveAllowlistEntry), since policy rules
-// are expected to be operator-configured at startup rather than mutated at
-// runtime by the analyzer.
+// SetPolicies adds rules to the kernel-space policy engine maps. It populates
+// them at startup from the -policy flag; runtime changes use AddPolicyRule and
+// RemovePolicyRule.
 func (m *Maps) SetPolicies(rules []PolicyRule) error {
 	var firstErr error
 	for _, rule := range rules {
-		if err := m.addPolicyRule(rule); err != nil && firstErr == nil {
+		if err := m.AddPolicyRule(rule); err != nil && firstErr == nil {
 			firstErr = err
 		}
 	}
 	return firstErr
 }
 
-func (m *Maps) addPolicyRule(rule PolicyRule) error {
+// AddPolicyRule adds rule, replacing the action of an existing entry for the
+// same prefix.
+func (m *Maps) AddPolicyRule(rule PolicyRule) error {
 	v4, v6, err := lpmKeyFromNet(rule.Net)
 	if err != nil {
 		return err
@@ -131,6 +132,26 @@ func (m *Maps) addPolicyRule(rule PolicyRule) error {
 	}
 	if err := m.PolicyV6.Put(v6, value); err != nil {
 		return fmt.Errorf("failed to add policy rule %s (%s) to kernel IPv6 policy map: %w", rule.Net, rule.Action, err)
+	}
+	return nil
+}
+
+// RemovePolicyRule deletes the entry for ipNet. It is not an error for the
+// entry to already be absent.
+func (m *Maps) RemovePolicyRule(ipNet *net.IPNet) error {
+	v4, v6, err := lpmKeyFromNet(ipNet)
+	if err != nil {
+		return err
+	}
+	table, key := m.PolicyV4, any(v4)
+	if v4 == nil {
+		table, key = m.PolicyV6, any(v6)
+	}
+	if table == nil {
+		return nil
+	}
+	if err := table.Delete(key); err != nil && !errors.Is(err, ebpf.ErrKeyNotExist) {
+		return fmt.Errorf("failed to remove policy rule %s: %w", ipNet, err)
 	}
 	return nil
 }

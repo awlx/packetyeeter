@@ -82,6 +82,8 @@ func fragCorpus() []fragCase {
 		{"v6 udp first fragment without udp header", v6(17, 0, true, nil), true},
 		{"v6 tcp fragment at 8 bytes", v6(6, 1, false, ack[8:]), true},
 		{"v6 two fragment headers", v6(ipv6FragmentNext, 0, false, inner), true},
+		{"v6 later fragment, then a fragment header", v6(ipv6FragmentNext, 185, true, inner), true},
+		{"v6 last fragment, then a fragment header", v6(ipv6FragmentNext, 1, false, inner), true},
 		{"v6 atomic ack", v6(6, 0, false, ack), false},
 		{"v6 first fragment ack", v6(6, 0, true, ack), false},
 		{"v6 first fragment, destopts, ack", v6(ipv6DestOptsNext, 0, true, vDestOpts(6, ack)), false},
