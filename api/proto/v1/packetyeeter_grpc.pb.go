@@ -20,17 +20,21 @@ import (
 const _ = grpc.SupportPackageIsVersion9
 
 const (
-	AnalyzerService_StreamSignals_FullMethodName   = "/packetyeeter.v1.AnalyzerService/StreamSignals"
-	AnalyzerService_LookupJA4H_FullMethodName      = "/packetyeeter.v1.AnalyzerService/LookupJA4H"
-	AnalyzerService_LookupJA4T_FullMethodName      = "/packetyeeter.v1.AnalyzerService/LookupJA4T"
-	AnalyzerService_VerifyBot_FullMethodName       = "/packetyeeter.v1.AnalyzerService/VerifyBot"
-	AnalyzerService_VerifyAICrawler_FullMethodName = "/packetyeeter.v1.AnalyzerService/VerifyAICrawler"
-	AnalyzerService_GetThreatIntel_FullMethodName  = "/packetyeeter.v1.AnalyzerService/GetThreatIntel"
-	AnalyzerService_GetReputation_FullMethodName   = "/packetyeeter.v1.AnalyzerService/GetReputation"
-	AnalyzerService_ReportBlock_FullMethodName     = "/packetyeeter.v1.AnalyzerService/ReportBlock"
-	AnalyzerService_Health_FullMethodName          = "/packetyeeter.v1.AnalyzerService/Health"
-	AnalyzerService_PushRules_FullMethodName       = "/packetyeeter.v1.AnalyzerService/PushRules"
-	AnalyzerService_WatchDecisions_FullMethodName  = "/packetyeeter.v1.AnalyzerService/WatchDecisions"
+	AnalyzerService_StreamSignals_FullMethodName       = "/packetyeeter.v1.AnalyzerService/StreamSignals"
+	AnalyzerService_LookupJA4H_FullMethodName          = "/packetyeeter.v1.AnalyzerService/LookupJA4H"
+	AnalyzerService_LookupJA4T_FullMethodName          = "/packetyeeter.v1.AnalyzerService/LookupJA4T"
+	AnalyzerService_VerifyBot_FullMethodName           = "/packetyeeter.v1.AnalyzerService/VerifyBot"
+	AnalyzerService_VerifyAICrawler_FullMethodName     = "/packetyeeter.v1.AnalyzerService/VerifyAICrawler"
+	AnalyzerService_GetThreatIntel_FullMethodName      = "/packetyeeter.v1.AnalyzerService/GetThreatIntel"
+	AnalyzerService_GetReputation_FullMethodName       = "/packetyeeter.v1.AnalyzerService/GetReputation"
+	AnalyzerService_ReportBlock_FullMethodName         = "/packetyeeter.v1.AnalyzerService/ReportBlock"
+	AnalyzerService_Health_FullMethodName              = "/packetyeeter.v1.AnalyzerService/Health"
+	AnalyzerService_PushRules_FullMethodName           = "/packetyeeter.v1.AnalyzerService/PushRules"
+	AnalyzerService_ListRules_FullMethodName           = "/packetyeeter.v1.AnalyzerService/ListRules"
+	AnalyzerService_UpdateRules_FullMethodName         = "/packetyeeter.v1.AnalyzerService/UpdateRules"
+	AnalyzerService_GetScrubSettings_FullMethodName    = "/packetyeeter.v1.AnalyzerService/GetScrubSettings"
+	AnalyzerService_UpdateScrubSettings_FullMethodName = "/packetyeeter.v1.AnalyzerService/UpdateScrubSettings"
+	AnalyzerService_WatchDecisions_FullMethodName      = "/packetyeeter.v1.AnalyzerService/WatchDecisions"
 )
 
 // AnalyzerServiceClient is the client API for AnalyzerService service.
@@ -62,6 +66,18 @@ type AnalyzerServiceClient interface {
 	// the resulting changes to scrub collectors. Disabled unless the analyzer
 	// runs with -enable-rule-api.
 	PushRules(ctx context.Context, in *RuleSet, opts ...grpc.CallOption) (*PushRulesAck, error)
+	// Return the runtime rules the analyzer holds, by scope. Needs
+	// -enable-rule-api, like the three RPCs below.
+	ListRules(ctx context.Context, in *ListRulesRequest, opts ...grpc.CallOption) (*ListRulesResponse, error)
+	// Add, replace or remove single rules of one scope, leaving its other rules
+	// alone. All changes of one request take effect, or none does.
+	UpdateRules(ctx context.Context, in *UpdateRulesRequest, opts ...grpc.CallOption) (*UpdateRulesResponse, error)
+	// Return the overrides of the scrub collectors' built-in filters, and what
+	// each connected scrub collector reports it is running with.
+	GetScrubSettings(ctx context.Context, in *GetScrubSettingsRequest, opts ...grpc.CallOption) (*GetScrubSettingsResponse, error)
+	// Override built-in filter settings on every scrub collector, or drop
+	// overrides so collectors return to their startup flags.
+	UpdateScrubSettings(ctx context.Context, in *UpdateScrubSettingsRequest, opts ...grpc.CallOption) (*UpdateScrubSettingsResponse, error)
 	// Stream of what the analyzer decides and sees, for a controller: every
 	// command sent to collectors, campaign observations and scrub fingerprints.
 	WatchDecisions(ctx context.Context, in *WatchRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[Decision], error)
@@ -178,6 +194,46 @@ func (c *analyzerServiceClient) PushRules(ctx context.Context, in *RuleSet, opts
 	return out, nil
 }
 
+func (c *analyzerServiceClient) ListRules(ctx context.Context, in *ListRulesRequest, opts ...grpc.CallOption) (*ListRulesResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(ListRulesResponse)
+	err := c.cc.Invoke(ctx, AnalyzerService_ListRules_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *analyzerServiceClient) UpdateRules(ctx context.Context, in *UpdateRulesRequest, opts ...grpc.CallOption) (*UpdateRulesResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(UpdateRulesResponse)
+	err := c.cc.Invoke(ctx, AnalyzerService_UpdateRules_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *analyzerServiceClient) GetScrubSettings(ctx context.Context, in *GetScrubSettingsRequest, opts ...grpc.CallOption) (*GetScrubSettingsResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(GetScrubSettingsResponse)
+	err := c.cc.Invoke(ctx, AnalyzerService_GetScrubSettings_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *analyzerServiceClient) UpdateScrubSettings(ctx context.Context, in *UpdateScrubSettingsRequest, opts ...grpc.CallOption) (*UpdateScrubSettingsResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(UpdateScrubSettingsResponse)
+	err := c.cc.Invoke(ctx, AnalyzerService_UpdateScrubSettings_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 func (c *analyzerServiceClient) WatchDecisions(ctx context.Context, in *WatchRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[Decision], error) {
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	stream, err := c.cc.NewStream(ctx, &AnalyzerService_ServiceDesc.Streams[1], AnalyzerService_WatchDecisions_FullMethodName, cOpts...)
@@ -226,6 +282,18 @@ type AnalyzerServiceServer interface {
 	// the resulting changes to scrub collectors. Disabled unless the analyzer
 	// runs with -enable-rule-api.
 	PushRules(context.Context, *RuleSet) (*PushRulesAck, error)
+	// Return the runtime rules the analyzer holds, by scope. Needs
+	// -enable-rule-api, like the three RPCs below.
+	ListRules(context.Context, *ListRulesRequest) (*ListRulesResponse, error)
+	// Add, replace or remove single rules of one scope, leaving its other rules
+	// alone. All changes of one request take effect, or none does.
+	UpdateRules(context.Context, *UpdateRulesRequest) (*UpdateRulesResponse, error)
+	// Return the overrides of the scrub collectors' built-in filters, and what
+	// each connected scrub collector reports it is running with.
+	GetScrubSettings(context.Context, *GetScrubSettingsRequest) (*GetScrubSettingsResponse, error)
+	// Override built-in filter settings on every scrub collector, or drop
+	// overrides so collectors return to their startup flags.
+	UpdateScrubSettings(context.Context, *UpdateScrubSettingsRequest) (*UpdateScrubSettingsResponse, error)
 	// Stream of what the analyzer decides and sees, for a controller: every
 	// command sent to collectors, campaign observations and scrub fingerprints.
 	WatchDecisions(*WatchRequest, grpc.ServerStreamingServer[Decision]) error
@@ -268,6 +336,18 @@ func (UnimplementedAnalyzerServiceServer) Health(context.Context, *emptypb.Empty
 }
 func (UnimplementedAnalyzerServiceServer) PushRules(context.Context, *RuleSet) (*PushRulesAck, error) {
 	return nil, status.Error(codes.Unimplemented, "method PushRules not implemented")
+}
+func (UnimplementedAnalyzerServiceServer) ListRules(context.Context, *ListRulesRequest) (*ListRulesResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method ListRules not implemented")
+}
+func (UnimplementedAnalyzerServiceServer) UpdateRules(context.Context, *UpdateRulesRequest) (*UpdateRulesResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method UpdateRules not implemented")
+}
+func (UnimplementedAnalyzerServiceServer) GetScrubSettings(context.Context, *GetScrubSettingsRequest) (*GetScrubSettingsResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method GetScrubSettings not implemented")
+}
+func (UnimplementedAnalyzerServiceServer) UpdateScrubSettings(context.Context, *UpdateScrubSettingsRequest) (*UpdateScrubSettingsResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method UpdateScrubSettings not implemented")
 }
 func (UnimplementedAnalyzerServiceServer) WatchDecisions(*WatchRequest, grpc.ServerStreamingServer[Decision]) error {
 	return status.Error(codes.Unimplemented, "method WatchDecisions not implemented")
@@ -462,6 +542,78 @@ func _AnalyzerService_PushRules_Handler(srv interface{}, ctx context.Context, de
 	return interceptor(ctx, in, info, handler)
 }
 
+func _AnalyzerService_ListRules_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(ListRulesRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(AnalyzerServiceServer).ListRules(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: AnalyzerService_ListRules_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(AnalyzerServiceServer).ListRules(ctx, req.(*ListRulesRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _AnalyzerService_UpdateRules_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(UpdateRulesRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(AnalyzerServiceServer).UpdateRules(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: AnalyzerService_UpdateRules_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(AnalyzerServiceServer).UpdateRules(ctx, req.(*UpdateRulesRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _AnalyzerService_GetScrubSettings_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(GetScrubSettingsRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(AnalyzerServiceServer).GetScrubSettings(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: AnalyzerService_GetScrubSettings_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(AnalyzerServiceServer).GetScrubSettings(ctx, req.(*GetScrubSettingsRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _AnalyzerService_UpdateScrubSettings_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(UpdateScrubSettingsRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(AnalyzerServiceServer).UpdateScrubSettings(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: AnalyzerService_UpdateScrubSettings_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(AnalyzerServiceServer).UpdateScrubSettings(ctx, req.(*UpdateScrubSettingsRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 func _AnalyzerService_WatchDecisions_Handler(srv interface{}, stream grpc.ServerStream) error {
 	m := new(WatchRequest)
 	if err := stream.RecvMsg(m); err != nil {
@@ -515,6 +667,22 @@ var AnalyzerService_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "PushRules",
 			Handler:    _AnalyzerService_PushRules_Handler,
+		},
+		{
+			MethodName: "ListRules",
+			Handler:    _AnalyzerService_ListRules_Handler,
+		},
+		{
+			MethodName: "UpdateRules",
+			Handler:    _AnalyzerService_UpdateRules_Handler,
+		},
+		{
+			MethodName: "GetScrubSettings",
+			Handler:    _AnalyzerService_GetScrubSettings_Handler,
+		},
+		{
+			MethodName: "UpdateScrubSettings",
+			Handler:    _AnalyzerService_UpdateScrubSettings_Handler,
 		},
 	},
 	Streams: []grpc.StreamDesc{

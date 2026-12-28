@@ -47,6 +47,7 @@ func newRuleAnalyzer(t *testing.T) *Analyzer {
 	t.Helper()
 	a := newTestAnalyzer(t)
 	a.Config.EnableRuleAPI = true
+	a.Config.InsecureRuleAPI = true
 	return a
 }
 

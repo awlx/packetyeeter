@@ -78,29 +78,35 @@ func (p *ruleStatePersister) save(store *ruleStore) error {
 		return fmt.Errorf("encode rule state: %w", err)
 	}
 
-	dir := filepath.Dir(p.path)
-	tmp, err := os.CreateTemp(dir, ruleStateFile+".tmp-*")
+	return writeStateFile(p.path, data)
+}
+
+// writeStateFile replaces path atomically with data, readable by the owner
+// only.
+func writeStateFile(path string, data []byte) error {
+	dir := filepath.Dir(path)
+	tmp, err := os.CreateTemp(dir, filepath.Base(path)+".tmp-*")
 	if err != nil {
-		return fmt.Errorf("create rule state temp file: %w", err)
+		return fmt.Errorf("create state temp file: %w", err)
 	}
 	defer os.Remove(tmp.Name())
 	if err := tmp.Chmod(0o600); err != nil {
 		tmp.Close()
-		return fmt.Errorf("restrict rule state file: %w", err)
+		return fmt.Errorf("restrict state file: %w", err)
 	}
 	if _, err := tmp.Write(data); err != nil {
 		tmp.Close()
-		return fmt.Errorf("write rule state: %w", err)
+		return fmt.Errorf("write state: %w", err)
 	}
 	if err := tmp.Sync(); err != nil {
 		tmp.Close()
-		return fmt.Errorf("sync rule state: %w", err)
+		return fmt.Errorf("sync state: %w", err)
 	}
 	if err := tmp.Close(); err != nil {
-		return fmt.Errorf("close rule state: %w", err)
+		return fmt.Errorf("close state: %w", err)
 	}
-	if err := os.Rename(tmp.Name(), p.path); err != nil {
-		return fmt.Errorf("replace rule state: %w", err)
+	if err := os.Rename(tmp.Name(), path); err != nil {
+		return fmt.Errorf("replace state: %w", err)
 	}
 	if d, err := os.Open(dir); err == nil {
 		_ = d.Sync() // best effort: makes the rename itself durable
@@ -109,41 +115,58 @@ func (p *ruleStatePersister) save(store *ruleStore) error {
 	return nil
 }
 
+// readStateFile passes the content of path to decode; found is false if there
+// is no such file. A file that cannot be read, is too large or that decode
+// refuses is moved aside so the next save does not overwrite it.
+func readStateFile(path string, maxBytes int64, now time.Time, decode func([]byte) error) (found bool, err error) {
+	data, err := readLimited(path, maxBytes)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	if err == nil {
+		err = decode(data)
+	}
+	if err == nil {
+		return true, nil
+	}
+	aside := fmt.Sprintf("%s.corrupt-%d", path, now.Unix())
+	if rerr := os.Rename(path, aside); rerr != nil {
+		return false, fmt.Errorf("%w (moving it aside failed: %v)", err, rerr)
+	}
+	return false, fmt.Errorf("%w; moved to %s", err, aside)
+}
+
+func readLimited(path string, maxBytes int64) ([]byte, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, fmt.Errorf("open state file: %w", err)
+	}
+	defer f.Close()
+	data, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
+	if err != nil {
+		return nil, fmt.Errorf("read state file: %w", err)
+	}
+	if int64(len(data)) > maxBytes {
+		return nil, fmt.Errorf("%s is larger than %d bytes", path, maxBytes)
+	}
+	return data, nil
+}
+
 // load restores rules into store. Expired or invalid rules are skipped and
 // logged; a scope that no longer fits the limits is skipped as a whole.
-// A file that cannot be read as rule state is moved aside so the next save
-// does not overwrite the evidence.
 func (p *ruleStatePersister) load(store *ruleStore, now time.Time) (restored int, err error) {
-	f, err := os.Open(p.path)
-	if errors.Is(err, os.ErrNotExist) {
-		return 0, nil
-	}
-	if err != nil {
-		return 0, fmt.Errorf("open rule state: %w", err)
-	}
-	data, err := io.ReadAll(io.LimitReader(f, maxRuleStateBytes+1))
-	f.Close()
-	if err != nil {
-		return 0, fmt.Errorf("read rule state: %w", err)
-	}
-
 	var doc persistedRules
-	switch {
-	case len(data) > maxRuleStateBytes:
-		err = fmt.Errorf("rule state is larger than %d bytes", maxRuleStateBytes)
-	default:
-		if uerr := json.Unmarshal(data, &doc); uerr != nil {
-			err = fmt.Errorf("decode rule state: %w", uerr)
-		} else if doc.Version != 1 {
-			err = fmt.Errorf("unsupported rule state version %d", doc.Version)
+	found, err := readStateFile(p.path, maxRuleStateBytes, now, func(data []byte) error {
+		if err := json.Unmarshal(data, &doc); err != nil {
+			return fmt.Errorf("decode rule state: %w", err)
 		}
-	}
-	if err != nil {
-		aside := fmt.Sprintf("%s.corrupt-%d", p.path, now.Unix())
-		if rerr := os.Rename(p.path, aside); rerr != nil {
-			return 0, fmt.Errorf("%w (moving it aside failed: %v)", err, rerr)
+		if doc.Version != 1 {
+			return fmt.Errorf("unsupported rule state version %d", doc.Version)
 		}
-		return 0, fmt.Errorf("%w; moved to %s", err, aside)
+		return nil
+	})
+	if err != nil || !found {
+		return 0, err
 	}
 
 	scopes := make([]string, 0, len(doc.Scopes))
@@ -190,15 +213,18 @@ func (p *ruleStatePersister) load(store *ruleStore, now time.Time) (restored int
 }
 
 // persistRules saves the rule store if persistence is on. The rules are
-// already live when this runs, so a failed save is reported, not returned.
-func (a *Analyzer) persistRules() {
+// already live when this runs, so a failed save is reported, not treated as
+// a failed change.
+func (a *Analyzer) persistRules() (saveError string) {
 	if a.rulePersister == nil {
-		return
+		return ""
 	}
 	if err := a.rulePersister.save(&a.rules); err != nil {
 		metrics.RuleStateErrors.WithLabelValues("save").Inc()
-		logrus.WithError(err).Error("Failed to persist scrub rules; they will not survive an analyzer restart")
+		logrus.WithError(err).Error("Failed to persist scrub rules; an analyzer restart brings back the last saved ones")
+		return err.Error()
 	}
+	return ""
 }
 
 // restoreRules loads persisted rules before collectors connect, so the first

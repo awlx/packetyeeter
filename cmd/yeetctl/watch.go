@@ -107,6 +107,9 @@ func formatDecision(now time.Time, d *apiv1.Decision) string {
 			kv("rules_remove", len(r.GetRemove()))
 			kv("replace", r.GetReplace())
 		}
+		if o := c.GetSettings().GetOverrides(); o != nil {
+			eachSetting(o, func(name, value string) { kv(name, value) })
+		}
 		if c.GetReason() != "" {
 			fmt.Fprintf(&b, " reason=%q", c.GetReason())
 		}
