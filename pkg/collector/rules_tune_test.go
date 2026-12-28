@@ -124,3 +124,71 @@ func TestTunedSynCookieMode(t *testing.T) {
 		})
 	}
 }
+
+// only_reduce holds for the values of its own rule after several are merged,
+// whichever comes first, and does not limit those of the others.
+func TestOnlyReduceWithSeveralTuneRules(t *testing.T) {
+	reduce := &apiv1.RuleTuning{HandshakeMinSyns: proto.Uint32(24), FingerprintSample: proto.Uint32(2), FingerprintDropSample: proto.Uint32(16), OnlyReduce: true}
+	flags := ebpf.RuleTuning{HandshakeMinSYNs: proto.Uint32(40), FingerprintSample: 8, FingerprintDropSample: 256}
+	for _, tc := range []struct {
+		name  string
+		other *apiv1.RuleTuning
+		first bool // the other rule comes before the one with only_reduce
+		want  ebpf.RuleTuning
+	}{
+		{"after another option", &apiv1.RuleTuning{SynCookieMode: apiv1.SynCookieMode_SYN_COOKIE_MODE_OFF.Enum()}, true,
+			ebpf.RuleTuning{HandshakeMinSYNs: flags.HandshakeMinSYNs, FingerprintSample: 8, FingerprintDropSample: 256, SynCookies: ebpf.SynCookiesOff}},
+		{"after one of the same options", &apiv1.RuleTuning{FingerprintDropSample: proto.Uint32(1)}, true,
+			ebpf.RuleTuning{HandshakeMinSYNs: flags.HandshakeMinSYNs, FingerprintSample: 8, FingerprintDropSample: 1}},
+		{"before the same options", &apiv1.RuleTuning{HandshakeMinSyns: proto.Uint32(0), FingerprintSample: proto.Uint32(1), FingerprintDropSample: proto.Uint32(1)}, false, flags},
+		{"both", &apiv1.RuleTuning{FingerprintSample: proto.Uint32(4), OnlyReduce: true}, true, flags},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := scrubTestCollector(t, func(cfg *Config) {
+				cfg.ScrubHandshakeMinSYNs, cfg.FingerprintSample, cfg.FingerprintDropSample = 40, 8, 256
+			})
+			f := newFakeRuleMaps()
+			c.rules = newRuleEngine(f)
+			c.settings = newSettingsEngine(&fakeSettingsMaps{}, c.startupSettings(), true, c.allowNet, c.disallowNet)
+			rule := func(id string, priority uint32, tuning *apiv1.RuleTuning) *apiv1.Rule {
+				r := testRule(id, "198.51.100.10/32", priority, tuneRule(tuning))
+				r.ExpiresAt = timestamppb.New(time.Now().Add(time.Hour))
+				return r
+			}
+			priority := uint32(9)
+			if tc.first {
+				priority = 1
+			}
+			gone := rule("ctl/gone", 0, &apiv1.RuleTuning{FingerprintSample: proto.Uint32(1)})
+			gone.ExpiresAt = timestamppb.New(time.Now().Add(time.Minute))
+			check := func(when string, want ebpf.RuleTuning) {
+				t.Helper()
+				if got := f.tunes[0][netip.MustParsePrefix("198.51.100.10/32")]; !reflect.DeepEqual(got, want) {
+					t.Errorf("%s: tuning = %+v, want %+v", when, got, want)
+				}
+			}
+			apply := func(delta *apiv1.RuleSetDelta) {
+				c.executeCommand(&apiv1.Command{Type: apiv1.CommandType_COMMAND_SET_RULES, Rules: delta})
+				if st := (<-c.signalQueue).GetScrubStatus(); st.GetRuleError() != "" {
+					t.Fatal(st.GetRuleError())
+				}
+			}
+
+			// In deltas of their own: the later ones merge rules that were
+			// accepted earlier.
+			apply(&apiv1.RuleSetDelta{Replace: true, Upsert: []*apiv1.Rule{rule("ctl/reduce", 5, reduce)}})
+			check("alone", flags)
+			apply(&apiv1.RuleSetDelta{Upsert: []*apiv1.Rule{rule("ctl/other", priority, tc.other)}})
+			check("merged", tc.want)
+			// Expiry merges the remaining rules again.
+			apply(&apiv1.RuleSetDelta{Upsert: []*apiv1.Rule{gone}})
+			unlimited := tc.want
+			unlimited.FingerprintSample = 1
+			check("with an unlimited rule first", unlimited)
+			if ids, err := c.rules.Expire(time.Now().Add(2 * time.Minute)); err != nil || len(ids) != 1 {
+				t.Fatalf("Expire = %v, %v", ids, err)
+			}
+			check("after an expiry", tc.want)
+		})
+	}
+}

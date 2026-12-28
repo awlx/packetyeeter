@@ -99,7 +99,10 @@ type RuleTuning struct {
 	FingerprintSample     uint32 // one in N; 0: not set
 	FingerprintDropSample uint32
 	SynCookies            SynCookieMode // "": not set
-	OnlyReduce            bool          // see Reduce; not merged
+	// OnlyReduce is about the values of this one rule. Reduce applies it before
+	// rules are merged, so Merge does not carry it over: it must not limit what
+	// other rules set.
+	OnlyReduce bool
 }
 
 // Reduce raises the values that t sets to those of the collector's flags, if t
