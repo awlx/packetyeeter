@@ -3,6 +3,7 @@ package ebpf
 import (
 	"net"
 	"sync"
+	"sync/atomic"
 
 	"github.com/cilium/ebpf"
 )
@@ -57,6 +58,8 @@ type Maps struct {
 	rulesWord      uint32     // word last written at configKeyScrubRules
 	rulesInstalled [2]bool    // IPv4, IPv6: there are live rules
 	tuneDefaults   tuneDefaults
+	// IPv4, IPv6: a live TUNE rule challenges SYNs, whatever the node does.
+	rulesChallenge [2]atomic.Bool
 
 	ruleSummaries [RuleSlots]ruleSummary // of the bodies in ScrubRules
 }

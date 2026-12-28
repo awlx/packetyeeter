@@ -68,6 +68,41 @@ Differences of up to about 10% are noise.
 - `make scrub-regress` also compares verdicts with the route cache on, and no
   longer counts router solicitations from its own test ports.
 
+## 2026-12-26 - Scrub evidence blocks only proven source addresses
+
+**Behaviour change for scrub mode.** A scrub node sees no replies and cannot
+tell a real source address from a made-up one, unless the source answers its
+SYN cookie. The analyzer now blocks an address on a scrub collector's packet
+evidence (bad flags, open handshakes, UDP and ICMP floods) only after such an
+answer.
+
+- **With `-scrub-syn-cookies off`, the default, scrub evidence no longer
+  blocks any address.** Per-packet drops, rate limits, runtime rules and
+  `-policy` work as before, as does everything reported by host-mode
+  collectors and HAProxy.
+- Unproven evidence still counts in detection metrics and attack campaigns.
+  It no longer feeds rate limiters (per source or per ASN), reputation, AI
+  windows, baselines, patterns or threat-intel lookups.
+- `-scrub-broadcast-requires-trusted-evidence` accepts only proven evidence.
+- New proto field `Signal.source_verified`, set by scrub collectors. Older
+  scrub collectors do not send it, so upgrade them before the analyzer if you
+  rely on these blocks.
+- New metrics `packetyeeter_scrub_unproven_signals_total{type}` and
+  `packetyeeter_scrub_unproven_blocks_withheld_total`. Try the change with the
+  analyzer's `-dry-run` first; see
+  [docs/operations.md](docs/operations.md#blocks-need-proof-of-the-source-address).
+
+## 2026-12-26 - Collector refuses to start when a safety setting fails
+
+- If `-dry-run`, `-allowlist` or `-policy` cannot be written to the kernel
+  completely, the collector now exits with an error before attaching XDP/TC.
+  It used to log a warning and enforce anyway, for example with part of the
+  allowlist missing.
+- **Before upgrading, check that `-allowlist` and `-policy` each have at most
+  1024 IPv4 and 1024 IPv6 CIDRs.** A collector over that limit started before
+  and will not start now. See
+  [docs/troubleshooting.md](docs/troubleshooting.md#failed-to-apply--dry-run--allowlist-or--policy).
+
 ## 2026-12-26 - `PushRules` needs a named client
 
 - **Breaking: an analyzer with `-enable-rule-api` but no
@@ -83,17 +118,6 @@ Differences of up to about 10% are noise.
   `PushRules` too.
 - Analyzers without `-enable-rule-api`, or that already have
   `-control-client-names`, behave as before.
-
-## 2026-12-26 - Collector refuses to start when a safety setting fails
-
-- If `-dry-run`, `-allowlist` or `-policy` cannot be written to the kernel
-  completely, the collector now exits with an error before attaching XDP/TC.
-  It used to log a warning and enforce anyway, for example with part of the
-  allowlist missing.
-- **Before upgrading, check that `-allowlist` and `-policy` each have at most
-  1024 IPv4 and 1024 IPv6 CIDRs.** A collector over that limit started before
-  and will not start now. See
-  [docs/troubleshooting.md](docs/troubleshooting.md#failed-to-apply--dry-run--allowlist-or--policy).
 
 ## 2026-12-25 - Read and edit scrub rules and built-in filters over the API
 

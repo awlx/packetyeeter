@@ -155,7 +155,7 @@ func TestEmitFloodSignalGateOrder(t *testing.T) {
 		{other, 999, false},
 		{other, 1000, true},
 	} {
-		p, sent := c.emitFloodSignal(tc.ip, tc.pps, ebpf.ICMPRate{Count: uint64(tc.pps)}, apiv1.SignalType_SIGNAL_ICMP_FLOOD, "icmp")
+		p, sent := c.emitFloodSignal(tc.ip, tc.pps, 0, ebpf.ICMPRate{Count: uint64(tc.pps)}, apiv1.SignalType_SIGNAL_ICMP_FLOOD, "icmp", c.newReportBudget(rateMaxBatchSize))
 		if sent != tc.sent || (sent && p != tc.pps) || (!sent && p != 0) {
 			t.Fatalf("%s pps=%v: got (%v,%v), want sent=%v", tc.ip, tc.pps, p, sent, tc.sent)
 		}
@@ -169,8 +169,9 @@ func TestEmitFloodSignalSubThresholdAllocFree(t *testing.T) {
 	c := &Collector{signalQueue: make(chan *apiv1.Signal, 1)}
 	c.allowedNets = parseAllowlist("192.0.2.0/24,2001:db8::/32", logrus.New())
 	ip := net.IP{198, 51, 100, 1}
+	budget := c.newReportBudget(rateMaxBatchSize)
 	allocs := testing.AllocsPerRun(100, func() {
-		c.emitFloodSignal(ip, 3, ebpf.ICMPRate{Count: 3}, apiv1.SignalType_SIGNAL_ICMP_FLOOD, "icmp")
+		c.emitFloodSignal(ip, 3, 0, ebpf.ICMPRate{Count: 3}, apiv1.SignalType_SIGNAL_ICMP_FLOOD, "icmp", budget)
 	})
 	if allocs != 0 {
 		t.Fatalf("sub-threshold emitFloodSignal allocated %v times", allocs)

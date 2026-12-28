@@ -105,11 +105,11 @@ e2e-test: proto
 # Run the Linux/eBPF kernel-enforcement e2e test. Requires root (to
 # load/attach the real XDP program) and a Linux kernel with BPF support;
 # not runnable on macOS/portable environments. See pkg/collector/ebpf_e2e_test.go
-# for exactly what this does and does not verify. PATH is passed through
+# and source_verified_e2e_test.go for exactly what this does and does not verify. PATH is passed through
 # because sudo's secure_path would otherwise pick the system go, not the
 # toolchain setup-go installed.
 e2e-ebpf-test: proto bpf
-	sudo -E env "PATH=$$PATH" $(GO) test -tags e2e_ebpf -run TestKernelBlockEnforcement -v ./pkg/collector/...
+	sudo -E env "PATH=$$PATH" $(GO) test -tags e2e_ebpf -run 'TestKernelBlockEnforcement|TestScrubSourceVerified' -v ./pkg/collector/...
 
 # Check against the real kernel maps that a collector whose -dry-run,
 # -allowlist or -policy cannot be applied does not attach. Same requirements as

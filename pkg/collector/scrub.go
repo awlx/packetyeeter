@@ -35,6 +35,64 @@ func (c *Collector) synCookiesEnabled() bool {
 	return c.Config.Mode == ebpf.ModeScrub && c.Config.SynCookies != "" && c.Config.SynCookies != ebpf.SynCookiesOff
 }
 
+// sourceVerified reports whether ip answered this node's SYN cookie before
+// the traffic seen since sinceNS (kernel monotonic). A scrub node sees no
+// replies, so nothing else tells it that a source address is real. Anything
+// that keeps it from finding out counts as not verified. Only the map poller
+// may call it (warnMapWalk).
+func (c *Collector) sourceVerified(ip net.IP, sinceNS uint64) bool {
+	if !c.synCookiesEnabled() || c.Maps == nil {
+		return false
+	}
+	ok, err := c.Maps.SourceVerified(ip, sinceNS)
+	if err != nil {
+		c.warnMapWalk("Failed to check whether a source answered a SYN cookie; reporting it as unverified", err)
+	}
+	return ok
+}
+
+// reportBudget bounds the sources one poll reports for one kind of evidence
+// and address family. Sources that answered a SYN cookie have a share of their
+// own, so made-up ones, which the analyzer never blocks and which therefore
+// keep coming, cannot crowd them out.
+type reportBudget struct {
+	proven, unproven int
+	checks           int // sources to look up before giving up on this poll
+}
+
+const reportChecksPerSource = 16
+
+func (c *Collector) newReportBudget(sources int) *reportBudget {
+	b := &reportBudget{unproven: sources, checks: math.MaxInt}
+	if c.synCookiesEnabled() {
+		b.proven = sources
+		b.checks = sources * reportChecksPerSource
+	}
+	return b
+}
+
+func (b *reportBudget) spent() bool {
+	return b.checks <= 0 || (b.proven <= 0 && b.unproven <= 0)
+}
+
+// admit says whether ip may still be reported in this poll, and whether it
+// was verified when the traffic since sinceNS was seen.
+func (b *reportBudget) admit(c *Collector, ip net.IP, sinceNS uint64) (verified, ok bool) {
+	if b.spent() {
+		return false, false
+	}
+	b.checks--
+	share := &b.unproven
+	if verified = c.sourceVerified(ip, sinceNS); verified {
+		share = &b.proven
+	}
+	if *share <= 0 {
+		return verified, false
+	}
+	*share--
+	return verified, true
+}
+
 func (c *Collector) synCookieConfig() ebpf.SynCookieConfig {
 	return ebpf.SynCookieConfig{
 		Mode:   c.Config.SynCookies,

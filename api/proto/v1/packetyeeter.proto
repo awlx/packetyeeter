@@ -116,6 +116,12 @@ message Signal {
 
   // SIGNAL_SCRUB_STATUS: what a scrub collector is running with.
   ScrubStatus scrub_status = 18;
+
+  // Set by scrub collectors: ip answered this node's SYN cookie before the
+  // traffic reported here, so the address was not simply made up. The analyzer
+  // blocks no address on a scrub collector's packet evidence without it.
+  // Host-mode collectors leave it unset.
+  bool source_verified = 19;
 }
 
 enum SignalType {

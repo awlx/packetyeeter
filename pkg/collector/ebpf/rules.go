@@ -284,6 +284,7 @@ func (m *Maps) SwapRules(v6 bool, entries map[netip.Prefix]RuleEntry) error {
 	}
 	defer table.Close()
 
+	challenge := false
 	for prefix, entry := range entries {
 		slots := entry.Slots
 		if len(slots) > RulesPerDst {
@@ -294,6 +295,7 @@ func (m *Maps) SwapRules(v6 bool, entries map[netip.Prefix]RuleEntry) error {
 		if list.Tune, err = m.tuneDefaults.encode(entry.Tune); err != nil {
 			return fmt.Errorf("%s: %w", prefix, err)
 		}
+		challenge = challenge || list.Tune.SynCookieMode > 1
 		copy(list.Slots[:], slots)
 		for i, slot := range slots {
 			list.Summary[i] = m.ruleSummaries[slot]
@@ -338,6 +340,7 @@ func (m *Maps) SwapRules(v6 bool, entries map[netip.Prefix]RuleEntry) error {
 		}
 		m.rulesWord = flags
 		m.rulesInstalled[fam] = len(entries) > 0
+		m.rulesChallenge[fam].Store(challenge)
 		return nil
 	})
 }
