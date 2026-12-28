@@ -875,8 +875,11 @@ __attribute__((noinline)) int ipv6_l4_walk(struct xdp_md *ctx, __u32 l3_off) {
             if (frag || (void *)(fh + 1) > data_end)
                 return -1;
             frag = IPV6_L4_FRAG;
-            if (bpf_ntohs(fh->frag_off) & IP6_FRAG_OFFSET)
+            if (bpf_ntohs(fh->frag_off) & IP6_FRAG_OFFSET) {
+                if (fh->nexthdr == IP6_EXT_FRAGMENT)
+                    return -1;
                 return l4_off | (IP6_EXT_FRAGMENT << IPV6_L4_PROTO_SHIFT) | frag;
+            }
         } else if (next == IP6_EXT_HOPOPTS || next == IP6_EXT_ROUTING || next == IP6_EXT_DSTOPTS) {
             struct ipv6_ext_hdr *eh = cur;
             if ((void *)(eh + 1) > data_end)
@@ -1154,7 +1157,7 @@ static __always_inline int check_l4_v6(struct xdp_md *ctx, __u8 l4_proto, void *
         // The protocol sits behind headers only the first fragment has. Hold
         // it to the UDP limit rather than let it pass uncounted.
         if (rate_proto == IP6_EXT_HOPOPTS || rate_proto == IP6_EXT_ROUTING ||
-            rate_proto == IP6_EXT_DSTOPTS || rate_proto == IP6_EXT_FRAGMENT)
+            rate_proto == IP6_EXT_DSTOPTS)
             rate_proto = IPPROTO_UDP;
     }
 
