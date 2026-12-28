@@ -821,6 +821,34 @@ func (e *Engine) EmitSignal(signal Signal) {
 	}
 }
 
+// RecordCampaignSignal counts signal in the metrics and attack campaigns only,
+// which never block. It adds nothing to reputation, windows or profiles, so no
+// detection of an address or network can rest on it. It bypasses the signal
+// queue, so that however many such signals come, they displace none that
+// detections do rest on.
+func (e *Engine) RecordCampaignSignal(signal Signal) {
+	if signal.Timestamp.IsZero() {
+		signal.Timestamp = time.Now()
+	}
+	signal.Type = CanonicalizeSignalType(signal.Type)
+	if e.geoip != nil && signal.IP != nil && (signal.ASN == "" || signal.Org == "") {
+		asn, org := e.geoip.Lookup(signal.IP)
+		if signal.ASN == "" {
+			signal.ASN = asn
+		}
+		if signal.Org == "" {
+			signal.Org = org
+		}
+	}
+	metrics.AIEngineSignalIngressByType.WithLabelValues(string(signal.Type)).Inc()
+	metrics.AISignalsTotal.Inc()
+	metrics.AISignalsByType.WithLabelValues(string(signal.Type)).Inc()
+	metrics.AISignalsBySource.WithLabelValues(string(signal.Source)).Inc()
+	if e.campaigns != nil {
+		e.campaigns.Record(signal)
+	}
+}
+
 // worker processes signals from its dedicated shard of the queue. Because
 // EmitSignal routes by a stable hash of each signal's correlation key, this
 // worker's windowSignals map always contains the complete signal history for

@@ -3,6 +3,7 @@ package integration_test
 import (
 	"context"
 	"net"
+	"strings"
 	"testing"
 	"time"
 
@@ -10,6 +11,7 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
 	apiv1 "PacketYeeter/api/proto/v1"
@@ -103,11 +105,18 @@ func TestAnalyzerRejectsInconsistentTLSConfig(t *testing.T) {
 	if err == nil {
 		t.Fatal("analyzer.New accepted -control-client-names without -tls-client-ca")
 	}
+	// Every client, or with mTLS every collector, could push rules.
+	mTLS := grpctls.ServerConfig{CertFile: "/nonexistent.crt", KeyFile: "/nonexistent.key", ClientCAFile: "/nonexistent.ca"}
+	for _, cfg := range []analyzer.Config{{EnableRuleAPI: true}, {EnableRuleAPI: true, TLS: mTLS}} {
+		if _, err = analyzer.New(cfg); err == nil || !strings.Contains(err.Error(), "-enable-rule-api requires -control-client-names") {
+			t.Fatalf("analyzer.New(-enable-rule-api without -control-client-names) = %v", err)
+		}
+	}
 }
 
-// Exercises the real PushRules handler, so a renamed RPC cannot silently
+// Exercises the real rule API handlers, so a renamed RPC cannot silently
 // escape -control-client-names.
-func TestAnalyzerPushRulesControlClientNames(t *testing.T) {
+func TestAnalyzerRuleAPIControlClientNames(t *testing.T) {
 	dir := t.TempDir()
 	ca := grpctlstest.NewCA(t, "packetyeeter-ca")
 	caFile := ca.WriteCA(t, dir, "ca")
@@ -122,20 +131,44 @@ func TestAnalyzerPushRulesControlClientNames(t *testing.T) {
 	})
 	addr := a.Config.ListenAddr
 
-	push := func(client apiv1.AnalyzerServiceClient) error {
-		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-		defer cancel()
-		_, err := client.PushRules(ctx, &apiv1.RuleSet{Scope: "ctl", Rules: []*apiv1.Rule{dropRule("ntp", "192.0.2.10/32")}})
-		return err
+	calls := []struct {
+		name string
+		call func(context.Context, apiv1.AnalyzerServiceClient) error
+	}{
+		{"PushRules", func(ctx context.Context, c apiv1.AnalyzerServiceClient) error {
+			_, err := c.PushRules(ctx, &apiv1.RuleSet{Scope: "ctl", Rules: []*apiv1.Rule{dropRule("ntp", "192.0.2.10/32")}})
+			return err
+		}},
+		{"ListRules", func(ctx context.Context, c apiv1.AnalyzerServiceClient) error {
+			_, err := c.ListRules(ctx, &apiv1.ListRulesRequest{})
+			return err
+		}},
+		{"UpdateRules", func(ctx context.Context, c apiv1.AnalyzerServiceClient) error {
+			_, err := c.UpdateRules(ctx, &apiv1.UpdateRulesRequest{Scope: "ctl", Remove: []string{"ntp"}})
+			return err
+		}},
+		{"GetScrubSettings", func(ctx context.Context, c apiv1.AnalyzerServiceClient) error {
+			_, err := c.GetScrubSettings(ctx, &apiv1.GetScrubSettingsRequest{})
+			return err
+		}},
+		{"UpdateScrubSettings", func(ctx context.Context, c apiv1.AnalyzerServiceClient) error {
+			_, err := c.UpdateScrubSettings(ctx, &apiv1.UpdateScrubSettingsRequest{Set: &apiv1.ScrubSettings{UdpPpsPerSource: proto.Uint32(5000)}})
+			return err
+		}},
 	}
-
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
 	collector := dialAnalyzer(t, addr, grpctls.ClientConfig{CAFile: caFile, CertFile: collCert, KeyFile: collKey})
-	if err := push(collector); status.Code(err) != codes.PermissionDenied {
-		t.Fatalf("collector PushRules error = %v, want PermissionDenied", err)
+	for _, c := range calls {
+		if err := c.call(ctx, collector); status.Code(err) != codes.PermissionDenied {
+			t.Errorf("collector %s error = %v, want PermissionDenied", c.name, err)
+		}
 	}
 	controller := dialAnalyzer(t, addr, grpctls.ClientConfig{CAFile: caFile, CertFile: ctlCert, KeyFile: ctlKey})
-	if err := push(controller); err != nil {
-		t.Fatalf("controller PushRules: %v", err)
+	for _, c := range calls {
+		if err := c.call(ctx, controller); err != nil {
+			t.Errorf("controller %s: %v", c.name, err)
+		}
 	}
 }
 

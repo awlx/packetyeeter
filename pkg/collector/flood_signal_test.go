@@ -19,11 +19,11 @@ func TestEmitFloodSignalDoesNotAliasKey(t *testing.T) {
 	var key [16]byte
 	key[0] = 0xfd
 	key[15] = 1
-	c.emitFloodSignal(net.IP(key[:]), 2000, ebpf.ICMPRate{Count: 2000},
-		apiv1.SignalType_SIGNAL_ICMP_FLOOD, "icmp6")
+	c.emitFloodSignal(net.IP(key[:]), 2000, 0, ebpf.ICMPRate{Count: 2000},
+		apiv1.SignalType_SIGNAL_ICMP_FLOOD, "icmp6", c.newReportBudget(rateMaxBatchSize))
 	key[15] = 2 // iter.Next overwrites the shared backing array in place
-	c.emitFloodSignal(net.IP(key[:]), 2000, ebpf.ICMPRate{Count: 2000},
-		apiv1.SignalType_SIGNAL_ICMP_FLOOD, "icmp6")
+	c.emitFloodSignal(net.IP(key[:]), 2000, 0, ebpf.ICMPRate{Count: 2000},
+		apiv1.SignalType_SIGNAL_ICMP_FLOOD, "icmp6", c.newReportBudget(rateMaxBatchSize))
 
 	s1 := <-c.signalQueue
 	s2 := <-c.signalQueue

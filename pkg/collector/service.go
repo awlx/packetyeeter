@@ -30,6 +30,7 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/keepalive"
+	"google.golang.org/grpc/peer"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
@@ -200,8 +201,12 @@ type Collector struct {
 	// Management API
 	managementListener net.Listener
 
-	draining        atomic.Bool
-	rules           *ruleEngine    // scrub mode only
+	draining atomic.Bool
+	rules    *ruleEngine     // scrub mode only
+	settings *settingsEngine // scrub mode only
+	// lastRuleError is why the last rule set was rejected, empty once one
+	// applied. Only the command goroutine touches it.
+	lastRuleError   string
 	fingerprints    *fingerprinter // scrub mode with -fingerprint-interval only
 	collectorID     string
 	readinessChecks []readinessCheck
@@ -394,6 +399,12 @@ func (c *Collector) Start(ctx context.Context) error {
 		if err := c.Maps.SetScrubSlowPathPPS(c.Config.ScrubSlowPathPPS); err != nil {
 			return fmt.Errorf("failed to set -scrub-slow-path-pps: %w", err)
 		}
+		if err := c.Maps.SetUDPSourcePPS(ebpf.DefaultUDPSourcePPS); err != nil {
+			return fmt.Errorf("failed to set the UDP rate limit: %w", err)
+		}
+		if err := c.Maps.SetICMPSourcePPS(ebpf.DefaultICMPSourcePPS); err != nil {
+			return fmt.Errorf("failed to set the ICMP rate limit: %w", err)
+		}
 		if err := c.syncLocalAddrs(); err != nil {
 			return fmt.Errorf("failed to populate local_addrs: %w", err)
 		}
@@ -409,6 +420,10 @@ func (c *Collector) Start(ctx context.Context) error {
 				"max_pps": c.Config.SynCookieMaxPPS,
 				"dry_run": c.Config.DryRun,
 			}).Info("SYN cookie challenges enabled")
+		}
+		if !c.synCookiesEnabled() || c.Config.DryRun {
+			c.Logger.Info("No source can prove its address without SYN cookie challenges (-scrub-syn-cookies, not in -dry-run): " +
+				"the analyzer blocks no address on this node's packet evidence")
 		}
 		if c.Config.FingerprintInterval > 0 {
 			host, err := os.Hostname()
@@ -431,6 +446,7 @@ func (c *Collector) Start(ctx context.Context) error {
 	if scrub {
 		c.readinessChecks = c.scrubReadinessChecks()
 		c.rules = newRuleEngine(c.Maps)
+		c.settings = newSettingsEngine(c.Maps, c.startupSettings(), c.synCookiesEnabled(), c.allowNet, c.disallowNet)
 		c.Logger.WithFields(logrus.Fields{
 			"outside": c.Config.Interface,
 			"inside":  c.Config.InsideInterface,
@@ -695,17 +711,21 @@ func (c *Collector) roleSignal() *apiv1.Signal {
 	if c.Config.Mode == ebpf.ModeScrub {
 		role = "scrub"
 	}
-	node, err := os.Hostname()
-	if err != nil {
-		node = "unknown"
-	}
 	return &apiv1.Signal{
 		Id:        "collector-role",
 		Timestamp: timestamppb.Now(),
 		Type:      apiv1.SignalType_SIGNAL_UNKNOWN,
 		Source:    apiv1.SignalSource_SOURCE_EBPF,
-		Metadata:  map[string]string{"role": role, "node": node},
+		Metadata:  map[string]string{"role": role, "node": nodeName()},
 	}
+}
+
+func nodeName() string {
+	node, err := os.Hostname()
+	if err != nil {
+		return "unknown"
+	}
+	return node
 }
 
 // checkAllowlist checks if an IP is in the allowlist
@@ -813,6 +833,9 @@ func (c *Collector) receiveCommands() {
 			return // Return to trigger reconnect
 		}
 
+		if p, ok := peer.FromContext(stream.Context()); ok && c.settings != nil {
+			c.settings.setAnalyzer(p.Addr)
+		}
 		c.executeCommand(cmd)
 	}
 }
@@ -828,6 +851,10 @@ func (c *Collector) executeCommand(cmd *apiv1.Command) {
 
 	switch cmd.Type {
 	case apiv1.CommandType_COMMAND_BLOCK_IP:
+		if c.settings != nil && c.settings.isAnalyzer(ip) {
+			logger.Warn("Ignoring a block of the analyzer's own address")
+			return
+		}
 		if err := c.Maps.BlockIP(ip, cmd.Reason, logrus.Fields{
 			"source":   cmd.Source,
 			"duration": cmd.DurationSeconds,
@@ -862,7 +889,7 @@ func (c *Collector) executeCommand(cmd *apiv1.Command) {
 		logger.WithField("cidr", ipNet.String()).Info("Added IP to allowlist by analyzer command")
 
 	case apiv1.CommandType_COMMAND_SET_RULES:
-		c.applyRules(cmd.GetRules())
+		c.applyRuleCommand(cmd)
 
 	case apiv1.CommandType_COMMAND_REMOVE_ALLOWLIST_IP:
 		// Remove IP from allowlist
@@ -1279,12 +1306,16 @@ func (c *Collector) sendPendingHandshakes() {
 	// Aggregate by source IP
 	type ipStats struct {
 		count    int
-		rttCount int // handshakes in the batch with a valid (completed) RTT
+		oldest   uint64 // earliest BeginTime in the batch
+		rttCount int    // handshakes in the batch with a valid (completed) RTT
 		totalRTT int64
 		ports    map[uint16]bool
 	}
 	addPending := func(stats *ipStats, val ebpf.HandshakeStatusGeneric, dport uint16) {
 		stats.count++
+		if stats.oldest == 0 || val.BeginTime < stats.oldest {
+			stats.oldest = val.BeginTime
+		}
 		if rtt, ok := handshakeRTTNanos(val.SynAckTime, val.BeginTime); ok {
 			stats.totalRTT += rtt
 			stats.rttCount++
@@ -1296,13 +1327,14 @@ func (c *Collector) sendPendingHandshakes() {
 	var expiredKeys []ebpf.TcpSessionKey
 	var expiredVals []ebpf.HandshakeStatusGeneric
 	selectedIPv4 := make(map[uint32]struct{})
+	budget := c.newReportBudget(maxBatchSize)
 
 	err = ebpf.Walk(&c.mapWalker, c.Maps.PendingHandshakes, func(key ebpf.TcpSessionKey, val ebpf.HandshakeStatusGeneric) bool {
 		if !pendingHandshakeExpired(nowNS, val.BeginTime, timeout) {
 			return true
 		}
 		if _, ok := selectedIPv4[key.Saddr]; !ok {
-			if len(selectedIPv4) >= maxBatchSize {
+			if _, ok := budget.admit(c, ipv4FromKey(key.Saddr), val.BeginTime); !ok {
 				return true
 			}
 			selectedIPv4[key.Saddr] = struct{}{}
@@ -1379,6 +1411,7 @@ func (c *Collector) sendPendingHandshakes() {
 				"pending_count":      fmt.Sprintf("%d", pending),
 				"unique_ports":       fmt.Sprintf("%d", len(stats.ports)),
 			},
+			SourceVerified: c.sourceVerified(ipAddr, stats.oldest),
 		}
 
 		c.sendSignal(signal)
@@ -1398,6 +1431,7 @@ func (c *Collector) sendPendingHandshakes() {
 	var expiredKeys6 []ebpf.TcpSessionKeyV6
 	var expiredVals6 []ebpf.HandshakeStatusGeneric
 	selectedIPv6 := make(map[ipv6Key]struct{})
+	budget = c.newReportBudget(maxBatchSize)
 
 	err = ebpf.Walk(&c.mapWalker, c.Maps.PendingHandshakesV6, func(key ebpf.TcpSessionKeyV6, val ebpf.HandshakeStatusGeneric) bool {
 		if !pendingHandshakeExpired(nowNS, val.BeginTime, timeout) {
@@ -1405,7 +1439,7 @@ func (c *Collector) sendPendingHandshakes() {
 		}
 		k := ipv6Key(key.Saddr)
 		if _, ok := selectedIPv6[k]; !ok {
-			if len(selectedIPv6) >= maxBatchSize {
+			if _, ok := budget.admit(c, net.IP(key.Saddr[:]), val.BeginTime); !ok {
 				return true
 			}
 			selectedIPv6[k] = struct{}{}
@@ -1478,6 +1512,7 @@ func (c *Collector) sendPendingHandshakes() {
 				"pending_count":      fmt.Sprintf("%d", pending),
 				"unique_ports":       fmt.Sprintf("%d", len(stats.ports)),
 			},
+			SourceVerified: c.sourceVerified(ipAddr, stats.oldest),
 		}
 
 		c.sendSignal(signal)
@@ -1492,22 +1527,23 @@ func (c *Collector) sendICMPRates(freshness rateFreshness) {
 
 	sentCount := 0
 	totalPPS := 0.0
+	budget := c.newReportBudget(rateMaxBatchSize)
 
 	if c.Maps.ICMPRates != nil {
 		err := ebpf.Walk(&c.mapWalker, c.Maps.ICMPRates, func(ip uint32, rate ebpf.ICMPRate) bool {
-			if sentCount >= rateMaxBatchSize {
+			if budget.spent() {
 				return false
 			}
 			if rate.Count == 0 {
 				return true
 			}
 			c.observeRateClock(rate.LastTime)
-			pps, flood := floodPPS(c.prevICMPRates, ip, rate, freshness)
+			pps, since, flood := floodPPS(c.prevICMPRates, ip, rate, freshness)
 			if !flood {
 				return true
 			}
-			if p, sent := c.emitFloodSignal(ipv4FromKey(ip), pps, rate,
-				apiv1.SignalType_SIGNAL_ICMP_FLOOD, "icmp"); sent {
+			if p, sent := c.emitFloodSignal(ipv4FromKey(ip), pps, since, rate,
+				apiv1.SignalType_SIGNAL_ICMP_FLOOD, "icmp", budget); sent {
 				totalPPS += p
 				sentCount++
 			}
@@ -1523,21 +1559,22 @@ func (c *Collector) sendICMPRates(freshness rateFreshness) {
 	// its own per-poll budget (separate from the v4 sentCount) so a concurrent
 	// IPv4 flood that fills the v4 batch cannot starve IPv6 emission this poll.
 	sentCountV6 := 0
+	budget = c.newReportBudget(rateMaxBatchSize)
 	if c.Maps.ICMPRatesV6 != nil {
 		err := ebpf.Walk(&c.mapWalker, c.Maps.ICMPRatesV6, func(key [16]byte, rate ebpf.ICMPRate) bool {
-			if sentCountV6 >= rateMaxBatchSize {
+			if budget.spent() {
 				return false
 			}
 			if rate.Count == 0 {
 				return true
 			}
 			c.observeRateClock(rate.LastTime)
-			pps, flood := floodPPS(c.prevICMPRatesV6, key, rate, freshness)
+			pps, since, flood := floodPPS(c.prevICMPRatesV6, key, rate, freshness)
 			if !flood {
 				return true
 			}
-			if p, sent := c.emitFloodSignal(net.IP(key[:]), pps, rate,
-				apiv1.SignalType_SIGNAL_ICMP_FLOOD, "icmp6"); sent {
+			if p, sent := c.emitFloodSignal(net.IP(key[:]), pps, since, rate,
+				apiv1.SignalType_SIGNAL_ICMP_FLOOD, "icmp6", budget); sent {
 				totalPPS += p
 				sentCountV6++
 			}
@@ -1564,22 +1601,23 @@ func (c *Collector) sendUDPRates(freshness rateFreshness) {
 
 	sentCount := 0
 	totalPPS := 0.0
+	budget := c.newReportBudget(rateMaxBatchSize)
 
 	if c.Maps.UDPRates != nil {
 		err := ebpf.Walk(&c.mapWalker, c.Maps.UDPRates, func(ip uint32, rate ebpf.ICMPRate) bool {
-			if sentCount >= rateMaxBatchSize {
+			if budget.spent() {
 				return false
 			}
 			if rate.Count == 0 {
 				return true
 			}
 			c.observeRateClock(rate.LastTime)
-			pps, flood := floodPPS(c.prevUDPRates, ip, rate, freshness)
+			pps, since, flood := floodPPS(c.prevUDPRates, ip, rate, freshness)
 			if !flood {
 				return true
 			}
-			if p, sent := c.emitFloodSignal(ipv4FromKey(ip), pps, rate,
-				apiv1.SignalType_SIGNAL_UDP_FLOOD, "udp"); sent {
+			if p, sent := c.emitFloodSignal(ipv4FromKey(ip), pps, since, rate,
+				apiv1.SignalType_SIGNAL_UDP_FLOOD, "udp", budget); sent {
 				totalPPS += p
 				sentCount++
 			}
@@ -1595,21 +1633,22 @@ func (c *Collector) sendUDPRates(freshness rateFreshness) {
 	// own per-poll budget (separate from the v4 sentCount) keeps a concurrent
 	// IPv4 flood from starving IPv6 emission this poll.
 	sentCountV6 := 0
+	budget = c.newReportBudget(rateMaxBatchSize)
 	if c.Maps.UDPRatesV6 != nil {
 		err := ebpf.Walk(&c.mapWalker, c.Maps.UDPRatesV6, func(key [16]byte, rate ebpf.ICMPRate) bool {
-			if sentCountV6 >= rateMaxBatchSize {
+			if budget.spent() {
 				return false
 			}
 			if rate.Count == 0 {
 				return true
 			}
 			c.observeRateClock(rate.LastTime)
-			pps, flood := floodPPS(c.prevUDPRatesV6, key, rate, freshness)
+			pps, since, flood := floodPPS(c.prevUDPRatesV6, key, rate, freshness)
 			if !flood {
 				return true
 			}
-			if p, sent := c.emitFloodSignal(net.IP(key[:]), pps, rate,
-				apiv1.SignalType_SIGNAL_UDP_FLOOD, "udp6"); sent {
+			if p, sent := c.emitFloodSignal(net.IP(key[:]), pps, since, rate,
+				apiv1.SignalType_SIGNAL_UDP_FLOOD, "udp6", budget); sent {
 				totalPPS += p
 				sentCountV6++
 			}
@@ -1641,10 +1680,11 @@ func (c *Collector) sendBadFlagsAlerts() {
 
 	const maxBatchSize = 1000
 	sentCount := 0
+	budget := c.newReportBudget(maxBatchSize)
 
 	if c.Maps.BadFlags != nil {
 		err := ebpf.Walk(&c.mapWalker, c.Maps.BadFlags, func(ip uint32, info ebpf.BadFlagsInfo) bool {
-			if sentCount >= maxBatchSize {
+			if budget.spent() {
 				return false
 			}
 			if info.LastSeen == 0 {
@@ -1653,12 +1693,17 @@ func (c *Collector) sendBadFlagsAlerts() {
 			if prev, ok := c.prevBadFlagsSeen[ip]; ok && info.LastSeen <= prev {
 				return true
 			}
-			c.prevBadFlagsSeen[ip] = info.LastSeen
 
 			ipAddr := ipv4FromKey(ip)
 			if c.checkAllowlist(ipAddr) {
+				c.prevBadFlagsSeen[ip] = info.LastSeen
 				return true
 			}
+			verified, ok := budget.admit(c, ipAddr, info.LastSeen)
+			if !ok {
+				return true // not marked as seen, so a later poll reports it
+			}
+			c.prevBadFlagsSeen[ip] = info.LastSeen
 
 			asn, org := "", ""
 			if c.GeoIP != nil {
@@ -1678,6 +1723,7 @@ func (c *Collector) sendBadFlagsAlerts() {
 					"scan_type": ebpf.BadFlagsScanName(info.ScanType),
 					"flags_raw": fmt.Sprintf("0x%02x", info.FlagsRaw),
 				},
+				SourceVerified: verified,
 			})
 			sentCount++
 			return true
@@ -1687,9 +1733,10 @@ func (c *Collector) sendBadFlagsAlerts() {
 		}
 	}
 
+	budget = c.newReportBudget(maxBatchSize)
 	if c.Maps.BadFlagsV6 != nil {
 		err := ebpf.Walk(&c.mapWalker, c.Maps.BadFlagsV6, func(saddr [16]byte, info ebpf.BadFlagsInfo) bool {
-			if sentCount >= maxBatchSize {
+			if budget.spent() {
 				return false
 			}
 			if info.LastSeen == 0 {
@@ -1698,13 +1745,18 @@ func (c *Collector) sendBadFlagsAlerts() {
 			if prev, ok := c.prevBadFlagsSeenV6[saddr]; ok && info.LastSeen <= prev {
 				return true
 			}
-			c.prevBadFlagsSeenV6[saddr] = info.LastSeen
 
 			addr := saddr // escapes; copy only past the dedupe gate
 			ipAddr := net.IP(addr[:])
 			if c.checkAllowlist(ipAddr) {
+				c.prevBadFlagsSeenV6[saddr] = info.LastSeen
 				return true
 			}
+			verified, ok := budget.admit(c, ipAddr, info.LastSeen)
+			if !ok {
+				return true // not marked as seen, so a later poll reports it
+			}
+			c.prevBadFlagsSeenV6[saddr] = info.LastSeen
 
 			asn, org := "", ""
 			if c.GeoIP != nil {
@@ -1724,6 +1776,7 @@ func (c *Collector) sendBadFlagsAlerts() {
 					"scan_type": ebpf.BadFlagsScanName(info.ScanType),
 					"flags_raw": fmt.Sprintf("0x%02x", info.FlagsRaw),
 				},
+				SourceVerified: verified,
 			})
 			sentCount++
 			return true
@@ -1782,13 +1835,20 @@ func (c *Collector) pollInterval() time.Duration {
 	return c.Config.PollInterval
 }
 
-func floodPPS[K comparable](prev map[K]prevRate, ip K, rate ebpf.ICMPRate, freshness rateFreshness) (float64, bool) {
+// floodPPS returns the source's rate, when the window it was counted in
+// started (kernel monotonic ns) and whether it is a flood.
+func floodPPS[K comparable](prev map[K]prevRate, ip K, rate ebpf.ICMPRate, freshness rateFreshness) (pps float64, since uint64, flood bool) {
 	if freshness.stale(rate.LastTime) {
 		delete(prev, ip)
-		return 0, false
+		return 0, 0, false
 	}
-	pps := computePPS(prev, ip, rate)
-	return pps, pps >= rateMinFloodPPS
+	last := prev[ip]
+	pps = computePPS(prev, ip, rate)
+	since = rate.LastTime
+	if pps > float64(rate.Count) { // the count of the previous window
+		since = last.lastTime
+	}
+	return pps, since, pps >= rateMinFloodPPS
 }
 
 // storePrevRate keeps a sample only when it could matter next poll. A stored
@@ -1989,8 +2049,9 @@ const (
 // emitFloodSignal applies the allowlist and pps-threshold gates and, if the
 // source qualifies, builds and sends one flood signal. It returns the pps it
 // contributed (0 when skipped) and whether a signal was sent, so v4 and v6
-// callers share identical gating and cannot drift apart.
-func (c *Collector) emitFloodSignal(ipAddr net.IP, pps float64, rate ebpf.ICMPRate, sigType apiv1.SignalType, idPrefix string) (float64, bool) {
+// callers share identical gating and cannot drift apart. since is when the
+// window pps was counted in started.
+func (c *Collector) emitFloodSignal(ipAddr net.IP, pps float64, since uint64, rate ebpf.ICMPRate, sigType apiv1.SignalType, idPrefix string, budget *reportBudget) (float64, bool) {
 	// Threshold first: it is a float compare, the allowlist is a locked CIDR
 	// scan, and nearly every entry fails the threshold during a spoofed flood.
 	if pps < rateMinFloodPPS {
@@ -2005,6 +2066,10 @@ func (c *Collector) emitFloodSignal(ipAddr net.IP, pps float64, rate ebpf.ICMPRa
 	// the last-iterated source IP. Formatting the id here (post-gate) also keeps
 	// the per-entry string allocation off the sub-threshold/allowlisted paths.
 	ip := append(net.IP(nil), ipAddr...)
+	verified, ok := budget.admit(c, ip, since)
+	if !ok {
+		return 0, false
+	}
 	asn, org := "", ""
 	if c.GeoIP != nil {
 		asn, org = c.GeoIP.Lookup(ip)
@@ -2023,6 +2088,7 @@ func (c *Collector) emitFloodSignal(ipAddr net.IP, pps float64, rate ebpf.ICMPRa
 			"last_time": fmt.Sprintf("%d", rate.LastTime),
 			"pps":       fmt.Sprintf("%.2f", pps),
 		},
+		SourceVerified: verified,
 	})
 	return pps, true
 }
@@ -2287,6 +2353,7 @@ func (c *Collector) startCollectorMetricsServer() *http.Server {
 			analyzer:    c.analyzerReady.status,
 			ruleMatches: c.Maps.RuleMatches,
 			ruleCounts:  c.rules.Counts,
+			settings:    c.settings.overrideCounts,
 			logger:      c.Logger,
 		}
 		if c.synCookiesEnabled() {
@@ -2296,7 +2363,7 @@ func (c *Collector) startCollectorMetricsServer() *http.Server {
 				if err != nil {
 					return 0, 0, err
 				}
-				return c.Maps.CountVerifiedSources(&c.mapWalker, now, c.Config.SynCookieTTL)
+				return c.Maps.CountVerifiedSources(&c.mapWalker, now, c.settings.synCookieTTL())
 			}
 		}
 		registry.MustRegister(sm)

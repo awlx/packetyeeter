@@ -98,9 +98,12 @@ type Config struct {
 	EnableWatchAPI               bool     // Serve WatchDecisions (off by default)
 	WatchMaxSubscribers          int      // Max concurrent WatchDecisions subscribers (default 16)
 	WatchBufferSize              int      // Per-subscriber decision buffer, drop-oldest (default 10000)
-	EnableRuleAPI                bool     // Accept PushRules; off because the gRPC listener is unauthenticated without mTLS
-	RuleStateDir                 string   // Persist pushed rules here across restarts; empty disables
-	Sustained                    sustained.Config
+	EnableRuleAPI                bool     // Serve the RPCs of checkRuleAccess; also needs ControlClientNames or InsecureRuleAPI
+	// InsecureRuleAPI serves the RPCs of checkRuleAccess without
+	// ControlClientNames, to every client that can connect. For labs.
+	InsecureRuleAPI bool
+	RuleStateDir    string // Persist pushed rules here across restarts; empty disables
+	Sustained       sustained.Config
 
 	// TLS on the gRPC listener; zero value is plaintext.
 	TLS grpctls.ServerConfig
@@ -163,6 +166,10 @@ func (a *Analyzer) runClientCAEnforcer(e grpctls.ClientCAEnforcer) {
 // ControlMethods are the control-plane RPCs gated by ControlClientNames.
 var ControlMethods = []string{
 	apiv1.AnalyzerService_PushRules_FullMethodName,
+	apiv1.AnalyzerService_ListRules_FullMethodName,
+	apiv1.AnalyzerService_UpdateRules_FullMethodName,
+	apiv1.AnalyzerService_GetScrubSettings_FullMethodName,
+	apiv1.AnalyzerService_UpdateScrubSettings_FullMethodName,
 	apiv1.AnalyzerService_WatchDecisions_FullMethodName,
 }
 
@@ -279,6 +286,10 @@ type Analyzer struct {
 	// trusted scrub streams (see isTrustedScrub); only its verdict blocks a
 	// source on a trusted scrub stream, and such a block fans out.
 	ScrubRateLimiter *ratelimit.Limiter
+	// unprovenRateLimiter has RateLimiter's configuration but is fed only by
+	// scrub evidence without proof of the source address. It blocks nothing:
+	// its trips count the blocks withheld.
+	unprovenRateLimiter *ratelimit.Limiter
 	// ScrubReputation is fed only by penalties from ScrubRateLimiter trips;
 	// only its score decides a reputation block on a trusted scrub stream,
 	// and such a block fans out. nil: trusted scrub streams get no
@@ -328,6 +339,9 @@ type Analyzer struct {
 	// Desired scrub-mode runtime rules, by scope
 	rules         ruleStore
 	rulePersister *ruleStatePersister // nil unless -rule-state-dir is set
+	// Overrides of the scrub collectors' built-in filters
+	settings          settingsStore
+	settingsPersister *settingsPersister // nil unless -rule-state-dir is set
 	// Per instance rather than a package variable: syncs started by
 	// StopEnforcement outlive the call that started them. 0 = default.
 	ruleSyncTimeout time.Duration
@@ -345,6 +359,8 @@ type Analyzer struct {
 	listener     net.Listener
 	grpcCreds    credentials.TransportCredentials // nil = plaintext
 	controlAuthz *grpctls.MethodAuthorizer
+	statusMu     sync.Mutex // serialises storeScrubStatus
+	statusLog    logBudget
 
 	// Metrics server
 	metricsServer *http.Server
@@ -368,6 +384,11 @@ type collectorStream struct {
 	abort context.CancelCauseFunc
 
 	role atomic.Value // string, from the collector's role signal
+	// status is the last SIGNAL_SCRUB_STATUS, nil before the first.
+	status atomic.Pointer[scrubStatusReport]
+	// statusProblems are the errors last reported, so that only changes are
+	// logged. Only the stream's receive goroutine uses it.
+	statusProblems string
 
 	// certTrusted is set once at registration: the verified client
 	// certificate matched -scrub-client-names.
@@ -462,6 +483,14 @@ func New(cfg Config) (*Analyzer, error) {
 	if len(cfg.ScrubClientNames) > 0 && !cfg.TLS.MutualTLS() {
 		return nil, errors.New("-scrub-client-names requires -tls-client-ca (names come from verified client certificates)")
 	}
+	if cfg.InsecureRuleAPI && !cfg.EnableRuleAPI {
+		return nil, errors.New("-insecure-rule-api requires -enable-rule-api")
+	}
+	// Fail instead of refusing the calls later: a running analyzer replaces
+	// the collectors' rules with its own, which nobody could push again.
+	if cfg.EnableRuleAPI && len(cfg.ControlClientNames) == 0 && !cfg.InsecureRuleAPI {
+		return nil, errors.New("-enable-rule-api requires -control-client-names and -tls-client-ca, so that only named clients can push rules (or, in a lab, -insecure-rule-api)")
+	}
 	if cfg.ScrubBroadcastRequiresTrustedEvidence && len(cfg.ScrubClientNames) == 0 {
 		return nil, errors.New("-scrub-broadcast-requires-trusted-evidence requires -scrub-client-names (it gates Broadcast to trusted scrub collectors)")
 	}
@@ -501,6 +530,7 @@ func New(cfg Config) (*Analyzer, error) {
 		ipRateLimiters:         make(map[string]*ratelimit.TokenBucket),
 		asnRateLimiters:        make(map[string]*ratelimit.TokenBucket),
 		RateLimiter:            ratelimit.NewLimiter(ratelimit.DefaultConfig()),
+		unprovenRateLimiter:    ratelimit.NewLimiter(ratelimit.DefaultConfig()),
 		httpRateByIP:           make(map[string]*ewma.State),
 		httpRateByASN:          make(map[string]*ewma.State),
 		proxyLagByASN:          make(map[string]*ewma.State),
@@ -818,7 +848,9 @@ func (a *Analyzer) Start() error {
 	go a.runBaselineCalibrator()
 
 	a.restoreRules()
+	a.restoreSettings()
 	if a.Config.EnableRuleAPI {
+		a.logRuleAPIAccess()
 		a.wg.Add(1)
 		go a.runRuleResync()
 	}
@@ -1058,6 +1090,11 @@ func (a *Analyzer) recvSignals(ctx context.Context, collectorID string, cs *coll
 			continue
 		}
 
+		if sig.GetType() == apiv1.SignalType_SIGNAL_SCRUB_STATUS {
+			a.handleScrubStatus(collectorID, cs, sig)
+			continue
+		}
+
 		// Guarded: building the fields allocates on every signal even when
 		// Debug is off.
 		if logrus.IsLevelEnabled(logrus.DebugLevel) {
@@ -1093,7 +1130,8 @@ func (a *Analyzer) processSignal(sig *apiv1.Signal, cs *collectorStream) {
 	}
 
 	ip := net.IP(sig.Ip)
-	if a.scrubEvidence != nil && cs.isTrustedScrub() {
+	unproven := unprovenScrubEvidence(cs, sig)
+	if a.scrubEvidence != nil && cs.isTrustedScrub() && !unproven {
 		a.scrubEvidence.add(ip)
 	}
 	asn := "Unknown"
@@ -1101,13 +1139,14 @@ func (a *Analyzer) processSignal(sig *apiv1.Signal, cs *collectorStream) {
 		asn, _ = a.GeoIP.LookupWithDefaults(ip)
 	}
 
-	// Trigger async threat intelligence enrichment
-	if a.ThreatIntel != nil {
+	// Trigger async threat intelligence enrichment. Not for unproven sources:
+	// a spoofed flood would spend the lookup quota on made-up addresses.
+	if a.ThreatIntel != nil && !unproven {
 		a.ThreatIntel.EnrichIP(ip)
 	}
 
 	// Handle HTTP Request signals from SPOE collector
-	if sig.Type == apiv1.SignalType_SIGNAL_HTTP_REQUEST && sig.HttpContext != nil {
+	if sig.Type == apiv1.SignalType_SIGNAL_HTTP_REQUEST && sig.HttpContext != nil && !unproven {
 		a.processHTTPRequest(sig, ip, asn, cs)
 		return
 	}
@@ -1116,7 +1155,7 @@ func (a *Analyzer) processSignal(sig *apiv1.Signal, cs *collectorStream) {
 	// TC egress counters. They feed sustained-download detection and nothing
 	// else: on their own bytes cannot select a client, so there is no scoring
 	// or rate-limiting path to fall through to here.
-	if sig.Type == apiv1.SignalType_SIGNAL_EGRESS_VOLUME {
+	if sig.Type == apiv1.SignalType_SIGNAL_EGRESS_VOLUME && !unproven {
 		a.observeSustainedBytes(sig, ip)
 		return
 	}
@@ -1155,6 +1194,11 @@ func (a *Analyzer) processSignal(sig *apiv1.Signal, cs *collectorStream) {
 		}
 	case apiv1.SignalType_SIGNAL_INCOMPLETE_HANDSHAKE:
 		metrics.TCPDetections.Inc()
+	}
+
+	if unproven {
+		a.observeUnproven(sig, ip, asn)
+		return
 	}
 
 	// Rate limiting check
@@ -1232,6 +1276,47 @@ func (a *Analyzer) processSignal(sig *apiv1.Signal, cs *collectorStream) {
 		a.Entropy.ProcessEntropy(ip, uint8(sig.TcpContext.EntropyScore))
 	}
 
+	// Emit signal to AI Engine for processing
+	if a.AIEngine != nil {
+		a.AIEngine.EmitSignal(newAISignal(sig, ip, asn))
+	}
+
+	if score, exceeded, fanout := a.reputationVerdict(cs, ip); exceeded {
+		shouldBlock := a.mlConfirmsReputationBlock(ip, asn, score, "signal")
+
+		if shouldBlock && !a.Config.DryRun {
+			// Increment appropriate block metric based on signal type
+			switch sig.Type {
+			case apiv1.SignalType_SIGNAL_UDP_FLOOD:
+				metrics.UDPBlocks.Inc()
+			case apiv1.SignalType_SIGNAL_SYN_FLOOD:
+				metrics.TCPBlocks.Inc()
+				metrics.SynFloods.Inc()
+			case apiv1.SignalType_SIGNAL_BAD_FLAGS:
+				metrics.TCPBlocks.Inc()
+				metrics.FlagBlocks.Inc()
+			case apiv1.SignalType_SIGNAL_INCOMPLETE_HANDSHAKE:
+				metrics.TCPBlocks.Inc()
+			case apiv1.SignalType_SIGNAL_ICMP_FLOOD:
+				metrics.ICMPBlocks.Inc()
+			default:
+				// For HTTP/SPOE signals, count as HAProxy blocks
+				if sig.Type >= apiv1.SignalType_SIGNAL_BOT_UA {
+					metrics.HAProxyBlocks.Inc()
+				}
+			}
+
+			a.sendCommand(cs, &apiv1.Command{
+				Type:   apiv1.CommandType_COMMAND_BLOCK_IP,
+				Ip:     sig.Ip,
+				Reason: fmt.Sprintf("Reputation threshold exceeded: %.0f", score),
+			}, fanout)
+		}
+	}
+}
+
+// newAISignal converts sig into the AI engine's form.
+func newAISignal(sig *apiv1.Signal, ip net.IP, asn string) aidetection.Signal {
 	// Convert metadata from proto type
 	metadata := make(map[string]interface{})
 	for k, v := range sig.Metadata {
@@ -1299,53 +1384,17 @@ func (a *Analyzer) processSignal(sig *apiv1.Signal, cs *collectorStream) {
 		}
 	}
 
-	// Emit signal to AI Engine for processing
-	if a.AIEngine != nil {
-		a.AIEngine.EmitSignal(aidetection.Signal{
-			IP:        ip,
-			Type:      sigType,
-			Source:    source,
-			Weight:    sig.Weight,
-			Timestamp: time.Now(),
-			ASN:       asn,
-			JA4:       sig.Ja4S,
-			JA4H:      sig.Ja4H,
-			JA4T:      sig.Ja4T,
-			Metadata:  metadata,
-		})
-	}
-
-	if score, exceeded, fanout := a.reputationVerdict(cs, ip); exceeded {
-		shouldBlock := a.mlConfirmsReputationBlock(ip, asn, score, "signal")
-
-		if shouldBlock && !a.Config.DryRun {
-			// Increment appropriate block metric based on signal type
-			switch sig.Type {
-			case apiv1.SignalType_SIGNAL_UDP_FLOOD:
-				metrics.UDPBlocks.Inc()
-			case apiv1.SignalType_SIGNAL_SYN_FLOOD:
-				metrics.TCPBlocks.Inc()
-				metrics.SynFloods.Inc()
-			case apiv1.SignalType_SIGNAL_BAD_FLAGS:
-				metrics.TCPBlocks.Inc()
-				metrics.FlagBlocks.Inc()
-			case apiv1.SignalType_SIGNAL_INCOMPLETE_HANDSHAKE:
-				metrics.TCPBlocks.Inc()
-			case apiv1.SignalType_SIGNAL_ICMP_FLOOD:
-				metrics.ICMPBlocks.Inc()
-			default:
-				// For HTTP/SPOE signals, count as HAProxy blocks
-				if sig.Type >= apiv1.SignalType_SIGNAL_BOT_UA {
-					metrics.HAProxyBlocks.Inc()
-				}
-			}
-
-			a.sendCommand(cs, &apiv1.Command{
-				Type:   apiv1.CommandType_COMMAND_BLOCK_IP,
-				Ip:     sig.Ip,
-				Reason: fmt.Sprintf("Reputation threshold exceeded: %.0f", score),
-			}, fanout)
-		}
+	return aidetection.Signal{
+		IP:        ip,
+		Type:      sigType,
+		Source:    source,
+		Weight:    sig.Weight,
+		Timestamp: time.Now(),
+		ASN:       asn,
+		JA4:       sig.Ja4S,
+		JA4H:      sig.Ja4H,
+		JA4T:      sig.Ja4T,
+		Metadata:  metadata,
 	}
 }
 
@@ -2697,6 +2746,9 @@ func (a *Analyzer) close() {
 	}
 	if a.ScrubRateLimiter != nil {
 		a.ScrubRateLimiter.Stop()
+	}
+	if a.unprovenRateLimiter != nil {
+		a.unprovenRateLimiter.Stop()
 	}
 
 	// Stop model watcher
