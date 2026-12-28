@@ -1,5 +1,19 @@
 # PacketYeeter Changelog
 
+## 2026-12-27 - Container images on Debian 13 (trixie)
+
+- The `packetyeeter-analyzer` and `packetyeeter-collector` images, and their
+  builder stage, moved from Debian 12 (bookworm) to Debian 13 (trixie). Images
+  published from `main` since this change use it; the `v0.2.0` images are still
+  bookworm.
+- If you build on top of these images, `apt-get` now installs trixie packages
+  and the C library is glibc 2.41 instead of 2.36.
+- The eBPF object in the collector image is now compiled with clang 19 instead
+  of 14. CI builds these images but does not load that object into a kernel, so
+  update one collector host first.
+- Standalone binaries and `.deb` packages are built outside these images and
+  are not affected.
+
 ## 2026-12-26 - Security: DROP rules apply to allowlisted sources
 
 Only scrub mode changes.

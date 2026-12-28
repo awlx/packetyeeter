@@ -264,7 +264,8 @@ The `AnalyzerService` gRPC contract (`api/proto/v1/packetyeeter.proto`) exposes 
       Build locally with `make install-nfpm packages`.
     - Docker images at `ghcr.io/awlx/packetyeeter-analyzer` and
       `ghcr.io/awlx/packetyeeter-collector`, tagged `main`/commit SHA from
-      `main` pushes, and `<tag>`/`latest`/commit SHA from version tags. Build
+      `main` pushes, and `<tag>`/`latest`/commit SHA from version tags. They are
+      based on Debian 13 (trixie), the `v0.2.0` images on Debian 12. Build
       locally with `docker build --target analyzer .` or
       `docker build --target collector .`. The collector image needs to run
       with the same capabilities as the systemd unit below (`NET_ADMIN`,
