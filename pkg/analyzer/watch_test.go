@@ -529,7 +529,7 @@ func TestWatchDecisionsLeavesNoGoroutines(t *testing.T) {
 }
 
 func TestWatchDecisionsPublishesPushedRuleSetOnce(t *testing.T) {
-	a := newWatchAnalyzer(t, Config{EnableRuleAPI: true})
+	a := newWatchAnalyzer(t, Config{EnableRuleAPI: true, InsecureRuleAPI: true})
 	addCollector(t, a, "scrub")
 	addCollector(t, a, "scrub")
 	w := startWatch(t, a, "ctl", nil, 8)
@@ -547,9 +547,9 @@ func TestWatchDecisionsPublishesPushedRuleSetOnce(t *testing.T) {
 	w.expectNone(t)
 }
 
-// The stream must not show a rule that no collector is sent.
-func TestWatchDecisionsPublishesOnlySentRules(t *testing.T) {
-	a := newWatchAnalyzer(t, Config{EnableRuleAPI: true})
+// The stream must not show a rule that no connected collector can be sent.
+func TestWatchDecisionsPublishesOnlySendableRules(t *testing.T) {
+	a := newWatchAnalyzer(t, Config{EnableRuleAPI: true, InsecureRuleAPI: true})
 	w := startWatch(t, a, "ctl", nil, 8)
 	acks := testRule("acks", "198.51.100.0/24", apiv1.RuleAction_RULE_ACTION_DROP_UNESTABLISHED)
 	acks.Protocols = []uint32{6}

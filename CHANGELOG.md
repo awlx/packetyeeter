@@ -1,5 +1,29 @@
 # PacketYeeter Changelog
 
+## 2026-12-26 - Scrub evidence blocks only proven source addresses
+
+**Behaviour change for scrub mode.** A scrub node sees no replies and cannot
+tell a real source address from a made-up one, unless the source answers its
+SYN cookie. The analyzer now blocks an address on a scrub collector's packet
+evidence (bad flags, open handshakes, UDP and ICMP floods) only after such an
+answer.
+
+- **With `-scrub-syn-cookies off`, the default, scrub evidence no longer
+  blocks any address.** Per-packet drops, rate limits, runtime rules and
+  `-policy` work as before, as does everything reported by host-mode
+  collectors and HAProxy.
+- Unproven evidence still counts in detection metrics and attack campaigns.
+  It no longer feeds rate limiters (per source or per ASN), reputation, AI
+  windows, baselines, patterns or threat-intel lookups.
+- `-scrub-broadcast-requires-trusted-evidence` accepts only proven evidence.
+- New proto field `Signal.source_verified`, set by scrub collectors. Older
+  scrub collectors do not send it, so upgrade them before the analyzer if you
+  rely on these blocks.
+- New metrics `packetyeeter_scrub_unproven_signals_total{type}` and
+  `packetyeeter_scrub_unproven_blocks_withheld_total`. Try the change with the
+  analyzer's `-dry-run` first; see
+  [docs/operations.md](docs/operations.md#blocks-need-proof-of-the-source-address).
+
 ## 2026-12-26 - Collector refuses to start when a safety setting fails
 
 - If `-dry-run`, `-allowlist` or `-policy` cannot be written to the kernel
@@ -10,6 +34,55 @@
   1024 IPv4 and 1024 IPv6 CIDRs.** A collector over that limit started before
   and will not start now. See
   [docs/troubleshooting.md](docs/troubleshooting.md#failed-to-apply--dry-run--allowlist-or--policy).
+
+## 2026-12-26 - `PushRules` needs a named client
+
+- **Breaking: an analyzer with `-enable-rule-api` but no
+  `-control-client-names` no longer starts.** `PushRules` now needs mTLS
+  (`-tls-client-ca`) and a client on that list, like the other rule and filter
+  settings calls, so controllers without a client certificate stop working.
+  Before, anyone who could reach the gRPC port of an analyzer with
+  `-enable-rule-api` could push rules, `DROP` rules included.
+- **Set this up before you upgrade.** While the analyzer is down, nothing is
+  analyzed and no new blocks or rules reach the collectors. Steps:
+  [docs/operations.md](docs/operations.md#upgrading-a-controller-that-pushes-rules-without-a-client-name).
+- Labs without certificates can add `-insecure-rule-api`, which now covers
+  `PushRules` too.
+- Analyzers without `-enable-rule-api`, or that already have
+  `-control-client-names`, behave as before.
+
+## 2026-12-25 - Read and edit scrub rules and built-in filters over the API
+
+- New analyzer RPCs `ListRules` and `UpdateRules` list the runtime rules and
+  add, replace or remove single ones; `PushRules` still replaces a scope.
+- New RPCs `GetScrubSettings` and `UpdateScrubSettings` read and override the
+  scrub collectors' built-in filters at runtime: UDP/ICMP limits, fragment
+  mode, bad TCP flags, slow path limit, SYN cookies, allowlist and policy.
+  Collectors keep the values of their flags until something is overridden.
+- All four need `-enable-rule-api` (still off by default) **and**
+  `-control-client-names` (mTLS); otherwise they are refused. The new flag
+  `-insecure-rule-api` lifts that for labs. `PushRules` works as before.
+- **If you use `-scrub-client-names`, check that it lists every scrub node
+  before upgrading the analyzer.** It now also decides who is sent rules and
+  filter settings: an unlisted scrub collector gets an empty rule set and loses
+  the rules it holds. Without the flag, any client that announces scrub mode
+  still gets them, and the analyzer warns at start.
+- Overrides can expire (`expires_at`, `yeetctl settings update -expires-in`).
+  Allowlist and policy prefixes shorter than /8 (IPv4) or /16 (IPv6) need an
+  expiry and `allow_broad_prefixes`. The kill switch does not undo an override
+  that lets more traffic through; clear it instead.
+- The analyzer refuses rules with an IPv4-mapped `dst_prefix`, which never
+  matched. Scrub collectors ignore a block of the address of the analyzer they
+  are connected to.
+- `-rule-state-dir` also keeps the overrides, in `scrub-settings.json`.
+- `yeetctl rules list|upsert|remove` and `yeetctl settings get|update`.
+- Scrub collectors report their settings and rule status to the analyzer. New
+  collector gauges `packetyeeter_scrub_settings_overridden` and
+  `packetyeeter_scrub_settings_failed`.
+- Upgrade analyzer and collectors in any order: older collectors ignore the
+  settings, older analyzers ignore the reports.
+- See [docs/operations.md](docs/operations.md#built-in-filter-settings) for
+  tuning and for what cannot be changed at runtime.
 
 ## 2026-12-25 - Scrub mode: drop TCP packets of no known connection
 
@@ -25,7 +98,8 @@
   per node raise `-scrub-connection-flood-pps`), and nothing is tracked
   for a destination without a rule. Update the analyzer before pushing these
   rules. It leaves them out for collectors that do not track connections;
-  `PushRulesAck.connection_collectors` counts those that do.
+  `connection_collectors` in the responses of `PushRules` and `UpdateRules`
+  counts those that do.
 - New metric `packetyeeter_scrub_connection_packets_total{family,event}`, new
   `unestablished` field in `ScrubFingerprint` (also in `yeetctl watch`), and
   bench scenarios `e0` to `e4` and `scripts/xdp_scrub_open_conns.sh`.

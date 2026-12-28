@@ -227,6 +227,16 @@ func TestRulesPushWarnsAboutUntrackedConnections(t *testing.T) {
 	}
 }
 
+func TestRulesUpsertWarnsAboutUntrackedConnections(t *testing.T) {
+	serve(t, &editAnalyzer{}) // two collectors, none tracks connections
+	exp := time.Now().Add(time.Hour)
+	rule := `{"id":"acks","dstPrefix":"192.0.2.0/24","protocols":[6],"action":"RULE_ACTION_COUNT_UNESTABLISHED","expiresAt":"` + exp.UTC().Format(time.RFC3339) + `"}`
+	code, _, errOut := run(rulesCLI, sub("upsert", writeFile(t, "acks.json", ruleSetJSON("ctl", exp, rule)))...)
+	if code != 0 || !strings.Contains(errOut, "went to 0 of them only") {
+		t.Errorf("exit %d, stderr %q, want a warning", code, errOut)
+	}
+}
+
 func TestRulesPushDryRunDoesNotCallAnalyzer(t *testing.T) {
 	f := &fakeAnalyzer{}
 	serve(t, f)

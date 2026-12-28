@@ -1,6 +1,7 @@
 package ebpf
 
 import (
+	"errors"
 	"fmt"
 
 	"github.com/cilium/ebpf"
@@ -171,4 +172,52 @@ func (m *Maps) SetScrubSlowPathPPS(total uint32) error {
 		return fmt.Errorf("count CPUs: %w", err)
 	}
 	return m.ConfigMap.Put(configKeyScrubSlowPPS, scrubSlowPathPerCPU(total, cpus))
+}
+
+// config_map indices of the per-source rate limits and the TCP flag check
+// (CONFIG_KEY_* in protector.bpf.c).
+const (
+	configKeyICMPLimit   uint32 = 0
+	configKeyUDPLimit    uint32 = 2
+	configKeyBadFlagsOff uint32 = 12
+)
+
+// Default per-source rate limits, mirroring DEFAULT_*_LIMIT in
+// protector.bpf.c.
+const (
+	DefaultICMPSourcePPS uint32 = 100
+	DefaultUDPSourcePPS  uint32 = 2500
+)
+
+// SetICMPSourcePPS sets the ICMP/ICMPv6 packets per second one source may
+// send. 0 is rejected: the kernel would read it as the default.
+func (m *Maps) SetICMPSourcePPS(pps uint32) error {
+	return m.putSourceLimit(configKeyICMPLimit, pps)
+}
+
+// SetUDPSourcePPS is SetICMPSourcePPS for UDP.
+func (m *Maps) SetUDPSourcePPS(pps uint32) error {
+	return m.putSourceLimit(configKeyUDPLimit, pps)
+}
+
+func (m *Maps) putSourceLimit(key, pps uint32) error {
+	if pps == 0 {
+		return errors.New("per-source rate limit must be above 0")
+	}
+	if m.ConfigMap == nil {
+		return errors.New("config_map not loaded")
+	}
+	return m.ConfigMap.Put(key, pps)
+}
+
+// SetBadFlagsCheck turns the SYN+FIN / Xmas / NULL TCP flag check on or off.
+func (m *Maps) SetBadFlagsCheck(enabled bool) error {
+	if m.ConfigMap == nil {
+		return errors.New("config_map not loaded")
+	}
+	var off uint32
+	if !enabled {
+		off = 1
+	}
+	return m.ConfigMap.Put(configKeyBadFlagsOff, off)
 }

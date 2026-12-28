@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 	"sync"
@@ -50,7 +51,64 @@ type ruleStore struct {
 func (s *ruleStore) replace(scope string, rules map[string]*apiv1.Rule, now time.Time) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.replaceLocked(scope, rules, now)
+}
 
+// update adds, replaces and removes single rules of one scope, with the same
+// checks as replace. ids are wire ids.
+func (s *ruleStore) update(scope string, upsert map[string]*apiv1.Rule, remove []string, now time.Time) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	next := unexpired(s.scopes[scope], now)
+	for _, id := range remove {
+		if _, ok := next[id]; !ok {
+			return fmt.Errorf("%w: %q", errUnknownRule, id)
+		}
+		delete(next, id)
+	}
+	maps.Copy(next, upsert)
+	return s.replaceLocked(scope, next, now)
+}
+
+var errUnknownRule = errors.New("no such rule")
+
+// unexpired returns a copy of set without its expired rules.
+func unexpired(set map[string]*apiv1.Rule, now time.Time) map[string]*apiv1.Rule {
+	out := make(map[string]*apiv1.Rule, len(set))
+	for id, r := range set {
+		if now.Before(r.GetExpiresAt().AsTime()) {
+			out[id] = r
+		}
+	}
+	return out
+}
+
+// list returns copies of the unexpired rules by scope (only one if scope is
+// set), with the scope prefix cut from their ids.
+func (s *ruleStore) list(scope string, now time.Time) []*apiv1.RuleSet {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var out []*apiv1.RuleSet
+	for _, name := range slices.Sorted(maps.Keys(s.scopes)) {
+		if scope != "" && name != scope {
+			continue
+		}
+		set := unexpired(s.scopes[name], now)
+		if len(set) == 0 {
+			continue
+		}
+		rs := &apiv1.RuleSet{Scope: name}
+		for _, id := range slices.Sorted(maps.Keys(set)) {
+			r := proto.Clone(set[id]).(*apiv1.Rule)
+			r.Id = strings.TrimPrefix(id, name+ruleScopeSep)
+			rs.Rules = append(rs.Rules, r)
+		}
+		out = append(out, rs)
+	}
+	return out
+}
+
+func (s *ruleStore) replaceLocked(scope string, rules map[string]*apiv1.Rule, now time.Time) error {
 	parsed := map[string]*scrubrules.Rule{}
 	size := 0
 	for sc, set := range s.scopes {
@@ -128,21 +186,120 @@ func (s *ruleStore) desired(now time.Time, enforcing bool) map[string]*apiv1.Rul
 }
 
 // PushRules replaces one scope's rules and sends the resulting changes to
-// every scrub collector. It is off unless enabled because the analyzer's
-// gRPC listener is unauthenticated without mTLS, and rules can drop traffic.
+// every scrub collector.
 func (a *Analyzer) PushRules(ctx context.Context, rs *apiv1.RuleSet) (*apiv1.PushRulesAck, error) {
-	if !a.Config.EnableRuleAPI {
-		return nil, status.Error(codes.PermissionDenied, "rule API disabled; start the analyzer with -enable-rule-api")
+	if err := a.checkRuleAccess(); err != nil {
+		return nil, err
 	}
-	scope := rs.GetScope()
+	scope, now := rs.GetScope(), time.Now()
+	wire, err := wireRules(scope, rs.GetRules(), now)
+	if err != nil {
+		return nil, err
+	}
+	if err := a.rules.replace(scope, wire, now); err != nil {
+		return nil, status.Error(codes.InvalidArgument, err.Error())
+	}
+	n, conns, _ := a.rulesChanged(ctx, rs.GetRules(), logrus.Fields{"scope": scope, "rules": len(wire)}, "Rule set pushed")
+	return &apiv1.PushRulesAck{Collectors: n, ConnectionCollectors: conns}, nil
+}
+
+// ListRules returns the rules held for scrub collectors.
+func (a *Analyzer) ListRules(_ context.Context, req *apiv1.ListRulesRequest) (*apiv1.ListRulesResponse, error) {
+	if err := a.checkRuleAccess(); err != nil {
+		return nil, err
+	}
+	return &apiv1.ListRulesResponse{
+		RuleSets:  a.rules.list(req.GetScope(), time.Now()),
+		Enforcing: a.Enforcing(),
+	}, nil
+}
+
+// UpdateRules changes single rules of one scope.
+func (a *Analyzer) UpdateRules(ctx context.Context, req *apiv1.UpdateRulesRequest) (*apiv1.UpdateRulesResponse, error) {
+	if err := a.checkRuleAccess(); err != nil {
+		return nil, err
+	}
+	scope, now := req.GetScope(), time.Now()
+	upsert, err := wireRules(scope, req.GetUpsert(), now)
+	if err != nil {
+		return nil, err
+	}
+	if len(upsert) == 0 && len(req.GetRemove()) == 0 {
+		return nil, status.Error(codes.InvalidArgument, "nothing to change: upsert and remove are both empty")
+	}
+	remove := make([]string, 0, len(req.GetRemove()))
+	seen := make(map[string]bool, len(req.GetRemove()))
+	for _, id := range req.GetRemove() {
+		w := scope + ruleScopeSep + id
+		if _, both := upsert[w]; both || seen[w] {
+			return nil, status.Errorf(codes.InvalidArgument, "rule %q appears twice", id)
+		}
+		seen[w] = true
+		remove = append(remove, w)
+	}
+	if err := a.rules.update(scope, upsert, remove, now); err != nil {
+		if errors.Is(err, errUnknownRule) {
+			return nil, status.Error(codes.NotFound, err.Error())
+		}
+		return nil, status.Error(codes.InvalidArgument, err.Error())
+	}
+	n, conns, saveError := a.rulesChanged(ctx, req.GetUpsert(), logrus.Fields{"scope": scope, "upserted": len(upsert), "removed": len(remove)}, "Rules updated")
+	return &apiv1.UpdateRulesResponse{Collectors: n, SaveError: saveError, ConnectionCollectors: conns}, nil
+}
+
+// checkRuleAccess guards every RPC that reads or changes rules or filter
+// settings. They are off unless enabled, and then need named clients, because
+// the gRPC listener is unauthenticated without mTLS and rules can drop traffic.
+// New rejects a config without them; the interceptor for ControlMethods checks
+// the caller's name.
+func (a *Analyzer) checkRuleAccess() error {
+	if !a.Config.EnableRuleAPI {
+		return status.Error(codes.PermissionDenied, "rule API disabled; start the analyzer with -enable-rule-api")
+	}
+	if len(a.Config.ControlClientNames) == 0 && !a.Config.InsecureRuleAPI {
+		return status.Error(codes.PermissionDenied, "this call needs an analyzer with mTLS (-tls-client-ca) and -control-client-names (or, in a lab, -insecure-rule-api)")
+	}
+	return nil
+}
+
+func (a *Analyzer) logRuleAPIAccess() {
+	if len(a.Config.ControlClientNames) == 0 {
+		logrus.Warn("-insecure-rule-api: any client that can connect may read and change all rules and scrub filter settings")
+	} else if a.Config.InsecureRuleAPI {
+		logrus.Warn("-insecure-rule-api has no effect with -control-client-names; remove it, or the calls are open to everyone once the names are gone")
+	}
+	if len(a.Config.ScrubClientNames) == 0 {
+		logrus.Warn("Rules and filter settings are sent to any client that announces itself as a scrub collector; restrict them with -scrub-client-names")
+	}
+}
+
+// receivesRules reports whether cs is sent the rules and settings and may report
+// a status: a scrub collector, on -scrub-client-names if that is set.
+func (a *Analyzer) receivesRules(cs *collectorStream) bool {
+	return cs.isScrub() && (cs.certTrusted || len(a.Config.ScrubClientNames) == 0)
+}
+
+// checkRule validates one rule, pushed or restored.
+func checkRule(r *apiv1.Rule, now time.Time) error {
+	parsed, err := scrubrules.Parse(r, now)
+	if err != nil {
+		return err
+	}
+	if parsed.Dst.Addr().Is4In6() {
+		return fmt.Errorf("rule %q: dst_prefix %s is an IPv4-mapped IPv6 prefix, which matches no traffic; use the IPv4 form", r.GetId(), r.GetDstPrefix())
+	}
+	return nil
+}
+
+// wireRules validates rules pushed for scope and returns copies keyed by
+// their wire id. Errors are gRPC status errors.
+func wireRules(scope string, rules []*apiv1.Rule, now time.Time) (map[string]*apiv1.Rule, error) {
 	if scope == "" || strings.Contains(scope, ruleScopeSep) {
 		return nil, status.Errorf(codes.InvalidArgument, "scope must be non-empty and must not contain %q", ruleScopeSep)
 	}
-
-	now := time.Now()
-	wire := make(map[string]*apiv1.Rule, len(rs.GetRules()))
-	for _, r := range rs.GetRules() {
-		if _, err := scrubrules.Parse(r, now); err != nil {
+	wire := make(map[string]*apiv1.Rule, len(rules))
+	for _, r := range rules {
+		if err := checkRule(r, now); err != nil {
 			return nil, status.Error(codes.InvalidArgument, err.Error())
 		}
 		w := proto.Clone(r).(*apiv1.Rule)
@@ -152,31 +309,42 @@ func (a *Analyzer) PushRules(ctx context.Context, rs *apiv1.RuleSet) (*apiv1.Pus
 		}
 		wire[w.Id] = w
 	}
-	if err := a.rules.replace(scope, wire, now); err != nil {
-		return nil, status.Error(codes.InvalidArgument, err.Error())
+	return wire, nil
+}
+
+// rulesChanged saves, publishes and distributes the rules after an accepted
+// change that added or replaced the given ones. It returns how many scrub
+// collectors were sent them, how many of those track connections, and why
+// saving failed, if it did.
+func (a *Analyzer) rulesChanged(ctx context.Context, added []*apiv1.Rule, fields logrus.Fields, msg string) (sent, connections uint32, saveError string) {
+	saveError = a.persistRules()
+	sent, connections = a.distribute(ctx, fields, msg)
+	if connections < sent && slices.ContainsFunc(added, scrubrules.NeedsConnections) {
+		logrus.WithFields(fields).WithFields(logrus.Fields{"collectors": sent, "tracking": connections}).
+			Warn("UNESTABLISHED rules were left out for scrub collectors that run without -scrub-connections")
 	}
-	a.persistRules()
+	return sent, connections, saveError
+}
+
+// distribute publishes the rules and settings to WatchDecisions, once per
+// change rather than per collector or resync since the stream reports
+// decisions, and sends them to every scrub collector.
+func (a *Analyzer) distribute(ctx context.Context, fields logrus.Fields, msg string) (sent, connections uint32) {
 	scrub := a.scrubCollectors()
-	// Once per push, not per collector or resync: the stream reports decisions.
-	// Only what is sent: nothing without a recipient, and the UNESTABLISHED
-	// rules only if one of the recipients tracks connections.
+	// Published before the sends, like blocks: a collector whose send fails or
+	// takes too long still gets the set later, without another decision. What
+	// has no recipient at all is left out: everything without a scrub
+	// collector, the UNESTABLISHED rules if none of them tracks connections.
 	if len(scrub) > 0 {
 		tracking := slices.ContainsFunc(scrub, func(cs *collectorStream) bool { return cs.connections.Load() })
 		a.publishCommand(a.ruleSetCommand(tracking))
 	}
-
 	n, conns := a.syncRules(ctx, scrub)
-	if conns < n && slices.ContainsFunc(rs.GetRules(), scrubrules.NeedsConnections) {
-		logrus.WithFields(logrus.Fields{"scope": scope, "collectors": n, "tracking": conns}).
-			Warn("UNESTABLISHED rules were left out for scrub collectors that run without -scrub-connections")
-	}
-	logrus.WithFields(logrus.Fields{
-		"scope":      scope,
-		"rules":      len(wire),
+	logrus.WithFields(fields).WithFields(logrus.Fields{
 		"collectors": n,
 		"enforcing":  a.Enforcing(),
-	}).Info("Rule set pushed")
-	return &apiv1.PushRulesAck{Collectors: uint32(n), ConnectionCollectors: uint32(conns)}, nil
+	}).Info(msg)
+	return uint32(n), uint32(conns)
 }
 
 // scrubCollectors returns the connected collectors that announced scrub mode.
@@ -185,7 +353,7 @@ func (a *Analyzer) scrubCollectors() []*collectorStream {
 	defer a.collectorsMu.RUnlock()
 	var scrub []*collectorStream
 	for _, cs := range a.collectors {
-		if cs.isScrub() {
+		if a.receivesRules(cs) {
 			scrub = append(scrub, cs)
 		}
 	}
@@ -275,7 +443,14 @@ func (a *Analyzer) runRuleSyncs(cs *collectorStream) {
 		cs.syncMu.Unlock()
 
 		connections := cs.connections.Load()
-		err := a.sendLocked(cs, a.ruleSetCommand(connections))
+		cmd := a.ruleSetCommand(connections)
+		if !a.receivesRules(cs) {
+			// An empty set tells it nothing, but puts it on its startup flags
+			// and lets its -readyz-analyzer-grace check pass.
+			cmd.Rules.Upsert, cmd.Settings = nil, nil
+			connections = false
+		}
+		err := a.sendLocked(cs, cmd)
 		if err == nil {
 			metrics.RuleDeltasSent.Inc()
 		}
@@ -285,11 +460,13 @@ func (a *Analyzer) runRuleSyncs(cs *collectorStream) {
 	}
 }
 
-// ruleSetCommand builds the full replacement rule set every scrub collector
-// should hold now. Collectors that do not track connections would reject the
-// whole set over one UNESTABLISHED rule, so theirs leaves those out.
+// ruleSetCommand builds the full replacement rule set, and the filter setting
+// overrides, every scrub collector should hold now. Collectors that do not
+// track connections would reject the whole set over one UNESTABLISHED rule, so
+// theirs leaves those out.
 func (a *Analyzer) ruleSetCommand(connections bool) *apiv1.Command {
-	want := a.rules.desired(time.Now(), a.Enforcing())
+	enforcing := a.Enforcing()
+	want := a.rules.desired(time.Now(), enforcing)
 	delta := &apiv1.RuleSetDelta{Replace: true, Upsert: make([]*apiv1.Rule, 0, len(want))}
 	for _, r := range want {
 		if !connections && scrubrules.NeedsConnections(r) {
@@ -303,6 +480,7 @@ func (a *Analyzer) ruleSetCommand(connections bool) *apiv1.Command {
 		Timestamp: timestamppb.Now(),
 		Type:      apiv1.CommandType_COMMAND_SET_RULES,
 		Rules:     delta,
+		Settings:  &apiv1.ScrubSettingsUpdate{Overrides: a.settings.get(), RelaxOnly: !enforcing},
 		Source:    "analyzer",
 	}
 }
@@ -337,7 +515,7 @@ func (a *Analyzer) handleRoleSignal(collectorID string, cs *collectorStream, sig
 		"node":      sig.GetMetadata()["node"],
 	}).Info("Collector announced its role")
 	if role == "scrub" && !cs.certTrusted && len(a.Config.ScrubClientNames) > 0 && cs.warnedUntrusted.CompareAndSwap(false, true) {
-		logrus.WithField("collector", collectorID).Warn("Collector announced scrub mode but its certificate is not on -scrub-client-names; its blocks are not fanned out to other scrub collectors and it receives none")
+		logrus.WithField("collector", collectorID).Warn("Collector announced scrub mode but its certificate is not on -scrub-client-names; its blocks are not fanned out to other scrub collectors, and it receives none and no rules or filter settings")
 	}
 	// Only on becoming scrub: repeated announcements must not pile up
 	// goroutines behind a send that blocks.

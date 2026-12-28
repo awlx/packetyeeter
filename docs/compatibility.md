@@ -17,7 +17,7 @@ without notice.
 | Inspector HTTP `/api/*` routes and JSON fields | `pkg/analyzer/inspect_*.go`, [`docs/api.md`](api.md) | review |
 | CLI flags and environment variables | `cmd/*/main.go`, `packetyeeter-*.default`, `packetyeeter-*.service` | review |
 | Collector management socket commands used by `yeetctl` | `pkg/collector`, `cmd/yeetctl` | review |
-| Persisted state formats (scrub rule state in `-rule-state-dir`, JA4DB cache, AI/ASN state, allowlist and learned patterns, ML model state) | `pkg/analyzer`, `pkg/ml` | review |
+| Persisted state formats (scrub rules and filter settings in `-rule-state-dir`, JA4DB cache, AI/ASN state, allowlist and learned patterns, ML model state) | `pkg/analyzer`, `pkg/ml` | review |
 | eBPF C/Go shared struct layouts (map keys/values, perf events) | `pkg/collector/ebpf/c/protector.bpf.c`, `pkg/collector/ebpf/types.go` | `TestTypesMatchCLayout` and existing layout tests in `pkg/collector/ebpf` |
 | HAProxy SPOE agent, message, argument and variable names | `examples/packetyeeter.spoe.conf`, `pkg/collector/haproxy/spoe` | HAProxy e2e tests (`make e2e-test`) |
 

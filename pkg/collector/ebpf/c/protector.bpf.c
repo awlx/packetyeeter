@@ -333,9 +333,10 @@ struct {
 //   5 = scrub mode: per-CPU slow-path packets per second (0 = unlimited)
 //   6 = scrub mode: fingerprint generation (0 = off; parity selects the map)
 //   7-11 = scrub mode: SYN cookies (see CONFIG_KEY_SC_*)
+//   12 = do not check TCP flags (nonzero = off)
 struct {
     __uint(type, BPF_MAP_TYPE_ARRAY);
-    __uint(max_entries, 12);
+    __uint(max_entries, 13);
     __type(key, __u32);
     __type(value, __u32);
 } config_map SEC(".maps");
@@ -859,6 +860,7 @@ static __always_inline int parse_ipv6_l4(struct ipv6hdr *ip6, void *data_end,
 #define CONFIG_KEY_ICMP_LIMIT   0
 #define CONFIG_KEY_MONITOR_MODE 1
 #define CONFIG_KEY_UDP_LIMIT    2
+#define CONFIG_KEY_BAD_FLAGS_OFF 12
 #define DEFAULT_ICMP_LIMIT 100
 #define DEFAULT_UDP_LIMIT  2500
 
@@ -873,6 +875,12 @@ static __always_inline __u32 config_limit(__u32 key, __u32 fallback) {
     if (thresh && *thresh > 0)
         return *thresh;
     return fallback;
+}
+
+static __always_inline int bad_flags_check_off(void) {
+    __u32 key = CONFIG_KEY_BAD_FLAGS_OFF;
+    __u32 *off = bpf_map_lookup_elem(&config_map, &key);
+    return off && *off;
 }
 
 static __always_inline int is_vlan_proto(__u16 h_proto) {
@@ -1022,7 +1030,7 @@ static __always_inline int check_l4_v4(struct xdp_md *ctx, struct iphdr *ip, voi
         struct tcphdr *tcp = ipv4_tcp_header(ip, data_end);
         if (!tcp) return CHECK_STOP;
         int scan_type = check_tcp_flags(tcp);
-        if (scan_type != BAD_FLAGS_NONE) {
+        if (scan_type != BAD_FLAGS_NONE && !bad_flags_check_off()) {
             // An update of an existing LRU key still takes a fresh node and
             // the LRU lock, so a repeat scan only refreshes last_seen, at most
             // once per BAD_FLAGS_REFRESH_NS. A changed scan replaces the
@@ -1099,7 +1107,7 @@ static __always_inline int check_l4_v6(struct xdp_md *ctx, __u8 l4_proto, void *
         struct tcphdr *tcp = l4_hdr;
         if ((void *)(tcp + 1) > data_end) return CHECK_STOP;
         int scan_type = check_tcp_flags(tcp);
-        if (scan_type != BAD_FLAGS_NONE) {
+        if (scan_type != BAD_FLAGS_NONE && !bad_flags_check_off()) {
             // Refresh in place only for an identical repeat scan, as for IPv4.
             __u32 flags_raw = tcp_flags_raw(tcp);
             struct bad_flags_info *cur = bpf_map_lookup_elem(&bad_flags_v6, saddr);

@@ -46,10 +46,17 @@ func rulesCmd(args []string, stdout, stderr io.Writer) int {
 			return rulesPushCmd(args[1:], stdout, stderr)
 		case "diff":
 			return rulesDiffCmd(args[1:], stdout, stderr)
+		case "list":
+			return rulesListCmd(args[1:], stdout, stderr)
+		case "upsert", "remove":
+			return rulesUpdateCmd(args[0], args[1:], stdout, stderr)
 		}
 	}
 	fmt.Fprintln(stderr, "usage: yeetctl rules push [flags] <file|->")
 	fmt.Fprintln(stderr, "       yeetctl rules diff [flags] <file|->")
+	fmt.Fprintln(stderr, "       yeetctl rules list [flags]")
+	fmt.Fprintln(stderr, "       yeetctl rules upsert [flags] <file|->")
+	fmt.Fprintln(stderr, "       yeetctl rules remove -scope <scope> [flags] <id>...")
 	return 2
 }
 
@@ -112,15 +119,21 @@ func rulesPushCmd(args []string, stdout, stderr io.Writer) int {
 	}
 	fmt.Fprintf(stdout, "Pushed %s to scope %q; %d scrub collector(s) were sent the set\n",
 		describeRules(rs.GetRules()), rs.GetScope(), ack.GetCollectors())
-	if n := ack.GetConnectionCollectors(); n < ack.GetCollectors() && slices.ContainsFunc(rs.GetRules(), scrubrules.NeedsConnections) {
-		fmt.Fprintf(stderr, "Warning: the UNESTABLISHED rules went to %d of them only; the others run without -scrub-connections\n", n)
-	}
+	warnUntracked(stderr, rs.GetRules(), ack.GetCollectors(), ack.GetConnectionCollectors())
 	return 0
 }
 
+// warnUntracked says when scrub collectors were not sent the UNESTABLISHED
+// rules among those added.
+func warnUntracked(stderr io.Writer, added []*apiv1.Rule, collectors, tracking uint32) {
+	if tracking < collectors && slices.ContainsFunc(added, scrubrules.NeedsConnections) {
+		fmt.Fprintf(stderr, "Warning: the UNESTABLISHED rules went to %d of them only; the others run without -scrub-connections\n", tracking)
+	}
+}
+
 // rulesDiffCmd compares a rule file with the analyzer's persisted rule state.
-// There is no RPC that returns the live rules; the state file is written on
-// every accepted push when the analyzer runs with -rule-state-dir. It exits
+// It needs no access to the RPC (rules list shows the live rules): the state
+// file is written on every accepted change with -rule-state-dir. It exits
 // 0 when they match, 1 when they differ and 2 on errors.
 func rulesDiffCmd(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("rules diff", flag.ContinueOnError)
@@ -168,7 +181,7 @@ func rulesDiffCmd(args []string, stdout, stderr io.Writer) int {
 	return 1
 }
 
-func loadRuleSet(path, scope string) (*apiv1.RuleSet, error) {
+func readInput(path string) ([]byte, error) {
 	var r io.Reader = os.Stdin
 	if path != "-" {
 		f, err := os.Open(path)
@@ -184,6 +197,14 @@ func loadRuleSet(path, scope string) (*apiv1.RuleSet, error) {
 	}
 	if len(data) > maxRuleFileBytes {
 		return nil, fmt.Errorf("%s is larger than %d bytes", path, maxRuleFileBytes)
+	}
+	return data, nil
+}
+
+func loadRuleSet(path, scope string) (*apiv1.RuleSet, error) {
+	data, err := readInput(path)
+	if err != nil {
+		return nil, err
 	}
 	rs := &apiv1.RuleSet{}
 	if err := protojson.Unmarshal(data, rs); err != nil {

@@ -48,6 +48,7 @@ func newRuleAnalyzer(t *testing.T) *Analyzer {
 	t.Helper()
 	a := newTestAnalyzer(t)
 	a.Config.EnableRuleAPI = true
+	a.Config.InsecureRuleAPI = true
 	return a
 }
 
@@ -318,6 +319,11 @@ func TestUnestablishedRulesOnlyForTrackingCollectors(t *testing.T) {
 	}
 	assertIDs(t, "plain", upsertIDs(rulesDelta(t, plain.waitForCommand(t))), []string{"ctl/pass"})
 	assertIDs(t, "tracking", upsertIDs(rulesDelta(t, tracking.waitForCommand(t))), []string{"ctl/count", "ctl/pass"})
+
+	resp, err := a.UpdateRules(context.Background(), &apiv1.UpdateRulesRequest{Scope: "ctl", Upsert: []*apiv1.Rule{count}})
+	if err != nil || resp.GetCollectors() != 2 || resp.GetConnectionCollectors() != 1 {
+		t.Errorf("UpdateRules = %v, %v, want 2 collectors, 1 tracking connections", resp, err)
+	}
 }
 
 // A tracking collector that was not sent the set must not be counted.
@@ -473,7 +479,7 @@ func TestStreamSignalsDoesNotScoreRoleSignals(t *testing.T) {
 		recv:                make(chan *apiv1.Signal, 2),
 	}
 	s.recv <- &apiv1.Signal{Ip: roleIP, TcpContext: tcp, Metadata: map[string]string{"role": "scrub"}}
-	s.recv <- &apiv1.Signal{Ip: controlIP, TcpContext: tcp, Metadata: map[string]string{"node": "n1"}}
+	s.recv <- &apiv1.Signal{Ip: controlIP, TcpContext: tcp, Metadata: map[string]string{"node": "n1"}, SourceVerified: true}
 
 	done := make(chan error, 1)
 	go func() { done <- a.StreamSignals(s) }()
