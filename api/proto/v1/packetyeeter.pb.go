@@ -3842,7 +3842,6 @@ type ScrubFingerprint struct {
 	Packets         uint64                 `protobuf:"varint,9,opt,name=packets,proto3" json:"packets,omitempty"`
 	IntervalSeconds uint32                 `protobuf:"varint,10,opt,name=interval_seconds,json=intervalSeconds,proto3" json:"interval_seconds,omitempty"`
 	Bytes           uint64                 `protobuf:"varint,11,opt,name=bytes,proto3" json:"bytes,omitempty"`
-	TcpSyn          bool                   `protobuf:"varint,13,opt,name=tcp_syn,json=tcpSyn,proto3" json:"tcp_syn,omitempty"` // TCP SYNs without ACK; 12 is used by another pending change
 	unknownFields   protoimpl.UnknownFields
 	sizeCache       protoimpl.SizeCache
 }
@@ -3952,13 +3951,6 @@ func (x *ScrubFingerprint) GetBytes() uint64 {
 		return x.Bytes
 	}
 	return 0
-}
-
-func (x *ScrubFingerprint) GetTcpSyn() bool {
-	if x != nil {
-		return x.TcpSyn
-	}
-	return false
 }
 
 // ScrubDestination is what a scrub collector saw for one destination over one
@@ -4591,7 +4583,7 @@ const file_v1_packetyeeter_proto_rawDesc = "" +
 	"components\x1a=\n" +
 	"\x0fComponentsEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
-	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\xea\x02\n" +
+	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\xd1\x02\n" +
 	"\x10ScrubFingerprint\x12!\n" +
 	"\fcollector_id\x18\x01 \x01(\tR\vcollectorId\x12\x15\n" +
 	"\x06dst_ip\x18\x02 \x01(\fR\x05dstIp\x12\x1a\n" +
@@ -4606,8 +4598,7 @@ const file_v1_packetyeeter_proto_rawDesc = "" +
 	"\apackets\x18\t \x01(\x04R\apackets\x12)\n" +
 	"\x10interval_seconds\x18\n" +
 	" \x01(\rR\x0fintervalSeconds\x12\x14\n" +
-	"\x05bytes\x18\v \x01(\x04R\x05bytes\x12\x17\n" +
-	"\atcp_syn\x18\r \x01(\bR\x06tcpSyn\"\xae\x01\n" +
+	"\x05bytes\x18\v \x01(\x04R\x05bytes\"\xae\x01\n" +
 	"\x10ScrubDestination\x12\x15\n" +
 	"\x06dst_ip\x18\x01 \x01(\fR\x05dstIp\x12\x18\n" +
 	"\apackets\x18\x02 \x01(\x04R\apackets\x12'\n" +

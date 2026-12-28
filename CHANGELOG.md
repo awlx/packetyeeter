@@ -13,6 +13,7 @@
   `-auto-tune-drop-pps` set the thresholds. `record` and `full` require
   `-scrub-client-names`. Scrub collectors now send packet, drop and SYN totals for
   up to 256 destinations every `-fingerprint-interval`; older analyzers ignore them.
+  The fingerprint maps take 3 instead of 2 MiB per CPU for the SYN counts.
   See [Automatic `TUNE` rules](docs/operations.md#automatic-tune-rules).
 - While the analyzer is not enforcing, `TUNE` rules still apply, but cannot make a
   collector challenge more SYNs than it does by itself.

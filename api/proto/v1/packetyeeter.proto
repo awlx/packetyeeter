@@ -644,7 +644,6 @@ message ScrubFingerprint {
   uint64 packets = 9;
   uint32 interval_seconds = 10;
   uint64 bytes = 11;
-  bool tcp_syn = 13;            // TCP SYNs without ACK; 12 is used by another pending change
 }
 
 // ScrubDestination is what a scrub collector saw for one destination over one

@@ -22,17 +22,11 @@ type FingerprintKey struct {
 	DstPort    uint16   // 0 when not TCP/UDP or a later fragment
 	Proto      uint8
 	SizeBucket uint8
-	TTLSyn     uint8 // bits 0-2: TTL / 32; bit 3: TCP SYN without ACK
+	TTLBucket  uint8 // TTL / 32
 	Dropped    uint8
 	Family     uint8 // 0 IPv4, 1 IPv6
 	Pad        uint8
 }
-
-// TTLBucket returns the TTL or hop limit divided by 32.
-func (k FingerprintKey) TTLBucket() uint8 { return k.TTLSyn & 7 }
-
-// Syn reports whether the packets are TCP SYNs without ACK.
-func (k FingerprintKey) Syn() bool { return k.TTLSyn&8 != 0 }
 
 // DstIP returns the destination as a 4- or 16-byte address.
 func (k FingerprintKey) DstIP() net.IP {
@@ -57,6 +51,14 @@ type Fingerprint struct {
 	Key     FingerprintKey
 	Packets uint64
 	Bytes   uint64
+	Syns    uint64 // TCP SYNs without ACK, included in Packets
+}
+
+// fpCounter mirrors struct fp_counter.
+type fpCounter struct {
+	Packets uint64
+	Bytes   uint64
+	Syns    uint64
 }
 
 // fpOverflow mirrors struct fp_overflow.
@@ -136,7 +138,7 @@ func (m ciliumDrainMap) iterate() entryIterator { return m.Map.Iterate() }
 
 func drainFingerprints(fm drainMap, cpus int) ([]Fingerprint, error) {
 	keys := make([]FingerprintKey, fingerprintBatch)
-	vals := make([]ScrubCounter, fingerprintBatch*cpus)
+	vals := make([]fpCounter, fingerprintBatch*cpus)
 	var out []Fingerprint
 	var cursor ebpf.MapBatchCursor
 	for first := true; ; first = false {
@@ -160,7 +162,7 @@ func drainFingerprints(fm drainMap, cpus int) ([]Fingerprint, error) {
 func drainFingerprintsIter(fm drainMap) ([]Fingerprint, error) {
 	var (
 		k      FingerprintKey
-		perCPU []ScrubCounter
+		perCPU []fpCounter
 		keys   []FingerprintKey
 		out    []Fingerprint
 	)
@@ -185,13 +187,14 @@ func drainFingerprintsIter(fm drainMap) ([]Fingerprint, error) {
 }
 
 // sumFingerprints folds per-CPU values (cpus consecutive values per key).
-func sumFingerprints(keys []FingerprintKey, perCPU []ScrubCounter, cpus int) []Fingerprint {
+func sumFingerprints(keys []FingerprintKey, perCPU []fpCounter, cpus int) []Fingerprint {
 	out := make([]Fingerprint, 0, len(keys))
 	for i, k := range keys {
 		fp := Fingerprint{Key: k}
 		for _, v := range perCPU[i*cpus : (i+1)*cpus] {
 			fp.Packets += v.Packets
 			fp.Bytes += v.Bytes
+			fp.Syns += v.Syns
 		}
 		if fp.Packets > 0 {
 			out = append(out, fp)

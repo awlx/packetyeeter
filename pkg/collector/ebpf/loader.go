@@ -162,7 +162,7 @@ func (l *Loader) Load() error {
 		}
 	}
 
-	// The fingerprint maps preallocate per-CPU values (2 MiB per CPU for
+	// The fingerprint maps preallocate per-CPU values (3 MiB per CPU for
 	// both); shrink them when nothing reads them.
 	if l.cfg.Mode != ModeScrub || !l.cfg.Fingerprints {
 		for _, name := range []string{"fingerprints_a", "fingerprints_b"} {

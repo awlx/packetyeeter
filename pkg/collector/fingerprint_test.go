@@ -204,7 +204,7 @@ func TestFingerprintSignal(t *testing.T) {
 	fp := fpFor("192.0.2.1", 5410, 7)
 	fp.Key.Proto = 17
 	fp.Key.SizeBucket = 2
-	fp.Key.TTLSyn = 2 | 8
+	fp.Key.TTLBucket = 2
 	fp.Key.Dropped = 1
 	copy(fp.Key.SrcNet[:], net.ParseIP("198.51.100.0").To4())
 	now := time.Unix(1700000000, 0)
@@ -218,7 +218,7 @@ func TestFingerprintSignal(t *testing.T) {
 	}
 	f := sig.Fingerprint
 	if f.CollectorId != "scrub-1" || f.Protocol != 17 || f.DstPort != 5410 || f.SizeBucket != 2 || f.TtlBucket != 2 ||
-		!f.Dropped || !f.TcpSyn || f.Packets != 7 || f.Bytes != 700 || f.IntervalSeconds != 10 {
+		!f.Dropped || f.Packets != 7 || f.Bytes != 700 || f.IntervalSeconds != 10 {
 		t.Errorf("fingerprint = %+v", f)
 	}
 	if !net.IP(f.DstIp).Equal(net.ParseIP("192.0.2.1")) || len(f.DstIp) != 4 {
@@ -235,14 +235,14 @@ func TestFingerprintSignal(t *testing.T) {
 func TestDestinationTotals(t *testing.T) {
 	fps := []ebpf.Fingerprint{fpFor("192.0.2.1", 1, 10), fpFor("192.0.2.1", 2, 20), fpFor("192.0.2.1", 3, 30), fpFor("2001:db8::1", 4, 100)}
 	fps[1].Key.Dropped = 1
-	fps[1].Key.TTLSyn = 2 | 8
-	fps[2].Key.TTLSyn = 8
+	fps[1].Syns = 20
+	fps[2].Syns = 25 // shares its bucket with other packets
 
 	got := destinationTotals(fps, 0, 1400*time.Millisecond, 10)
 	if len(got) != 2 || !net.IP(got[0].DstIp).Equal(net.ParseIP("2001:db8::1")) || got[0].Packets != 100 || got[0].SynPackets != 0 {
 		t.Fatalf("totals = %v, want the IPv6 destination first", got)
 	}
-	if d := got[1]; d.Packets != 60 || d.DroppedPackets != 20 || d.SynPackets != 50 || d.IntervalMs != 1400 || len(d.DstIp) != 4 {
+	if d := got[1]; d.Packets != 60 || d.DroppedPackets != 20 || d.SynPackets != 45 || d.IntervalMs != 1400 || len(d.DstIp) != 4 {
 		t.Errorf("totals = %v", d)
 	}
 	if got := destinationTotals(fps, 0, time.Second, 1); len(got) != 1 {
@@ -255,7 +255,7 @@ func TestDestinationTotalsSplitsOverflow(t *testing.T) {
 	var fps []ebpf.Fingerprint
 	for i := range 995 {
 		fp := fpFor("192.0.2.1", uint16(i), 1)
-		fp.Key.TTLSyn = 8
+		fp.Syns = 1
 		fps = append(fps, fp)
 	}
 	for i := range 5 {

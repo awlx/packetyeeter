@@ -1277,8 +1277,8 @@ traffic (forwarded, handed to the kernel, or dropped by a rule or per-source
 check) is counted in XDP into a bucket keyed by destination address,
 protocol, destination port (0 when not TCP/UDP or a later fragment), IP total
 length bucket (0: <128, 1: <256, 2: <512, 3: <1024, 4: larger), TTL or hop
-limit bucket (TTL / 32), source /24 (IPv4) or /48 (IPv6), whether it is a TCP SYN
-without ACK, and whether it was dropped. Traffic to the node's own, multicast and link-local addresses, and
+limit bucket (TTL / 32), source /24 (IPv4) or /48 (IPv6), and whether it was
+dropped. Traffic to the node's own, multicast and link-local addresses, and
 frames that cannot be parsed, are not counted. `dropped` is the filtering
 verdict: in `-dry-run` nothing is dropped, and slow-path packets over
 `-scrub-slow-path-pps` count as not dropped. Bytes are IP total lengths.
@@ -1298,7 +1298,7 @@ apply in scrub mode.
 
 Cost: one hash lookup per packet (an insert for a new bucket), less with
 [sampling](#sampling). The two maps
-hold 65,536 buckets each and preallocate their per-CPU counters, about 2 MiB
+hold 65,536 buckets each and preallocate their per-CPU counters, about 3 MiB
 per CPU in total (nothing with `-fingerprint-interval 0`).
 
 Limitation: with spoofed sources, every random source /24 is a new bucket, so

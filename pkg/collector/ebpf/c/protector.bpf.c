@@ -2408,25 +2408,32 @@ struct fp_key {
     __u16 dport;
     __u8  proto;
     __u8  size_bucket;
-    __u8  ttl_bucket : 3;
-    __u8  syn        : 1;   // TCP SYN without ACK
+    __u8  ttl_bucket;
     __u8  dropped;
     __u8  family;
     __u8  pad;
+};
+
+// syns are the TCP SYNs without ACK among the packets. Not part of the key, so
+// that they do not take buckets of their own.
+struct fp_counter {
+    __u64 packets;
+    __u64 bytes;
+    __u64 syns;
 };
 
 struct {
     __uint(type, BPF_MAP_TYPE_PERCPU_HASH);
     __uint(max_entries, FP_MAP_SIZE);
     __type(key, struct fp_key);
-    __type(value, struct scrub_counter);
+    __type(value, struct fp_counter);
 } fingerprints_a SEC(".maps");
 
 struct {
     __uint(type, BPF_MAP_TYPE_PERCPU_HASH);
     __uint(max_entries, FP_MAP_SIZE);
     __type(key, struct fp_key);
-    __type(value, struct scrub_counter);
+    __type(value, struct fp_counter);
 } fingerprints_b SEC(".maps");
 
 struct fp_overflow {
@@ -2443,11 +2450,12 @@ struct {
 } fingerprint_overflow SEC(".maps");
 
 // packets and len are already scaled up by the sampling rate.
-static __always_inline void fp_bump(void *map, struct fp_key *k, __u64 len, __u32 gen, __u32 packets) {
-    struct scrub_counter *c = bpf_map_lookup_elem(map, k);
+static __always_inline void fp_bump(void *map, struct fp_key *k, __u64 len, __u32 gen, __u32 packets, __u32 syns) {
+    struct fp_counter *c = bpf_map_lookup_elem(map, k);
     if (c) {
         c->packets += packets;
         c->bytes += len;
+        c->syns += syns;
         return;
     }
     __u32 zero = 0;
@@ -2459,7 +2467,7 @@ static __always_inline void fp_bump(void *map, struct fp_key *k, __u64 len, __u3
         o->packets += packets;
         return;
     }
-    struct scrub_counter init = { .packets = packets, .bytes = len };
+    struct fp_counter init = { .packets = packets, .bytes = len, .syns = syns };
     long err = bpf_map_update_elem(map, k, &init, BPF_NOEXIST);
     if (err == 0)
         return;
@@ -2470,6 +2478,7 @@ static __always_inline void fp_bump(void *map, struct fp_key *k, __u64 len, __u3
         if (c) {
             c->packets += packets;
             c->bytes += len;
+            c->syns += syns;
         }
         return;
     }
@@ -2522,12 +2531,12 @@ __attribute__((noinline)) int scrub_fingerprint(struct rule_pkt *p, __u32 droppe
     k.size_bucket = len < 128 ? 0 : len < 256 ? 1 : len < 512 ? 2 : len < 1024 ? 3 : 4;
     k.ttl_bucket = p->ttl_bucket;
     k.dropped = dropped != 0;
-    k.syn = p->proto == IPPROTO_TCP && (p->tcp_flags & 0x12) == 0x02;
+    __u32 syns = p->proto == IPPROTO_TCP && (p->tcp_flags & 0x12) == 0x02 ? packets : 0;
 
     if (gen & 1)
-        fp_bump(&fingerprints_a, &k, len * packets, gen, packets);
+        fp_bump(&fingerprints_a, &k, len * packets, gen, packets, syns);
     else
-        fp_bump(&fingerprints_b, &k, len * packets, gen, packets);
+        fp_bump(&fingerprints_b, &k, len * packets, gen, packets, syns);
     return 0;
 }
 

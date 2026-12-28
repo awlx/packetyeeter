@@ -145,7 +145,7 @@ func TestScrubFingerprintKeys(t *testing.T) {
 			k.DstPort = p.dport
 		}
 		k.SizeBucket = ebpf.FingerprintSizeBucket(p.ipLen())
-		k.TTLSyn = ebpf.FingerprintTTLBucket(p.ttl)
+		k.TTLBucket = ebpf.FingerprintTTLBucket(p.ttl)
 		if c.dropped {
 			k.Dropped = 1
 		}
@@ -200,12 +200,12 @@ func TestScrubFingerprintSyn(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(fps) != 4 {
-		t.Fatalf("%d buckets, want SYN and other for each family: %+v", len(fps), fps)
+	if len(fps) != 2 {
+		t.Fatalf("%d buckets, want one per family: %+v", len(fps), fps)
 	}
 	for _, fp := range fps {
-		if fp.Packets != 2 || fp.Key.TTLBucket() != 7 {
-			t.Errorf("bucket %+v: %d packets, TTL bucket %d; want 2 and 7", fp.Key, fp.Packets, fp.Key.TTLBucket())
+		if fp.Packets != 4 || fp.Syns != 2 {
+			t.Errorf("bucket %+v: %d packets, %d SYNs; want 4 and 2", fp.Key, fp.Packets, fp.Syns)
 		}
 	}
 	for _, d := range destinationTotals(fps, 0, time.Second, 10) {
