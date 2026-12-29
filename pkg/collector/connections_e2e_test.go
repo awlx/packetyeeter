@@ -297,3 +297,85 @@ func TestScrubConnectionsRSTNeedsChallenge(t *testing.T) {
 		})
 	}
 }
+
+// Only a RST that the cookie check really gets may pass the rule unjudged.
+func TestScrubConnectionsRSTSkipsCookieCheck(t *testing.T) {
+	for _, f := range connFamilies {
+		t.Run(f.name, func(t *testing.T) {
+			m, prog := loadConnScrub(t, true, f.prefix, dropUnest)
+			if err := m.SetSynCookies(ebpf.SynCookieConfig{Mode: ebpf.SynCookiesOn, TTL: time.Minute}); err != nil {
+				t.Fatal(err)
+			}
+			challenge := func(sport uint16) tcpSeg {
+				t.Helper()
+				syn := tcpSeg{src: f.src, dst: f.dst, sport: sport, dport: 443, flags: tcpSYN, seq: 42, options: synOptions}
+				_, ack, _ := runTX(t, prog, syn)
+				return tcpSeg{src: f.src, dst: f.dst, sport: sport, dport: 443, flags: tcpRST, seq: ack + 1}
+			}
+			wantDrop := func(what string, frame []byte) {
+				t.Helper()
+				if v, _ := run(t, prog, frame); v != xdpDrop {
+					t.Errorf("%s: verdict %d, want drop", what, v)
+				}
+			}
+
+			s := challenge(6200)
+			for _, flags := range []uint8{tcpSYN | tcpRST, tcpSYN | tcpRST | tcpACK} {
+				s.flags = flags
+				wantDrop("SYN+RST", s.frame())
+			}
+
+			s = challenge(6201)
+			if f.src.Is4() {
+				s.ipOptions = []byte{1, 1, 1, 0}
+			} else {
+				s.destOpts = true
+			}
+			wantDrop("RST with extra headers", s.frame())
+			if f.src.Is4() {
+				frag := challenge(6202).frame()
+				frag[14+6] = 0x20 // more fragments
+				wantDrop("first fragment", frag)
+			}
+			if st := scEvents(t, m, f.idx == 1); st["invalid"] != 0 || st["valid"] != 0 {
+				t.Errorf("events %v, want no cookie checked", st)
+			}
+
+			// Nothing is challenged in monitor mode, so this counts as a drop.
+			s = challenge(6203)
+			if err := m.SetMonitorMode(true); err != nil {
+				t.Fatal(err)
+			}
+			before, err := m.ReadConnectionStats()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if v, _ := run(t, prog, s.frame()); v == xdpDrop {
+				t.Error("dropped in monitor mode")
+			}
+			after, err := m.ReadConnectionStats()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := after[f.idx][2] - before[f.idx][2]; got != 1 {
+				t.Errorf("monitor mode: %d unestablished packets counted, want 1", got)
+			}
+			if err := m.SetMonitorMode(false); err != nil {
+				t.Fatal(err)
+			}
+
+			// A PASS rule after this one skips the cookie check.
+			s = challenge(6204)
+			e := newRuleEngine(m)
+			e.conns = true
+			exp := timestamppb.New(time.Now().Add(time.Hour))
+			if _, err := e.Apply(&apiv1.RuleSetDelta{Upsert: []*apiv1.Rule{
+				{Id: "acks", Priority: 1, DstPrefix: f.prefix, Protocols: []uint32{6}, Action: dropUnest, ExpiresAt: exp},
+				{Id: "pass", Priority: 2, DstPrefix: f.prefix, Protocols: []uint32{6}, Action: apiv1.RuleAction_RULE_ACTION_PASS, ExpiresAt: exp},
+			}}, time.Now()); err != nil {
+				t.Fatal(err)
+			}
+			wantDrop("RST before a PASS rule", s.frame())
+		})
+	}
+}

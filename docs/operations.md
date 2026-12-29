@@ -947,8 +947,10 @@ cookie. So while the destination is being challenged, a RST from a source that
 is not verified yet goes on to the cookie check if a SYN with the same
 addresses and ports came in the last 64 s. As without these rules, the check
 drops a RST with a valid cookie and forwards one with a wrong cookie, counted
-as `event="invalid"` in `packetyeeter_scrub_syncookie_total`. When no challenge
-is active, there is no such exception.
+as `event="invalid"` in `packetyeeter_scrub_syncookie_total`. There is no such
+exception for a RST that the check does not judge: while no challenge is
+active, with SYN set as well, in a fragment, behind IPv4 options or IPv6
+extension headers, before a later `PASS` rule, or with `-dry-run`.
 
 Memory is allocated at start: an LRU map of `N` known connections per address
 family, and one table of single packets. With 262,144 that is about 82 MiB

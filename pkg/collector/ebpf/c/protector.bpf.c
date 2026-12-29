@@ -1905,6 +1905,7 @@ volatile const __u64 scrub_seen_seed = 0;
 #define CONN_UNKNOWN       0
 #define CONN_ESTABLISHED   1 // or a SYN, which is never judged
 #define CONN_UNESTABLISHED 2
+#define CONN_COOKIE_RST    3 // only the SYN cookie check can tell
 
 #define CONN_EV_KNOWN         0
 #define CONN_EV_ADMITTED      1
@@ -2029,7 +2030,8 @@ static __always_inline int conn_lookup(struct rule_pkt *p, __u64 now, int admit)
 // defined with the SYN cookies below.
 static __always_inline int sc_awaits_rst(struct rule_pkt *p, __u64 now);
 
-// Returns CONN_ESTABLISHED or CONN_UNESTABLISHED, and remembers the packet.
+// Returns CONN_ESTABLISHED, CONN_UNESTABLISHED or CONN_COOKIE_RST, and
+// remembers the packet.
 // Call once per packet: a second call would take the packet for its own
 // retransmission. Global so the verifier checks it once.
 __attribute__((noinline)) int scrub_conn_state(struct rule_pkt *p) {
@@ -2079,8 +2081,8 @@ __attribute__((noinline)) int scrub_conn_state(struct rule_pkt *p) {
         // A RST after a SYN can answer an out-of-sequence SYN cookie. Its
         // numbers are the cookie's, so they are not compared here: the cookie
         // check judges it. Without a challenge it is like any other RST.
-        if ((flags & CONN_RST) && (seen & SEEN_SYN) && sc_awaits_rst(p, now))
-            return CONN_ESTABLISHED;
+        if ((seen & SEEN_SYN) && sc_awaits_rst(p, now))
+            return CONN_COOKIE_RST;
         if (!(flags & CONN_RST) && seen_near(p->seq >> 20, (__u32)(seen >> 40)) &&
             ((seen & SEEN_SYN) || seen_near(p->ack_seq >> 20, (__u32)(seen >> 28)))) {
             conn_lookup(p, now, 1);
@@ -2312,13 +2314,24 @@ static __always_inline int scrub_drop(struct xdp_md *ctx, struct rule_pkt *p, __
 #define RULE_VERDICT_DROP 1
 #define RULE_VERDICT_PASS 2 // skip the per-source checks
 
-static __always_inline int scrub_eval_rules(struct xdp_md *ctx, struct rule_pkt *p, __u64 now, int is_monitor) {
+// simple: as for scrub_syncookie.
+static __always_inline int scrub_eval_rules(struct xdp_md *ctx, struct rule_pkt *p, __u64 now, int simple,
+                                            int is_monitor) {
     int m = scrub_match_rules(p);
     // Not called from scrub_match_rules: one call level more would exceed the
     // stack that nested BPF calls share.
     if (m > 0 && p->conn == CONN_UNKNOWN && (m & (RULE_ACTIONS - 1)) >= RULE_ACTION_DROP_UNESTABLISHED) {
-        p->conn = scrub_conn_state(p) == CONN_UNESTABLISHED ? CONN_UNESTABLISHED : CONN_ESTABLISHED;
+        int conn = scrub_conn_state(p);
+        p->conn = conn == CONN_UNESTABLISHED ? CONN_UNESTABLISHED : CONN_ESTABLISHED;
         m = scrub_match_rules(p);
+        // Left to the cookie check, so it must get there: scrub_syncookie does
+        // not check these packets, and a PASS rule skips it.
+        if (conn == CONN_COOKIE_RST &&
+            (!simple || is_monitor || (m > 0 && (m & (RULE_ACTIONS - 1)) == RULE_ACTION_PASS))) {
+            conn_count(p->v6 ? 1 : 0, CONN_EV_UNESTABLISHED);
+            p->conn = CONN_UNESTABLISHED;
+            m = scrub_match_rules(p);
+        }
     } else if (p->learn) {
         scrub_conn_state(p);
     }
@@ -2531,9 +2544,14 @@ static __always_inline int sc_verified(struct rule_pkt *p, __u64 now) {
     return t && now - *t < (__u64)sc_cfg(CONFIG_KEY_SC_TTL) * SC_SEC_NS;
 }
 
+// The flags of an answer to an OOS challenge.
+static __always_inline int sc_rst_answer(__u8 flags) {
+    return (flags & (SC_TCP_SYN | SC_TCP_RST)) == SC_TCP_RST;
+}
+
 // A verified source has nothing left to answer: scrub_syncookie skips it.
 static __always_inline int sc_awaits_rst(struct rule_pkt *p, __u64 now) {
-    return scrub_syncookies && sc_cfg(CONFIG_KEY_SC_STYLE) == SC_STYLE_OOS &&
+    return scrub_syncookies && sc_rst_answer(p->tcp_flags) && sc_cfg(CONFIG_KEY_SC_STYLE) == SC_STYLE_OOS &&
            sc_active(p, 0, now) && !sc_verified(p, now);
 }
 
@@ -2706,7 +2724,7 @@ __attribute__((noinline)) int scrub_syncookie(struct xdp_md *ctx, struct rule_pk
     if (style == SC_STYLE_RESET)
         answer = (flags & (SC_TCP_SYN | SC_TCP_ACK | SC_TCP_RST | SC_TCP_FIN)) == SC_TCP_ACK;
     else
-        answer = (flags & (SC_TCP_SYN | SC_TCP_RST)) == SC_TCP_RST;
+        answer = sc_rst_answer(flags);
     if (!syn && !answer)
         return SC_CONTINUE;
 
@@ -2794,7 +2812,8 @@ static __always_inline int scrub_ipv4(struct xdp_md *ctx, struct ethhdr *eth, vo
     rule_pkt_v4(&rp, ip, data_end);
     rp.ttl = ip->ttl;
     if (!source_allowlisted_v4(saddr)) {
-        int rv = scrub_eval_rules(ctx, &rp, now, is_monitor);
+        int simple = ip->ihl == 5 && !rp.is_frag;
+        int rv = scrub_eval_rules(ctx, &rp, now, simple, is_monitor);
         if (rv == RULE_VERDICT_DROP)
             return scrub_drop(ctx, &rp, SCRUB_FAMILY_V4, 1);
         // CHECK_STOP (TCP header not locatable) forwards, as host mode passes
@@ -2806,7 +2825,7 @@ static __always_inline int scrub_ipv4(struct xdp_md *ctx, struct ethhdr *eth, vo
              check_l4_v4(ctx, ip, data_end, saddr, now, is_monitor) == CHECK_DROP))
             return scrub_drop(ctx, &rp, SCRUB_FAMILY_V4, 1);
         if (scrub_syncookies && rv != RULE_VERDICT_PASS && rp.has_tcp) {
-            int sc = scrub_syncookie(ctx, &rp, l3_off, ip->ihl == 5 && !rp.is_frag, is_monitor);
+            int sc = scrub_syncookie(ctx, &rp, l3_off, simple, is_monitor);
             if (sc == SC_DROP)
                 return scrub_drop(ctx, &rp, SCRUB_FAMILY_V4, 1);
             if (sc > 0)
@@ -2854,8 +2873,9 @@ static __always_inline int scrub_ipv6(struct xdp_md *ctx, struct ethhdr *eth, vo
     }
     if (!source_allowlisted_v6(&saddr)) {
         int rv = RULE_VERDICT_NONE;
+        int simple = l4_proto == IPPROTO_TCP && l4_hdr == (void *)(ip6 + 1);
         if (l4_ok)
-            rv = scrub_eval_rules(ctx, &rp, now, is_monitor);
+            rv = scrub_eval_rules(ctx, &rp, now, simple, is_monitor);
         if (rv == RULE_VERDICT_DROP)
             return scrub_drop(ctx, &rp, SCRUB_FAMILY_V6, 1);
         if (rv != RULE_VERDICT_PASS) {
@@ -2870,7 +2890,6 @@ static __always_inline int scrub_ipv6(struct xdp_md *ctx, struct ethhdr *eth, vo
                 return scrub_drop(ctx, &rp, SCRUB_FAMILY_V6, 1);
         }
         if (scrub_syncookies && rv != RULE_VERDICT_PASS && rp.has_tcp) {
-            int simple = l4_proto == IPPROTO_TCP && l4_hdr == (void *)(ip6 + 1);
             int sc = scrub_syncookie(ctx, &rp, l3_off, simple, is_monitor);
             if (sc == SC_DROP)
                 return scrub_drop(ctx, &rp, SCRUB_FAMILY_V6, 1);
