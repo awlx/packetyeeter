@@ -25,12 +25,18 @@ const (
 	RuleActionDrop      = 1
 	RuleActionRateLimit = 2
 	RuleActionPass      = 3
+	// TCP packets of no connection the node knows; needs Connections.
+	RuleActionDropUnestablished  = 4
+	RuleActionCountUnestablished = 5
 )
 
 var RuleActionNames = map[uint8]string{
 	RuleActionDrop:      "drop",
 	RuleActionRateLimit: "rate_limit",
 	RuleActionPass:      "pass",
+
+	RuleActionDropUnestablished:  "drop_unestablished",
+	RuleActionCountUnestablished: "count_unestablished",
 }
 
 const (
@@ -77,7 +83,8 @@ type ScrubRule struct {
 // ruleList mirrors struct rule_list.
 type ruleList struct {
 	Count   uint32
-	HasPass uint32
+	HasPass uint16
+	Conns   uint16 // 1: one of the rules is an UNESTABLISHED one
 	Slots   [RulesPerDst]uint16
 	Summary [RulesPerDst]ruleSummary
 }
@@ -92,7 +99,7 @@ type ruleSummary struct {
 	Proto                uint8
 	ProtoAny             uint8
 	Pass                 uint8 // userspace only; padding in C
-	Pad                  uint8
+	Conns                uint8 // userspace only; an UNESTABLISHED rule
 }
 
 func summarizeRule(r *ScrubRule) ruleSummary {
@@ -113,6 +120,9 @@ func summarizeRule(r *ScrubRule) ruleSummary {
 	}
 	if r.Action == RuleActionPass {
 		s.Pass = 1
+	}
+	if r.Action == RuleActionDropUnestablished || r.Action == RuleActionCountUnestablished {
+		s.Conns = 1
 	}
 	return s
 }
@@ -193,6 +203,9 @@ func (m *Maps) SwapRuleTrie(v6 bool, entries map[netip.Prefix][]uint16) error {
 			list.Summary[i] = m.ruleSummaries[slot]
 			if list.Summary[i].Pass != 0 {
 				list.HasPass = 1
+			}
+			if list.Summary[i].Conns != 0 {
+				list.Conns = 1
 			}
 		}
 		if err := trie.Put(lpmKey(prefix), list); err != nil {

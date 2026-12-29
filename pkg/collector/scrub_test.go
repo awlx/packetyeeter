@@ -65,7 +65,10 @@ func TestValidateModeConfig(t *testing.T) {
 			c.SynCookieTTL = time.Second
 			c.SynCookieMaxPPS = 100
 		}, true, 4},
-		"syn cookies on": {func(c *Config) { c.SynCookies = ebpf.SynCookiesOn; c.SynCookieTTL = time.Minute }, true, 0},
+		"host with connections": {func(c *Config) { host(c); c.ScrubConnections = 262144 }, false, 0},
+		"connections":           {func(c *Config) { c.ScrubConnections = 262144 }, true, 0},
+		"too few connections":   {func(c *Config) { c.ScrubConnections = 10 }, false, 0},
+		"syn cookies on":        {func(c *Config) { c.SynCookies = ebpf.SynCookiesOn; c.SynCookieTTL = time.Minute }, true, 0},
 		"syn cookies auto": {func(c *Config) {
 			c.SynCookies = ebpf.SynCookiesAuto
 			c.SynCookieSynPPS = 1
