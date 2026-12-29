@@ -9,6 +9,7 @@ package collector
 
 import (
 	"encoding/binary"
+	"fmt"
 	"math"
 	"net"
 	"os"
@@ -428,16 +429,175 @@ func TestScrubFingerprintSample(t *testing.T) {
 	}
 }
 
-// A sampled SYN and the ACK that completes its handshake must be picked alike.
-// SYNs are only tracked when forwarded, so this needs the ports and routes
-// that scripts/scrub_regress.sh sets up.
-func TestScrubHandshakeSample(t *testing.T) {
+// Dropped packets have a sampling rate of their own and stay comparable with
+// forwarded ones, which are all counted.
+func TestScrubFingerprintDropSample(t *testing.T) {
+	const sample, packets = 16, 60000
+	src4, dst4 := net.IPv4(198, 51, 100, 30), net.IPv4(198, 51, 100, 10)
+	src6, dst6 := net.ParseIP("2001:db8::30"), net.ParseIP("2001:db8::10")
+	for name, tc := range map[string]struct {
+		src net.IP
+		pkt []byte
+	}{"v4": {src4, vIPv4(17, src4, dst4, vUDP())}, "v6": {src6, vIPv6(17, src6, dst6, vUDP())}} {
+		t.Run(name, func(t *testing.T) {
+			p, m := loadScrub(t, pyebpf.LoaderConfig{Fingerprints: true, FingerprintDropSample: sample})
+			if err := m.ConfigMap.Put(uint32(2), uint32(math.MaxUint32)); err != nil {
+				t.Fatal(err)
+			}
+			if err := m.SetFingerprintGeneration(1); err != nil {
+				t.Fatal(err)
+			}
+			runEach(t, p, tc.pkt, 1000)
+			if err := m.BlockIP(tc.src, "test", logrus.Fields{}); err != nil {
+				t.Fatal(err)
+			}
+			runEach(t, p, tc.pkt, packets)
+			fps, err := m.DrainFingerprints(1)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got := map[uint8]uint64{}
+			for _, fp := range fps {
+				got[fp.Key.Dropped] += fp.Packets
+			}
+			if got[0] != 1000 {
+				t.Errorf("counted %d forwarded packets, sent 1000", got[0])
+			}
+			if n := float64(got[1]); math.Abs(n/packets-1) > 0.1 {
+				t.Errorf("estimated %v dropped packets, sent %d", n, packets)
+			}
+		})
+	}
+}
+
+// Single addresses and prefixes sit in different tables. Whichever of them the
+// rules use, before and after swaps between them, the most specific destination
+// must win and nothing may be left over from an earlier rule set.
+func TestScrubRuleTables(t *testing.T) {
+	const drop, pass = apiv1.RuleAction_RULE_ACTION_DROP, apiv1.RuleAction_RULE_ACTION_PASS
+	type rule struct {
+		dst    string
+		action apiv1.RuleAction
+	}
+	for _, fam := range []struct {
+		name              string
+		src               net.IP
+		host, near, far   net.IP // near is in the wide prefix, far is not
+		single, wide      string
+		packet            func(src, dst net.IP) []byte
+		noHosts, noPrefix uint32
+	}{
+		{"v4", net.IPv4(11, 0, 0, 5), net.IPv4(198, 51, 100, 10), net.IPv4(198, 51, 100, 11), net.IPv4(203, 0, 113, 1), "198.51.100.10/32", "198.51.100.0/24",
+			func(src, dst net.IP) []byte { return vIPv4(17, src, dst, vUDP()) }, 1 << 0, 1 << 2},
+		{"v6", net.ParseIP("2001:db8:1::5"), net.ParseIP("2001:db8::10"), net.ParseIP("2001:db8::11"), net.ParseIP("2001:db8:9::1"), "2001:db8::10/128", "2001:db8::/64",
+			func(src, dst net.IP) []byte { return vIPv6(17, src, dst, vUDP()) }, 1 << 1, 1 << 3},
+	} {
+		t.Run(fam.name, func(t *testing.T) {
+			p, m := loadScrub(t, pyebpf.LoaderConfig{})
+			e := newRuleEngine(m)
+			for round, tc := range []struct {
+				rules      []rule
+				host, near bool // dropped
+				flags      uint32
+			}{
+				{[]rule{{fam.single, drop}}, true, false, fam.noPrefix},
+				{[]rule{{fam.wide, drop}}, true, true, fam.noHosts},
+				{[]rule{{fam.single, pass}, {fam.wide, drop}}, false, true, 0},
+				{[]rule{{fam.wide, drop}}, true, true, fam.noHosts},
+				{[]rule{{fam.single, drop}}, true, false, fam.noPrefix},
+				{nil, false, false, fam.noHosts | fam.noPrefix},
+				{[]rule{{fam.single, drop}, {fam.wide, drop}}, true, true, 0},
+				{nil, false, false, fam.noHosts | fam.noPrefix},
+			} {
+				var rules []*apiv1.Rule
+				for i, r := range tc.rules {
+					rules = append(rules, &apiv1.Rule{Id: string(rune('a' + i)), Priority: uint32(i), DstPrefix: r.dst, Action: r.action, ExpiresAt: timestamppb.New(time.Now().Add(time.Hour))})
+				}
+				if _, err := e.Apply(&apiv1.RuleSetDelta{Replace: true, Upsert: rules}, time.Now()); err != nil {
+					t.Fatal(err)
+				}
+				for _, dst := range []struct {
+					ip      net.IP
+					dropped bool
+				}{{fam.host, tc.host}, {fam.near, tc.near}, {fam.far, false}} {
+					if v := runProg(t, p, fam.packet(fam.src, dst.ip), 1); (v == xdpDrop) != dst.dropped {
+						t.Errorf("round %d, %s: verdict %d, want dropped=%v", round, dst.ip, v, dst.dropped)
+					}
+				}
+				var flags uint32
+				if err := m.ConfigMap.Lookup(uint32(14), &flags); err != nil {
+					t.Fatal(err)
+				}
+				if got := flags & (fam.noHosts | fam.noPrefix); got != tc.flags {
+					t.Errorf("round %d: table flags %#x, want %#x", round, got, tc.flags)
+				}
+			}
+		})
+	}
+}
+
+// Packets that arrive while the rules are swapped must match the old set or the
+// new one: every set here drops them, each from another table.
+func TestScrubRuleSwapIsAtomic(t *testing.T) {
+	src, dst := net.IPv4(11, 0, 0, 5), net.IPv4(198, 51, 100, 10)
+	p, m := loadScrub(t, pyebpf.LoaderConfig{})
+	e := newRuleEngine(m)
+	apply := func(prefix string) {
+		t.Helper()
+		if _, err := e.Apply(&apiv1.RuleSetDelta{Replace: true, Upsert: []*apiv1.Rule{{Id: "r", DstPrefix: prefix, Action: apiv1.RuleAction_RULE_ACTION_DROP,
+			ExpiresAt: timestamppb.New(time.Now().Add(time.Hour))}}}, time.Now()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	apply("198.51.100.10/32")
+	before := ruleMatchTotal(t, m)
+	const swaps = 40
+	stop, sent := make(chan struct{}), make(chan int)
+	pkt := vIPv4(17, src, dst, vUDP())
+	go func() {
+		n, bad := 0, 0
+		for {
+			select {
+			case <-stop:
+				if bad > 0 {
+					t.Errorf("%d of %d packets passed during a swap", bad, n)
+				}
+				sent <- n
+				return
+			default:
+			}
+			v, err := p.Run(&ebpf.RunOptions{Data: pkt})
+			if err != nil {
+				t.Error(err)
+			}
+			n++
+			if v != xdpDrop {
+				bad++
+			}
+		}
+	}()
+	for i := range swaps {
+		apply([]string{"198.51.100.0/24", "198.51.100.10/32"}[i%2])
+	}
+	close(stop)
+	n := <-sent
+	if got := ruleMatchTotal(t, m) - before; got < uint64(n) {
+		t.Errorf("%d packets, %d rule matches", n, got)
+	}
+	t.Logf("%d packets during %d swaps", n, swaps)
+}
+
+// handshakeSender loads xdp_scrub on the ports of scripts/scrub_regress.sh:
+// SYNs are only tracked when forwarded. send sends one TCP packet from source
+// src and port sport.
+func handshakeSender(t *testing.T, cfg pyebpf.LoaderConfig) (m *pyebpf.Maps, send func(t *testing.T, v6 bool, src, sport int, flags byte)) {
+	t.Helper()
 	env := regressEnv{outside: os.Getenv("YEET_REGRESS_OUTSIDE"), inside: os.Getenv("YEET_REGRESS_INSIDE")}
 	if env.outside == "" {
 		t.Skip("needs forwarding; run scripts/scrub_regress.sh")
 	}
-	const sample, tuples = 16, 16000
-	l := pyebpf.NewLoader(pyebpf.LoaderConfig{Mode: pyebpf.ModeScrub, Interface: env.outside, InsideIface: env.inside, HandshakeSample: sample})
+	cfg.Mode, cfg.Interface, cfg.InsideIface = pyebpf.ModeScrub, env.outside, env.inside
+	l := pyebpf.NewLoader(cfg)
 	if err := l.Load(); err != nil {
 		t.Fatalf("load: %v", err)
 	}
@@ -445,15 +605,15 @@ func TestScrubHandshakeSample(t *testing.T) {
 	if err := l.Attach(); err != nil {
 		t.Fatalf("attach: %v", err)
 	}
-	m, p := l.GetMaps(), l.Program("xdp_scrub")
-	send := func(t *testing.T, v6 bool, i int, flags byte) {
+	p := l.Program("xdp_scrub")
+	return l.GetMaps(), func(t *testing.T, v6 bool, src, sport int, flags byte) {
 		t.Helper()
-		l4 := vTCP(uint16(1024+i%50000), flags)
-		pkt := vIPv4(6, net.IPv4(11, 0, byte(i>>8), byte(i)), net.IPv4(198, 18, 0, 10), l4)
+		l4 := vTCP(uint16(sport), flags)
+		pkt := vIPv4(6, net.IPv4(11, 0, byte(src>>8), byte(src)), net.IPv4(198, 18, 0, 10), l4)
 		if v6 {
-			src := net.ParseIP("2001:db8:1::")
-			binary.BigEndian.PutUint16(src[14:], uint16(i))
-			pkt = vIPv6(6, src, net.ParseIP("2001:db8:18::10"), l4)
+			ip := net.ParseIP("2001:db8:1::")
+			binary.BigEndian.PutUint16(ip[14:], uint16(src))
+			pkt = vIPv6(6, ip, net.ParseIP("2001:db8:18::10"), l4)
 		}
 		const xdpRedirect = 4
 		v, err := p.Run(&ebpf.RunOptions{Data: pkt, DataOut: make([]byte, len(pkt)+256), Context: env.ctx(t, len(pkt))})
@@ -461,9 +621,12 @@ func TestScrubHandshakeSample(t *testing.T) {
 			t.Fatal(err)
 		}
 		if v != xdpRedirect {
-			t.Fatalf("packet %d: verdict %d, want XDP_REDIRECT", i, v)
+			t.Fatalf("source %d port %d: verdict %d, want XDP_REDIRECT", src, sport, v)
 		}
 	}
+}
+
+func eachHandshakeFamily(t *testing.T, m *pyebpf.Maps, run func(t *testing.T, v6 bool, m *ebpf.Map)) {
 	for _, tc := range []struct {
 		name string
 		v6   bool
@@ -473,19 +636,85 @@ func TestScrubHandshakeSample(t *testing.T) {
 			if _, err := os.Stat("/proc/sys/net/ipv6"); tc.v6 && err != nil {
 				t.Skip("kernel without IPv6")
 			}
-			for i := range tuples {
-				send(t, tc.v6, i, tcpSYN)
-			}
-			// 1000 expected, standard deviation about 31.
-			if n := mapLen(t, tc.m); n < 800 || n > 1200 {
-				t.Errorf("%d of %d handshakes tracked, want about %d", n, tuples, tuples/sample)
-			}
-			for i := range tuples {
-				send(t, tc.v6, i, tcpACK)
-			}
-			if n := mapLen(t, tc.m); n != 0 {
-				t.Errorf("%d handshakes still pending after every ACK", n)
-			}
+			run(t, tc.v6, tc.m)
+		})
+	}
+}
+
+// A sampled SYN and the ACK that completes its handshake must be picked alike.
+func TestScrubHandshakeSample(t *testing.T) {
+	const sample, tuples = 16, 16000
+	m, send := handshakeSender(t, pyebpf.LoaderConfig{HandshakeSample: sample})
+	eachHandshakeFamily(t, m, func(t *testing.T, v6 bool, hs *ebpf.Map) {
+		for i := range tuples {
+			send(t, v6, i, 1024+i, tcpSYN)
+		}
+		// 1000 expected, standard deviation about 31.
+		if n := mapLen(t, hs); n < 800 || n > 1200 {
+			t.Errorf("%d of %d handshakes tracked, want about %d", n, tuples, tuples/sample)
+		}
+		for i := range tuples {
+			send(t, v6, i, 1024+i, tcpACK)
+		}
+		if n := mapLen(t, hs); n != 0 {
+			t.Errorf("%d handshakes still pending after every ACK", n)
+		}
+	})
+}
+
+// Quiet sources mostly stay out of the handshake map, a source over the gate is
+// tracked at once and on into the next second, and every tracked handshake ends
+// with its ACK, also when that comes late.
+func TestScrubHandshakeGate(t *testing.T) {
+	const minSYNs = 8
+	for _, sample := range []uint32{1, 4} {
+		t.Run(fmt.Sprintf("sample%d", sample), func(t *testing.T) {
+			m, send := handshakeSender(t, pyebpf.LoaderConfig{HandshakeMinSYNs: minSYNs, HandshakeSample: sample, HandshakeMaxAge: 3 * time.Second})
+			eachHandshakeFamily(t, m, func(t *testing.T, v6 bool, hs *ebpf.Map) {
+				s := int(sample)
+				// One SYN each: one in 16 is tracked regardless.
+				const quiet = 16000
+				for i := range quiet {
+					send(t, v6, i, 2000, tcpSYN)
+				}
+				if n, want := mapLen(t, hs), quiet/16/s; n < want*3/4 || n > want*5/4 {
+					t.Errorf("sample %d: %d of %d quiet handshakes tracked, want about %d", sample, n, quiet, want)
+				}
+				for i := range quiet {
+					send(t, v6, i, 2000, tcpACK)
+				}
+				if n := mapLen(t, hs); n != 0 {
+					t.Errorf("sample %d: %d handshakes of quiet sources pending after every ACK", sample, n)
+				}
+
+				// A busy source, over three windows of the gate.
+				const busy, perWindow = 40000, 400
+				for w := range 3 {
+					freshGateWindow(t)
+					before := mapLen(t, hs)
+					for i := range perWindow {
+						send(t, v6, busy, 3000+w*perWindow+i, tcpSYN)
+					}
+					n := mapLen(t, hs) - before
+					switch {
+					case sample == 1 && w == 0 && (n < perWindow-minSYNs || n > perWindow):
+						t.Errorf("first second: %d of %d handshakes tracked, want at most %d missed", n, perWindow, minSYNs)
+					case sample == 1 && w > 0 && n != perWindow:
+						t.Errorf("second %d: %d of %d handshakes tracked, want all", w+1, n, perWindow)
+					case sample > 1 && (n < perWindow/s/2 || n > perWindow/s*2):
+						t.Errorf("sample %d, second %d: %d of %d handshakes tracked", sample, w+1, n, perWindow)
+					}
+				}
+				// The source is quiet again by now; its handshakes must still end.
+				freshGateWindow(t)
+				freshGateWindow(t)
+				for i := range 3 * perWindow {
+					send(t, v6, busy, 3000+i, tcpACK)
+				}
+				if n := mapLen(t, hs); n != 0 {
+					t.Errorf("sample %d: %d handshakes pending after late ACKs", sample, n)
+				}
+			})
 		})
 	}
 }

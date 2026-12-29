@@ -53,7 +53,7 @@ func (f *fakeRuleMaps) ResetRuleBucket(slot uint16) error {
 	return nil
 }
 
-func (f *fakeRuleMaps) SwapRuleTrie(v6 bool, entries map[netip.Prefix][]uint16) error {
+func (f *fakeRuleMaps) SwapRules(v6 bool, entries map[netip.Prefix][]uint16) error {
 	fam := 0
 	if v6 {
 		fam = 1

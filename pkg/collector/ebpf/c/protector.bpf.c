@@ -337,7 +337,7 @@ struct {
 //   13 = scrub mode: tables known to be empty (see SCRUB_EMPTY_*)
 struct {
     __uint(type, BPF_MAP_TYPE_ARRAY);
-    __uint(max_entries, 14);
+    __uint(max_entries, 15);
     __type(key, __u32);
     __type(value, __u32);
 } config_map SEC(".maps");
@@ -471,14 +471,20 @@ static __always_inline int rate_gate_tracked(struct rate_gate_slot *slot, __u64 
     return mark && ((rate_gate_mark(now) - mark) & 0x7FFF) <= 1;
 }
 
-static __always_inline int rate_gate_admits(struct rate_gate_slot *slot, __u32 limit) {
-    __u32 quiet = limit >> 3;
-    if (quiet > RATE_GATE_MAX)
-        quiet = RATE_GATE_MAX;
+// Counts the packet and returns 0 until quiet packets were counted in this
+// window. The count stops there, so it never runs into the mark.
+static __always_inline int rate_gate_over(struct rate_gate_slot *slot, __u32 quiet) {
     if ((slot->state & 0xFFFF) >= quiet)
         return 1;
     __sync_fetch_and_add(&slot->state, 1);
     return 0;
+}
+
+static __always_inline int rate_gate_admits(struct rate_gate_slot *slot, __u32 limit) {
+    __u32 quiet = limit >> 3;
+    if (quiet > RATE_GATE_MAX)
+        quiet = RATE_GATE_MAX;
+    return rate_gate_over(slot, quiet);
 }
 
 // Check rate limit. Returns 1 if limit exceeded (block), 0 if OK.
@@ -1475,11 +1481,31 @@ int xdp_filter(struct xdp_md *ctx) {
 #define SCRUB_EMPTY_RULES_V4      (1 << 6)
 #define SCRUB_EMPTY_RULES_V6      (1 << 7)
 
+// Where the live rules are. Each family has two sets of a host table and a
+// prefix trie; userspace fills the idle set and then writes this word, so a
+// packet, which reads it once, never sees a mix. Written by SwapRules in
+// pkg/collector/ebpf/rules.go only.
+#define CONFIG_KEY_SCRUB_RULES     14
+#define SCRUB_RULES_NO_HOSTS_V4    (1 << 0)
+#define SCRUB_RULES_NO_HOSTS_V6    (1 << 1)
+#define SCRUB_RULES_NO_PREFIXES_V4 (1 << 2)
+#define SCRUB_RULES_NO_PREFIXES_V6 (1 << 3)
+#define SCRUB_RULES_SET_SHIFT_V4   4
+#define SCRUB_RULES_SET_SHIFT_V6   5
+
 // Set by the loader: 2^n - 1 to sample one in 2^n, 0 (the default) for all.
 // Handshakes are picked by a seeded 4-tuple hash, so a SYN and its ACK agree
 // on every CPU and a sender cannot tell which of its tuples are tracked.
+// Fingerprints of dropped packets have a rate of their own.
 volatile const __u32 scrub_hs_sample_mask = 0;
 volatile const __u32 scrub_fp_sample_mask = 0;
+volatile const __u32 scrub_fp_drop_sample_mask = 0;
+
+// Set by the loader: up to how many (sampled) SYNs per rate_gate window a
+// source counts as quiet, 0 to treat none as quiet, and for how many windows
+// after its last busy one an ACK still looks for its handshake.
+volatile const __u32 scrub_hs_gate = 0;
+volatile const __u32 scrub_hs_gate_windows = 0;
 
 struct scrub_counter {
     __u64 packets;
@@ -1685,6 +1711,7 @@ static __always_inline int scrub_fib_slow_path(struct xdp_md *ctx, int rc, __u32
 
 struct scrub_hs {
     __u32 op;
+    __u32 gate;             // hash of the source, for its rate_gate slot; bit 0: SCRUB_HS_ALWAYS
     __u64 now;
     union {
         struct tcp_session_key v4;
@@ -1702,9 +1729,22 @@ static __always_inline __u32 scrub_hs_op(struct tcphdr *tcp) {
     return SCRUB_HS_NONE;
 }
 
-static __always_inline int scrub_hs_sampled(__u64 h, struct tcphdr *tcp) {
-    h = hash_mix(h, 1, ((__u32)tcp->source << 16) | tcp->dest);
-    return ((h >> 32) & scrub_hs_sample_mask) == 0;
+// One in SCRUB_HS_QUIET_SAMPLE handshakes is tracked however quiet its source
+// is, so that a flood from many sources sending little each still shows.
+#define SCRUB_HS_QUIET_SAMPLE 16
+#define SCRUB_HS_ALWAYS       1
+
+// Fills in what depends on the 4-tuple hash, of which addrs is the part for the
+// addresses. Returns 0 if sampling leaves the handshake out.
+static __always_inline int scrub_hs_select(struct scrub_hs *hs, __u64 addrs, __u64 source, struct tcphdr *tcp) {
+    __u32 h = hash_mix(addrs, 1, ((__u32)tcp->source << 16) | tcp->dest) >> 32;
+    if (h & scrub_hs_sample_mask)
+        return 0;
+    // scrub_hs_sample_mask takes at most the low 10 bits.
+    hs->gate = (__u32)(source >> 32) & ~SCRUB_HS_ALWAYS;
+    if (((h >> 10) & (SCRUB_HS_QUIET_SAMPLE - 1)) == 0)
+        hs->gate |= SCRUB_HS_ALWAYS;
+    return 1;
 }
 
 static __always_inline void scrub_hs_prepare_v4(struct scrub_hs *hs, struct iphdr *ip, void *data_end, __u64 now) {
@@ -1714,8 +1754,9 @@ static __always_inline void scrub_hs_prepare_v4(struct scrub_hs *hs, struct iphd
     struct tcphdr *tcp = ipv4_tcp_header(ip, data_end);
     if (!tcp)
         return;
-    if (scrub_hs_sample_mask &&
-        !scrub_hs_sampled(hash_mix(hash_mix(scrub_hash_keys[0], 2, ip->saddr), 3, ip->daddr), tcp))
+    if ((scrub_hs_sample_mask || scrub_hs_gate) &&
+        !scrub_hs_select(hs, hash_mix(hash_mix(scrub_hash_keys[0], 2, ip->saddr), 3, ip->daddr),
+                         hash_mix(hash_mix(scrub_hash_keys[0], 1, IPPROTO_TCP), 2, ip->saddr), tcp))
         return;
     hs->op = scrub_hs_op(tcp);
     hs->now = now;
@@ -1730,8 +1771,9 @@ static __always_inline void scrub_hs_prepare_v6(struct scrub_hs *hs, struct ipv6
     struct tcphdr *tcp = l4_hdr;
     if ((void *)(tcp + 1) > data_end)
         return;
-    if (scrub_hs_sample_mask &&
-        !scrub_hs_sampled(hash_v6(hash_v6(scrub_hash_keys[0], 2, &ip6->saddr), 6, &ip6->daddr), tcp))
+    if ((scrub_hs_sample_mask || scrub_hs_gate) &&
+        !scrub_hs_select(hs, hash_v6(hash_v6(scrub_hash_keys[0], 2, &ip6->saddr), 6, &ip6->daddr),
+                         hash_v6(hash_mix(scrub_hash_keys[0], 1, IPPROTO_TCP), 2, &ip6->saddr), tcp))
         return;
     hs->op = scrub_hs_op(tcp);
     hs->now = now;
@@ -1741,12 +1783,43 @@ static __always_inline void scrub_hs_prepare_v6(struct scrub_hs *hs, struct ipv6
     hs->key.v6.dport = tcp->dest;
 }
 
+// A SYN flood from random sources would insert into (and evict from) the
+// handshake map on every packet, for sources that each send one or two. SYNs
+// therefore pass the rate gate first; TCP hashes to other slots than the same
+// source's UDP or ICMP. A source over scrub_hs_gate in this window or the last
+// is busy, and one that keeps going is missed only for its first few SYNs.
+static __always_inline int scrub_hs_gate_open(struct scrub_hs *hs) {
+    struct rate_gate_slot *slot = rate_gate_slot(hs->gate, hs->now);
+    if (!slot)
+        return 1;
+    int busy = rate_gate_tracked(slot, hs->now);
+    if (!rate_gate_over(slot, scrub_hs_gate))
+        return busy || (hs->gate & SCRUB_HS_ALWAYS);
+    // Marked before the handshake is inserted, so its ACK cannot overtake.
+    rate_gate_set_tracked(slot, hs->now);
+    return 1;
+}
+
+// Whether the handshake may be in the map. Erring towards yes only costs a
+// lookup; a wrong no would report a finished handshake as incomplete.
+static __always_inline int scrub_hs_maybe_tracked(struct scrub_hs *hs) {
+    if (hs->gate & SCRUB_HS_ALWAYS)
+        return 1;
+    __u32 idx = hs->gate >> (32 - RATE_GATE_BITS);
+    struct rate_gate_slot *slot = bpf_map_lookup_elem(&rate_gate, &idx);
+    if (!slot)
+        return 1;
+    __u32 mark = slot->state >> 16;
+    return mark && ((rate_gate_mark(hs->now) - mark) & 0x7FFF) <= scrub_hs_gate_windows;
+}
+
 // Opening waits for the redirect so a SYN the node dropped or left to the
 // kernel is never blamed on the client; closing happens for every ACK that
 // passed the checks, including ones the kernel forwards, since a close can
 // never blame anyone.
 static __always_inline void scrub_hs_open(void *map, struct scrub_hs *hs) {
-    if (hs->op != SCRUB_HS_OPEN || bpf_map_lookup_elem(map, &hs->key))
+    if (hs->op != SCRUB_HS_OPEN || (scrub_hs_gate && !scrub_hs_gate_open(hs)) ||
+        bpf_map_lookup_elem(map, &hs->key))
         return;
     struct handshake_status status = {};
     status.begin_time = hs->now;
@@ -1754,9 +1827,11 @@ static __always_inline void scrub_hs_open(void *map, struct scrub_hs *hs) {
 }
 
 static __always_inline void scrub_hs_close(void *map, struct scrub_hs *hs) {
+    if (hs->op != SCRUB_HS_CLOSE || (scrub_hs_gate && !scrub_hs_maybe_tracked(hs)))
+        return;
     // Lookup first: the lockless lookup misses for almost every ACK, while an
     // LRU delete takes a bucket lock on each call.
-    if (hs->op == SCRUB_HS_CLOSE && bpf_map_lookup_elem(map, &hs->key))
+    if (bpf_map_lookup_elem(map, &hs->key))
         bpf_map_delete_elem(map, &hs->key);
 }
 
@@ -2078,9 +2153,38 @@ struct {
     __type(value, __u64);
 } rule_matches SEC(".maps");
 
+// Rules for single addresses. An address found here needs no trie lookup: its
+// list already includes the rules of every wider prefix around it.
 struct {
     __uint(type, BPF_MAP_TYPE_ARRAY_OF_MAPS);
-    __uint(max_entries, 1);
+    __uint(max_entries, 2);
+    __type(key, __u32);
+    __array(values, struct {
+        __uint(type, BPF_MAP_TYPE_HASH);
+        __uint(max_entries, RULES_MAX);
+        __uint(map_flags, BPF_F_NO_PREALLOC);
+        __uint(key_size, sizeof(__u32));
+        __uint(value_size, sizeof(struct rule_list));
+    });
+} rule_hosts_v4 SEC(".maps");
+
+struct {
+    __uint(type, BPF_MAP_TYPE_ARRAY_OF_MAPS);
+    __uint(max_entries, 2);
+    __type(key, __u32);
+    __array(values, struct {
+        __uint(type, BPF_MAP_TYPE_HASH);
+        __uint(max_entries, RULES_MAX);
+        __uint(map_flags, BPF_F_NO_PREALLOC);
+        __uint(key_size, sizeof(struct in6_addr));
+        __uint(value_size, sizeof(struct rule_list));
+    });
+} rule_hosts_v6 SEC(".maps");
+
+// Rules for wider prefixes.
+struct {
+    __uint(type, BPF_MAP_TYPE_ARRAY_OF_MAPS);
+    __uint(max_entries, 2);
     __type(key, __u32);
     __array(values, struct {
         __uint(type, BPF_MAP_TYPE_LPM_TRIE);
@@ -2095,7 +2199,7 @@ struct {
 
 struct {
     __uint(type, BPF_MAP_TYPE_ARRAY_OF_MAPS);
-    __uint(max_entries, 1);
+    __uint(max_entries, 2);
     __type(key, __u32);
     __array(values, struct {
         __uint(type, BPF_MAP_TYPE_LPM_TRIE);
@@ -2603,21 +2707,43 @@ static __always_inline int rule_summary_match(struct rule_summary *s, struct rul
 #define RULES_BEFORE_SRC 4
 
 static __noinline struct rule_list *scrub_rule_list(struct rule_pkt *p) {
-    __u32 zero = 0;
+    struct rule_list *list;
+    void *table;
+    __u32 set = CONFIG_KEY_SCRUB_RULES;
+    __u32 *word = bpf_map_lookup_elem(&config_map, &set);
+    __u32 flags = word ? *word : 0;
     if (p->v6) {
-        void *trie = bpf_map_lookup_elem(&rules_v6, &zero);
-        if (!trie)
+        set = (flags >> SCRUB_RULES_SET_SHIFT_V6) & 1;
+        if (!(flags & SCRUB_RULES_NO_HOSTS_V6)) {
+            table = bpf_map_lookup_elem(&rule_hosts_v6, &set);
+            list = table ? bpf_map_lookup_elem(table, p->dst) : NULL;
+            if (list)
+                return list;
+        }
+        if (flags & SCRUB_RULES_NO_PREFIXES_V6)
+            return NULL;
+        table = bpf_map_lookup_elem(&rules_v6, &set);
+        if (!table)
             return NULL;
         struct lpm_key_v6 key;
         key.prefixlen = 128;
         __builtin_memcpy(key.data, p->dst, 16);
-        return bpf_map_lookup_elem(trie, &key);
+        return bpf_map_lookup_elem(table, &key);
     }
-    void *trie = bpf_map_lookup_elem(&rules_v4, &zero);
-    if (!trie)
+    set = (flags >> SCRUB_RULES_SET_SHIFT_V4) & 1;
+    if (!(flags & SCRUB_RULES_NO_HOSTS_V4)) {
+        table = bpf_map_lookup_elem(&rule_hosts_v4, &set);
+        list = table ? bpf_map_lookup_elem(table, p->dst) : NULL;
+        if (list)
+            return list;
+    }
+    if (flags & SCRUB_RULES_NO_PREFIXES_V4)
+        return NULL;
+    table = bpf_map_lookup_elem(&rules_v4, &set);
+    if (!table)
         return NULL;
     struct lpm_key_v4 key = { .prefixlen = 32, .data = p->dst[0] };
-    return bpf_map_lookup_elem(trie, &key);
+    return bpf_map_lookup_elem(table, &key);
 }
 
 // Returns ((slot + 1) << 3) | action for the first matching rule, or 0. An
@@ -2772,9 +2898,10 @@ __attribute__((noinline)) int scrub_fingerprint(struct rule_pkt *p, __u32 droppe
         return 0;
     // Random rather than every n-th packet, so periodic traffic is not
     // systematically missed or overcounted.
-    if (scrub_fp_sample_mask && (bpf_get_prandom_u32() & scrub_fp_sample_mask))
+    __u32 mask = dropped ? scrub_fp_drop_sample_mask : scrub_fp_sample_mask;
+    if (mask && (bpf_get_prandom_u32() & mask))
         return 0;
-    __u32 packets = scrub_fp_sample_mask + 1;
+    __u32 packets = mask + 1;
 
     struct fp_key k = {};
     __builtin_memcpy(k.dst, p->dst, 16);

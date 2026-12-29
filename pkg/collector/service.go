@@ -114,6 +114,13 @@ type Config struct {
 	// fingerprints; reports are scaled back up. Powers of two; 0 or 1 is all.
 	ScrubHandshakeSample uint32
 	FingerprintSample    uint32
+	// FingerprintDropSample is FingerprintSample for dropped packets; the
+	// higher of the two applies to them.
+	FingerprintDropSample uint32
+	// ScrubHandshakeMinSYNs is up to how many SYNs per second a source counts
+	// as quiet. Only one in 16 handshakes of quiet sources is tracked, and not
+	// scaled up. 0 tracks all.
+	ScrubHandshakeMinSYNs uint32
 	// ScrubRouteCache lets xdp_scrub reuse a destination's route for up to
 	// 67 ms instead of looking it up for every packet.
 	ScrubRouteCache bool
@@ -335,6 +342,10 @@ func (c *Collector) Start(ctx context.Context) error {
 
 		HandshakeSample:   c.Config.ScrubHandshakeSample,
 		FingerprintSample: c.Config.FingerprintSample,
+
+		FingerprintDropSample: c.fingerprintDropSample(),
+		HandshakeMinSYNs:      c.Config.ScrubHandshakeMinSYNs,
+		HandshakeMaxAge:       c.handshakeTimeout() + c.Config.PollInterval,
 
 		RouteCache: c.Config.ScrubRouteCache,
 	})
@@ -1281,6 +1292,15 @@ func (c *Collector) handshakeSample() uint32 {
 		return 1
 	}
 	return c.Config.ScrubHandshakeSample
+}
+
+// fingerprintDropSample keeps dropped packets from being sampled less than
+// forwarded ones.
+func (c *Collector) fingerprintDropSample() uint32 {
+	if c.Config.FingerprintSample > c.Config.FingerprintDropSample {
+		return c.Config.FingerprintSample
+	}
+	return c.Config.FingerprintDropSample
 }
 
 // markEmptyTables is only an optimisation, so failures are not fatal: XDP

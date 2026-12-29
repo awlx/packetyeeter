@@ -153,6 +153,12 @@ func validateModeConfig(cfg Config) (warnings []string, err error) {
 		if cfg.FingerprintSample > 1 {
 			warnings = append(warnings, "-fingerprint-sample has no effect in host mode")
 		}
+		if cfg.FingerprintDropSample > 1 {
+			warnings = append(warnings, "-fingerprint-drop-sample has no effect in host mode")
+		}
+		if cfg.ScrubHandshakeMinSYNs != 0 {
+			warnings = append(warnings, "-scrub-handshake-min-syns has no effect in host mode")
+		}
 		if cfg.ScrubRouteCache {
 			warnings = append(warnings, "-scrub-route-cache has no effect in host mode")
 		}
@@ -198,6 +204,12 @@ func validateScrubConfig(cfg Config) error {
 	}
 	if err := ebpf.ValidateSample(cfg.FingerprintSample); err != nil {
 		return fmt.Errorf("-fingerprint-sample: %w", err)
+	}
+	if err := ebpf.ValidateSample(cfg.FingerprintDropSample); err != nil {
+		return fmt.Errorf("-fingerprint-drop-sample: %w", err)
+	}
+	if err := ebpf.ValidateHandshakeMinSYNs(cfg.ScrubHandshakeMinSYNs); err != nil {
+		return fmt.Errorf("-scrub-handshake-min-syns: %w", err)
 	}
 	return nil
 }

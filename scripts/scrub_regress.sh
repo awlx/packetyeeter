@@ -4,9 +4,12 @@
 #             out as the same frame;
 #   speed     no traffic scenario may get slower by more than MAX_PCT percent
 #             plus MAX_NS nanoseconds per packet.
-# The verdicts are compared a second time with -scrub-route-cache. It also runs
-# TestScrubHandshakeSample and TestScrubRouteCache, which need the same network
-# setup.
+# The verdicts are compared again with -scrub-route-cache, and with
+# -scrub-handshake-min-syns 24 -fingerprint-drop-sample 16, which changes what is
+# recorded but must not change a verdict. The speed is measured with the
+# collector's defaults and with these two flags. It also runs
+# TestScrubHandshakeSample, TestScrubHandshakeGate and TestScrubRouteCache, which
+# need the same network setup.
 # Both sides run through BPF_PROG_TEST_RUN, so no traffic generator is needed
 # and nothing outside a private network namespace is touched. The speed numbers
 # compare two builds on one machine; they are not capacity figures.
@@ -85,8 +88,8 @@ else
 fi
 # A test skipped because its name or environment changed must not look like a pass.
 run() { # NAME TEST [ENV=VALUE...]
-  in_ns env "${@:3}" YEET_REGRESS_OUTSIDE=outside YEET_REGRESS_INSIDE=inside YEET_REGRESS_PKTGEN="$WORK/pktgen.o" \
-    YEET_REGRESS_TRACE="$WORK/$1.trace" YEET_REGRESS_SPEED="$WORK/$1.speed" \
+  in_ns env YEET_REGRESS_OUTSIDE=outside YEET_REGRESS_INSIDE=inside YEET_REGRESS_PKTGEN="$WORK/pktgen.o" \
+    YEET_REGRESS_TRACE="$WORK/$1.trace" YEET_REGRESS_SPEED="$WORK/$1.speed" "${@:3}" \
     "$WORK/$1.test" -test.v -test.run "^$2\$" >"$WORK/$1.log" 2>&1 || { tail -40 "$WORK/$1.log" >&2; echo "$2 failed on $1" >&2; exit 1; }
   grep -q "^--- PASS: $2 " "$WORK/$1.log" || { tail -40 "$WORK/$1.log" >&2; echo "$2 did not run on $1" >&2; exit 1; }
 }
@@ -105,8 +108,10 @@ compare_traces() { # LABEL
 
 status=0
 if [[ $WHAT != speed ]]; then
-  log "checking handshake sampling and the route cache"
+  log "checking handshake sampling, the handshake gate and the route cache"
   run new TestScrubHandshakeSample
+  grep -E '^ *--- ' "$WORK/new.log"
+  run new TestScrubHandshakeGate
   grep -E '^ *--- ' "$WORK/new.log"
   run new TestScrubRouteCache
   grep -E '^ *--- ' "$WORK/new.log"
@@ -117,17 +122,16 @@ if [[ $WHAT != speed ]]; then
   rm "$WORK/new.trace"
   run new TestScrubRegressTrace YEET_REGRESS_ROUTE_CACHE=1
   compare_traces "verdicts with the route cache"
+  rm "$WORK/new.trace"
+  run new TestScrubRegressTrace YEET_REGRESS_SAMPLING=1
+  # Entries of the handshake maps and fingerprint totals differ on purpose.
+  sed -i -E '/ (entries of map|fingerprints) /d' "$WORK/base.trace" "$WORK/new.trace"
+  compare_traces "verdicts with less flood recording"
 fi
 
-if [[ $WHAT != verdicts ]]; then
-  # Alternate the two sides so a slow phase of the machine hits both.
-  for ((r = 1; r <= ROUNDS; r++)); do
-    log "measuring speed, round $r of $ROUNDS"
-    run base TestScrubRegressSpeed
-    run new TestScrubRegressSpeed
-  done
-  awk -v pct="$MAX_PCT" -v slack="$MAX_NS" '
-    { side = FILENAME ~ /base\.speed$/ ? "base" : "new"
+compare_speeds() { # LABEL BASE_FILE NEW_FILE
+  awk -v label="$1" -v pct="$MAX_PCT" -v slack="$MAX_NS" '
+    { side = FILENAME == ARGV[1] ? "base" : "new"
       if (!((side, $1) in best) || $2 < best[side, $1]) best[side, $1] = $2
       if (!($1 in seen)) { seen[$1] = 1; order[++n] = $1 } }
     END {
@@ -140,9 +144,22 @@ if [[ $WHAT != verdicts ]]; then
         printf "%-24s %9.0f %9.0f %+7.0f%%%s\n", c, b, v, (v / b - 1) * 100, bad ? "  SLOWER" : ""
         failed += bad; cases++
       }
-      if (!cases) { print "FAIL speed: no results"; exit 1 }
-      print (failed ? "FAIL" : "PASS") " speed: " failed + 0 " of " cases " scenarios slower than allowed (" pct "% + " slack " ns)"
+      if (!cases) { print "FAIL " label ": no results"; exit 1 }
+      print (failed ? "FAIL" : "PASS") " " label ": " failed + 0 " of " cases " scenarios slower than allowed (" pct "% + " slack " ns)"
       exit failed > 0
-    }' "$WORK/base.speed" "$WORK/new.speed" || status=1
+    }' "$2" "$3" || status=1
+}
+
+if [[ $WHAT != verdicts ]]; then
+  # Alternate the two sides so a slow phase of the machine hits both.
+  for ((r = 1; r <= ROUNDS; r++)); do
+    log "measuring speed, round $r of $ROUNDS"
+    run base TestScrubRegressSpeed
+    run new TestScrubRegressSpeed
+    run base TestScrubRegressSpeed YEET_REGRESS_SAMPLING=1 YEET_REGRESS_SPEED="$WORK/base-sampling.speed"
+    run new TestScrubRegressSpeed YEET_REGRESS_SAMPLING=1 YEET_REGRESS_SPEED="$WORK/new-sampling.speed"
+  done
+  compare_speeds speed "$WORK/base.speed" "$WORK/new.speed"
+  compare_speeds "speed with less flood recording" "$WORK/base-sampling.speed" "$WORK/new-sampling.speed"
 fi
 exit $status

@@ -80,7 +80,7 @@ func (m *Maps) MarkEmptyTables() error {
 			bits &^= t.bit
 		}
 	}
-	// The rule tries sit behind a map-in-map; SwapRuleTrie knows their size.
+	// The rules sit behind maps-in-maps; SwapRules knows their number.
 	if m.RulesV4 != nil && !m.rulesInstalled[0] {
 		bits |= emptyRulesV4
 	}

@@ -41,6 +41,8 @@ func main() {
 		connFloodPPS    = flag.Uint("scrub-connection-flood-pps", ebpf.DefaultConnectionFloodPPS, "Scrub mode: with -scrub-connections, the largest flood in packets/s during which connections that were already open are still learned; costs 8 bytes per packet, rounded up to a power of two")
 		handshakeSample = flag.Uint("scrub-handshake-sample", 1, "Scrub mode: track one in this many TCP handshakes and scale the reports up; a power of two up to 1024 (1 = all)")
 		fpSample        = flag.Uint("fingerprint-sample", 1, "Scrub mode: count one in this many packets in the fingerprints and scale the counts up; a power of two up to 1024 (1 = all)")
+		fpDropSample    = flag.Uint("fingerprint-drop-sample", 1, "Scrub mode: like -fingerprint-sample, for dropped packets; the higher of the two applies to them (1 = as -fingerprint-sample)")
+		handshakeMin    = flag.Uint("scrub-handshake-min-syns", 0, "Scrub mode: track only one in 16 handshakes of sources that send at most this many SYNs per second, up to 1000; much cheaper under SYN floods, but hides slow attackers (0 = track all)")
 		routeCache      = flag.Bool("scrub-route-cache", false, "Scrub mode: reuse a destination's route and neighbour for up to 67 ms instead of looking them up for every packet; not for nodes with source-based routing or several stateful next hops")
 		analyzerAddr    = flag.String("analyzer-addr", "127.0.0.1:9090", "Analyzer gRPC address")
 		analyzerTLSCA   = flag.String("analyzer-tls-ca", "", "PEM CA bundle that verifies the analyzer's certificate; enables TLS. Re-read on change")
@@ -152,7 +154,10 @@ func main() {
 
 		ScrubHandshakeSample: uint32(min(*handshakeSample, math.MaxUint32)),
 		FingerprintSample:    uint32(min(*fpSample, math.MaxUint32)),
-		ScrubRouteCache:      *routeCache,
+
+		FingerprintDropSample: uint32(min(*fpDropSample, math.MaxUint32)),
+		ScrubHandshakeMinSYNs: uint32(min(*handshakeMin, math.MaxUint32)),
+		ScrubRouteCache:       *routeCache,
 	}
 
 	coll, err := collector.New(cfg, logger)

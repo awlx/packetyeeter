@@ -165,10 +165,27 @@ ranges.
 In c2, each random-source SYN costs about 550 ns, against about 140 ns for a
 SYN of a known 4-tuple. The extra ~400 ns is the insert into the full,
 evicting LRU. With 3 CPUs inserting into the same map it rises to well over
-1 µs per packet. This is the most expensive traffic `xdp_scrub` handles, and
-`-scrub-handshake-sample` avoids most of it. Spoofed-source UDP or ICMP floods
+1 µs per packet. This was the most expensive traffic `xdp_scrub` handles;
+`-scrub-handshake-min-syns` (newer than these measurements) and
+`-scrub-handshake-sample`, both off by default, avoid most of it. Spoofed-source UDP or ICMP floods
 stay out of `udp_rates`/`icmp_rates`, because a source must first send a
 noticeable rate.
+
+The host table for rules, `-scrub-handshake-min-syns` and
+`-fingerprint-drop-sample` came later. Measured on a 4 vCPU cloud VM (Xeon,
+2.3 GHz) with `scripts/scrub_regress.sh` (IPv4), and put into the
+[formula](#formula) with mlx5's `t_drv_rx` = 40 ns and `t_drv_tx` = 80 ns,
+unscaled, they predict:
+
+| Traffic, 64-byte frames | Flags | `xdp_scrub` before | after | Mpps per core before | after |
+| --- | --- | --- | --- | --- | --- |
+| Clean UDP, 4096 destinations with a rule each | defaults | 570 ns | 330 ns | 1.4 | 2.2 |
+| Random-source SYN flood, forwarded | `-scrub-handshake-min-syns 24` | 689 ns | 415 ns | 1.2 | 1.9 |
+| Flood dropped by a rule | `-fingerprint-drop-sample 16` | 171 ns | 60 ns | 4.7 | 10 |
+| Clean UDP, no rules | defaults | 140 ns | 140 ns | 3.8 | 3.8 |
+
+The SYN flood varies most between runs: another one gave 868 and 336 ns, or 1.0
+and 2.2 Mpps per core.
 
 Verifier size of `xdp_scrub` (`progstats`): 6080 translated instructions, 271k instructions
 verified (6155 and 272k before the redirect change below). Instruction counts
@@ -185,7 +202,7 @@ one `bpf_ktime_get_ns` and one devmap redirect:
 | `config_map` | array |
 | `local_addrs` | hash |
 | allowlist | LPM, skipped while empty |
-| rules | array of maps + LPM, skipped while empty |
+| rules | array of maps + hash for single addresses, then array of maps + LPM for wider prefixes; each skipped while it has no rules |
 | policy | LPM, skipped while empty |
 | `blocked_ips` | hash, skipped while empty |
 | `rate_gate` | array |
