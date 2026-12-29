@@ -91,18 +91,24 @@ func TestScrubTuneFingerprints(t *testing.T) {
 					t.Fatal(err)
 				}
 				got := map[[2]bool]uint64{} // tuned, dropped
+				rates := map[[2]bool]uint32{}
 				tuned, _ := netip.AddrFromSlice(fam.tuned)
 				for _, fp := range fps {
 					dst := netip.AddrFrom16(fp.Key.Dst)
 					if fam.name == "v4" {
 						dst = netip.AddrFrom4([4]byte(fp.Key.Dst[:4]))
 					}
-					got[[2]bool{dst == tuned.Unmap(), fp.Key.Dropped != 0}] += fp.Packets
+					key := [2]bool{dst == tuned.Unmap(), fp.Key.Dropped != 0}
+					got[key] += fp.Packets
+					rates[key] = fp.Sample
 				}
 				for key, sample := range map[[2]bool]uint64{
 					{true, false}: tc.fwd, {true, true}: tc.drop, {false, false}: tc.oFwd, {false, true}: tc.oDropped,
 				} {
 					n := got[key]
+					if rates[key] != uint32(sample) {
+						t.Errorf("tuned=%v dropped=%v: recorded a sampling rate of %d, want %d", key[0], key[1], rates[key], sample)
+					}
 					if sample == 1 && n != packets {
 						t.Errorf("tuned=%v dropped=%v: counted %d packets, sent %d", key[0], key[1], n, packets)
 					}

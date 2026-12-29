@@ -86,7 +86,7 @@ func TestSumFingerprints(t *testing.T) {
 	// and then deleted mid-batch can.
 	perCPU := []fpCounter{
 		{1, 100, 0}, {2, 200, 0}, {0, 0, 0},
-		{0, 0, 0}, {1, 40, 1}, {4, 260, 2},
+		{0, 0, 0}, {8, 40, 8 | 8<<48}, {4, 260, 2 | 4<<48},
 		{0, 0, 0}, {0, 0, 0}, {0, 0, 0},
 	}
 	got := sumFingerprints(keys, perCPU, 3)
@@ -96,8 +96,8 @@ func TestSumFingerprints(t *testing.T) {
 	if got[0].Key.Proto != 17 || got[0].Packets != 3 || got[0].Bytes != 300 {
 		t.Errorf("first = %+v, want proto 17, 3 packets, 300 bytes", got[0])
 	}
-	if got[1].Key.Proto != 6 || got[1].Packets != 5 || got[1].Bytes != 300 || got[1].Syns != 3 {
-		t.Errorf("second = %+v, want proto 6, 5 packets, 300 bytes, 3 SYNs", got[1])
+	if got[1].Key.Proto != 6 || got[1].Packets != 12 || got[1].Bytes != 300 || got[1].Syns != 10 || got[1].Sample != 8 {
+		t.Errorf("second = %+v, want proto 6, 12 packets, 300 bytes, 10 SYNs, one in 8", got[1])
 	}
 }
 

@@ -289,12 +289,50 @@ func TestDestinationTotalsWeighsSampledBuckets(t *testing.T) {
 	var fps []ebpf.Fingerprint
 	for i := range 100 {
 		flood := fpFor("192.0.2.1", uint16(i), 16)
-		flood.Key.Dropped = 1
+		flood.Key.Dropped, flood.Sample = 1, 16
 		fps = append(fps, flood, fpFor("192.0.2.2", uint16(i), uint64(1+i%2)))
 	}
 	got := destinationTotals(fps, 17000, 10*time.Second, 10)
 	if len(got) != 2 || got[0].Packets != 1600+16000 || got[0].DroppedPackets != 17600 || got[1].Packets != 150+1000 {
 		t.Errorf("totals = %v, want the overflow split 16 to 1", got)
+	}
+}
+
+// The weight of a bucket is its recorded sampling rate, whatever its count looks
+// like: even counts need not be sampled, and sampled ones can be multiples of more
+// than the rate.
+func TestDestinationTotalsDoesNotGuessSampling(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		sample         uint32
+		packets        uint64
+		busy, busyMiss uint64 // packets of the other destination, unsampled, and its share
+	}{
+		{"unsampled even counts", 1, 1024, 3, 50000},
+		{"both even", 1, 2, 4096, 50000},
+		{"sampled, multiples of more than the rate", 4, 64, 3, 20000},
+		{"sampled, multiples of the highest rate", 16, 1024, 1, 5882},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var fps []ebpf.Fingerprint
+			for i := range 10 {
+				a, b := fpFor("192.0.2.1", uint16(i), tc.packets), fpFor("192.0.2.2", uint16(i), tc.busy)
+				a.Sample, b.Sample = tc.sample, 1
+				a.Syns = a.Packets
+				fps = append(fps, a, b)
+			}
+			for _, d := range destinationTotals(fps, 100000, 10*time.Second, 10) {
+				want, syns := 10*tc.busy+tc.busyMiss, uint64(0)
+				if d.DstIp[3] == 1 {
+					want = 10*tc.packets + 100000 - tc.busyMiss
+					syns = want
+				}
+				// Shares are rounded down.
+				if d.Packets+1 < want || d.Packets > want || d.SynPackets+1 < syns || d.SynPackets > syns {
+					t.Errorf("%v: %d packets, %d SYNs; want %d and %d", net.IP(d.DstIp), d.Packets, d.SynPackets, want, syns)
+				}
+			}
+		})
 	}
 }
 

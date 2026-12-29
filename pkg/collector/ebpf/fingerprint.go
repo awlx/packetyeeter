@@ -52,13 +52,14 @@ type Fingerprint struct {
 	Packets uint64
 	Bytes   uint64
 	Syns    uint64 // TCP SYNs without ACK, included in Packets
+	Sample  uint32 // one in N packets was counted, and the counts scaled up by N
 }
 
 // fpCounter mirrors struct fp_counter.
 type fpCounter struct {
-	Packets uint64
-	Bytes   uint64
-	Syns    uint64
+	Packets    uint64
+	Bytes      uint64
+	SynsSample uint64 // low 48 bits: syns; high 16: sample
 }
 
 // fpOverflow mirrors struct fp_overflow.
@@ -194,7 +195,10 @@ func sumFingerprints(keys []FingerprintKey, perCPU []fpCounter, cpus int) []Fing
 		for _, v := range perCPU[i*cpus : (i+1)*cpus] {
 			fp.Packets += v.Packets
 			fp.Bytes += v.Bytes
-			fp.Syns += v.Syns
+			fp.Syns += v.SynsSample & (1<<48 - 1)
+			// CPUs differ only if a rule changed the rate meanwhile, or in
+			// having seen no packet (0).
+			fp.Sample = max(fp.Sample, uint32(v.SynsSample>>48))
 		}
 		if fp.Packets > 0 {
 			out = append(out, fp)

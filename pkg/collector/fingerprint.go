@@ -227,14 +227,12 @@ func fingerprintSignal(collectorID string, fp ebpf.Fingerprint, interval time.Du
 func destinationTotals(fps []ebpf.Fingerprint, missed uint64, interval time.Duration, limit int) []*apiv1.ScrubDestination {
 	type total struct {
 		*apiv1.ScrubDestination
-		// By whether the packets were dropped, which decides the sampling.
-		sides [2]struct {
-			buckets, bits, sample uint64
-			syn                   float64 // buckets, by their share of SYNs
-		}
+		// Buckets, each counted N times if its traffic was sampled at one in N.
+		buckets, dropped, syn float64
 	}
 	ms := uint32(max(int(interval.Milliseconds()), 1))
 	byDst := map[[17]byte]*total{}
+	var all float64
 	for _, fp := range fps {
 		var k [17]byte
 		k[0] = fp.Key.Family
@@ -245,36 +243,23 @@ func destinationTotals(fps []ebpf.Fingerprint, missed uint64, interval time.Dura
 			byDst[k] = d
 		}
 		d.Packets += fp.Packets
-		side := &d.sides[0]
+		d.SynPackets += fp.Syns
+		weight := float64(max(int(fp.Sample), 1))
+		all += weight
+		d.buckets += weight
+		d.syn += weight * float64(fp.Syns) / float64(max(int(fp.Packets), 1))
 		if fp.Key.Dropped != 0 {
 			d.DroppedPackets += fp.Packets
-			side = &d.sides[1]
+			d.dropped += weight
 		}
-		side.buckets++
-		side.bits |= fp.Packets
-		d.SynPackets += fp.Syns
-		side.syn += float64(fp.Syns) / float64(max(int(fp.Packets), 1))
 	}
 	out := make([]*apiv1.ScrubDestination, 0, len(byDst))
-	var all uint64
 	for _, d := range byDst {
-		for i := range d.sides {
-			side := &d.sides[i]
-			// Counts are scaled up by N, a power of two: the lowest bit set in
-			// any of them.
-			side.sample = min(side.bits&-side.bits, ebpf.MaxSample)
-			all += side.buckets * side.sample
-		}
-	}
-	for _, d := range byDst {
-		forwarded, dropped := d.sides[0].buckets*d.sides[0].sample, d.sides[1].buckets*d.sides[1].sample
 		if missed > 0 {
-			share := func(buckets float64) uint64 {
-				return uint64(float64(missed) * buckets / float64(all))
-			}
-			d.Packets += share(float64(forwarded + dropped))
-			d.DroppedPackets += share(float64(dropped))
-			d.SynPackets += share(d.sides[0].syn*float64(d.sides[0].sample) + d.sides[1].syn*float64(d.sides[1].sample))
+			share := func(buckets float64) uint64 { return uint64(float64(missed) * buckets / all) }
+			d.Packets += share(d.buckets)
+			d.DroppedPackets += share(d.dropped)
+			d.SynPackets += share(d.syn)
 		}
 		out = append(out, d.ScrubDestination)
 	}

@@ -2415,11 +2415,13 @@ struct fp_key {
 };
 
 // syns are the TCP SYNs without ACK among the packets. Not part of the key, so
-// that they do not take buckets of their own.
+// that they do not take buckets of their own. sample is the rate (one in N) that
+// packets was scaled up by last.
 struct fp_counter {
     __u64 packets;
     __u64 bytes;
-    __u64 syns;
+    __u64 syns   : 48;
+    __u64 sample : 16;
 };
 
 struct {
@@ -2449,13 +2451,15 @@ struct {
     __type(value, struct fp_overflow);
 } fingerprint_overflow SEC(".maps");
 
-// packets and len are already scaled up by the sampling rate.
+// packets and len are already scaled up by the sampling rate, so packets is that
+// rate.
 static __always_inline void fp_bump(void *map, struct fp_key *k, __u64 len, __u32 gen, __u32 packets, __u32 syns) {
     struct fp_counter *c = bpf_map_lookup_elem(map, k);
     if (c) {
         c->packets += packets;
         c->bytes += len;
         c->syns += syns;
+        c->sample = packets;
         return;
     }
     __u32 zero = 0;
@@ -2467,7 +2471,7 @@ static __always_inline void fp_bump(void *map, struct fp_key *k, __u64 len, __u3
         o->packets += packets;
         return;
     }
-    struct fp_counter init = { .packets = packets, .bytes = len, .syns = syns };
+    struct fp_counter init = { .packets = packets, .bytes = len, .syns = syns, .sample = packets };
     long err = bpf_map_update_elem(map, k, &init, BPF_NOEXIST);
     if (err == 0)
         return;
@@ -2479,6 +2483,7 @@ static __always_inline void fp_bump(void *map, struct fp_key *k, __u64 len, __u3
             c->packets += packets;
             c->bytes += len;
             c->syns += syns;
+            c->sample = packets;
         }
         return;
     }
