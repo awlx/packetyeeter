@@ -247,6 +247,30 @@ answer.
 - See [docs/operations.md](docs/operations.md#built-in-filter-settings) for
   tuning and for what cannot be changed at runtime.
 
+## 2026-12-25 - Scrub mode: drop TCP packets of no known connection
+
+- New rule actions `RULE_ACTION_DROP_UNESTABLISHED` and
+  `RULE_ACTION_COUNT_UNESTABLISHED` against ACK floods: for the destinations of
+  such a rule, a scrub collector remembers TCP connections and drops, or only
+  counts, packets that belong to none. Connections opened meanwhile lose
+  nothing; one that was open before loses one packet and continues with its
+  retransmission. See
+  [connection tracking](docs/operations.md#connection-tracking).
+- Off by default twice: collectors need the new flag `-scrub-connections N`
+  (memory allocated at start, about 82 MiB for 262144; for floods over 4 Mpps
+  per node raise `-scrub-connection-flood-pps`), and nothing is tracked
+  for a destination without a rule. Like `DROP`, the rules also apply to
+  allowlisted sources. Update the analyzer before pushing these
+  rules. It leaves them out for collectors that do not track connections;
+  `connection_collectors` in the responses of `PushRules` and `UpdateRules`
+  counts those that do.
+- New metric `packetyeeter_scrub_connection_packets_total{family,event}`, new
+  `unestablished` field in `ScrubFingerprint` (also in `yeetctl watch`), and
+  bench scenarios `e0` to `e4` and `scripts/xdp_scrub_open_conns.sh`.
+- `WatchDecisions` no longer shows a changed rule set while no scrub collector
+  is connected, and shows these rules only if a connected one tracks
+  connections. An event still means an attempt to send, not a delivery.
+
 ## 2026-12-25 - Faster scrub mode under floods
 
 `xdp_scrub` spends less time per packet. Program time against the previous

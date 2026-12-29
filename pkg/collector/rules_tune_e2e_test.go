@@ -185,6 +185,54 @@ func TestScrubTuneSynCookies(t *testing.T) {
 	}
 }
 
+// An UNESTABLISHED rule leaves a RST after a SYN to the cookie check only where
+// a cookie is awaited, which a TUNE rule for the destination decides.
+func TestScrubTuneSynCookiesWithConnections(t *testing.T) {
+	on, off := apiv1.SynCookieMode_SYN_COOKIE_MODE_ON, apiv1.SynCookieMode_SYN_COOKIE_MODE_OFF
+	for _, f := range connFamilies {
+		t.Run(f.name, func(t *testing.T) {
+			m, prog := loadConnScrub(t, true, f.prefix)
+			e := newRuleEngine(m)
+			e.conns = true
+			tcp := func(r *apiv1.Rule) { r.Action, r.Protocols = dropUnest, []uint32{6} }
+			for i, tc := range []struct {
+				name string
+				node pyebpf.SynCookieMode
+				rule apiv1.SynCookieMode
+			}{
+				{"node on, rule off", pyebpf.SynCookiesOn, off},
+				{"node off, rule on", pyebpf.SynCookiesOff, on},
+			} {
+				cfg := pyebpf.SynCookieConfig{Mode: tc.node, Style: pyebpf.SynCookieStyleOOS, TTL: time.Minute}
+				set := m.SetSynCookies
+				if tc.node == pyebpf.SynCookiesOff {
+					set = m.DisableSynCookies
+				}
+				if err := set(cfg); err != nil {
+					t.Fatal(err)
+				}
+				applyRules(t, e, testRule("acks", f.prefix, 1, tcp),
+					testRule("tune", f.prefix, 2, tuneRule(&apiv1.RuleTuning{SynCookieMode: tc.rule.Enum()})))
+
+				challenge := tc.rule == on
+				seg := tcpSeg{src: f.src, dst: f.dst, sport: uint16(6200 + i), dport: 443, flags: tcpSYN, seq: 42, options: synOptions}
+				if v, _ := run(t, prog, seg.frame()); (v == xdpTX) != challenge {
+					t.Errorf("%s: SYN: verdict %d, want challenged=%v", tc.name, v, challenge)
+				}
+				// The cookie check forwards a wrong cookie; the rule drops it.
+				seg.flags, seg.seq, seg.options = tcpRST, 1<<30, nil
+				if v, _ := run(t, prog, seg.frame()); (v == xdpDrop) == challenge {
+					t.Errorf("%s: RST: verdict %d, want drop=%v", tc.name, v, !challenge)
+				}
+				seg.sport, seg.flags = seg.sport+100, tcpACK
+				if v, _ := run(t, prog, seg.frame()); v != xdpDrop {
+					t.Errorf("%s: ACK of no connection: verdict %d, want drop", tc.name, v)
+				}
+			}
+		})
+	}
+}
+
 // The handshake gate of a TUNE rule holds for its destination only, and no
 // handshake may be left open by an ACK that arrives after the rule changed.
 func TestScrubTuneHandshakes(t *testing.T) {

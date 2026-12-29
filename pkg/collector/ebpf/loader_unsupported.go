@@ -19,6 +19,9 @@ type LoaderConfig struct {
 	Fingerprints bool
 	SynCookies   bool
 	HandshakeLRU HandshakeLRU
+	Connections  uint32
+
+	ConnectionFloodPPS uint32
 
 	HandshakeSample   uint32
 	FingerprintSample uint32
@@ -42,6 +45,8 @@ func NewLoader(cfg LoaderConfig) *Loader {
 }
 
 func (l *Loader) HandshakeSizing() HandshakeSizing { return HandshakeSizing{} }
+
+func (l *Loader) ConnectionSizing() ConnectionSizing { return ConnectionSizing{} }
 
 func (l *Loader) ScrubAttached() error {
 	return fmt.Errorf("eBPF collector is only supported on Linux, not %s", runtime.GOOS)

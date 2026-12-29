@@ -101,6 +101,15 @@ type Config struct {
 	// ScrubHandshakeLRU picks per-CPU or common LRU lists for the scrub
 	// handshake maps (zero value: auto).
 	ScrubHandshakeLRU ebpf.HandshakeLRU
+
+	// ScrubConnections is how many TCP connections per family the node keeps,
+	// so that rules can drop packets of no known connection (0 = off).
+	ScrubConnections uint32
+
+	// ScrubConnectionFloodPPS is the largest flood, in packets per second,
+	// during which connections that were already open are still learned.
+	ScrubConnectionFloodPPS uint32
+
 	// ScrubHandshakeSample and FingerprintSample make xdp_scrub track one in
 	// that many handshakes and count one in that many packets in the
 	// fingerprints; reports are scaled back up. Powers of two; 0 or 1 is all.
@@ -331,6 +340,9 @@ func (c *Collector) Start(ctx context.Context) error {
 		Fingerprints: scrub && c.Config.FingerprintInterval > 0,
 		SynCookies:   c.synCookiesEnabled(),
 		HandshakeLRU: c.Config.ScrubHandshakeLRU,
+		Connections:  c.Config.ScrubConnections,
+
+		ConnectionFloodPPS: c.Config.ScrubConnectionFloodPPS,
 
 		HandshakeSample:   c.Config.ScrubHandshakeSample,
 		FingerprintSample: c.Config.FingerprintSample,
@@ -364,6 +376,13 @@ func (c *Collector) Start(ctx context.Context) error {
 			"possible_cpus": hs.Possible,
 			"online_cpus":   hs.Online,
 		}).Info("Scrub handshake maps sized")
+		if cs := c.Loader.ConnectionSizing(); cs.Connections > 0 {
+			c.Logger.WithFields(logrus.Fields{
+				"connections":  cs.Connections,
+				"seen_packets": cs.SeenPackets(),
+				"est_memory":   fmt.Sprintf("%.0f MiB", float64(cs.EstimatedBytes())/(1<<20)),
+			}).Info("Tracking connections for destinations with an UNESTABLISHED rule")
+		}
 	}
 
 	if err := c.applySafetySettings(); err != nil {
@@ -450,6 +469,7 @@ func (c *Collector) Start(ctx context.Context) error {
 	if scrub {
 		c.readinessChecks = c.scrubReadinessChecks()
 		c.rules = newRuleEngine(c.Maps)
+		c.rules.conns = c.Config.ScrubConnections > 0
 		c.settings = newSettingsEngine(c.Maps, c.startupSettings(), c.synCookiesEnabled(), c.allowNet, c.disallowNet)
 		c.Logger.WithFields(logrus.Fields{
 			"outside": c.Config.Interface,
@@ -715,12 +735,16 @@ func (c *Collector) roleSignal() *apiv1.Signal {
 	if c.Config.Mode == ebpf.ModeScrub {
 		role = "scrub"
 	}
+	metadata := map[string]string{"role": role, "node": nodeName(), scrubrules.FeatureTune: "true"}
+	if c.Config.ScrubConnections > 0 {
+		metadata["connections"] = "true"
+	}
 	return &apiv1.Signal{
 		Id:        "collector-role",
 		Timestamp: timestamppb.Now(),
 		Type:      apiv1.SignalType_SIGNAL_UNKNOWN,
 		Source:    apiv1.SignalSource_SOURCE_EBPF,
-		Metadata:  map[string]string{"role": role, "node": nodeName(), scrubrules.FeatureTune: "true"},
+		Metadata:  metadata,
 	}
 }
 
@@ -2350,6 +2374,9 @@ func (c *Collector) startCollectorMetricsServer() *http.Server {
 			ruleCounts:  c.rules.Counts,
 			settings:    c.settings.overrideCounts,
 			logger:      c.Logger,
+		}
+		if c.Config.ScrubConnections > 0 {
+			sm.connections = c.Maps.ReadConnectionStats
 		}
 		if c.synCookiesEnabled() {
 			sm.synCookies = c.Maps.ReadSynCookieStats

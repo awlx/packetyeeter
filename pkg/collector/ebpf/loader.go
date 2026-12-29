@@ -37,6 +37,9 @@ type LoaderConfig struct {
 	Fingerprints bool         // scrub mode only
 	SynCookies   bool         // scrub mode only
 	HandshakeLRU HandshakeLRU // scrub mode only; zero value is auto
+	Connections  uint32       // scrub mode only; connections tracked per family, 0 is off
+
+	ConnectionFloodPPS uint32 // the largest flood the connection maps are sized for
 
 	// Scrub mode only: track one in this many handshakes and count one in
 	// this many packets in the fingerprints. Powers of two; 0 and 1 are all.
@@ -60,6 +63,7 @@ type LoaderConfig struct {
 type Loader struct {
 	cfg        LoaderConfig
 	handshakes HandshakeSizing
+	conns      ConnectionSizing
 	coll       *ebpf.Collection
 	maps       *Maps
 	links      []link.Link // XDP
@@ -118,6 +122,9 @@ func (l *Loader) sizeScrubHandshakes(spec *ebpf.CollectionSpec, names ...string)
 // HandshakeSizing reports the scrub handshake map layout Load chose; zero
 // outside scrub mode.
 func (l *Loader) HandshakeSizing() HandshakeSizing { return l.handshakes }
+
+// ConnectionSizing reports the connection maps Load chose; zero when off.
+func (l *Loader) ConnectionSizing() ConnectionSizing { return l.conns }
 
 // Only the mode's own programs are loaded, so scrub-only code can never make
 // host mode fail verification, and vice versa.
@@ -205,6 +212,17 @@ func (l *Loader) Load() error {
 		}
 	}
 
+	if l.cfg.Mode == ModeScrub {
+		var seed [8]byte
+		if _, err := rand.Read(seed[:]); err != nil {
+			return fmt.Errorf("seed connection tracking: %w", err)
+		}
+		l.conns = SizeConnections(l.cfg.Connections, l.cfg.ConnectionFloodPPS)
+		if err := configureConnections(spec, l.conns, binary.NativeEndian.Uint64(seed[:])); err != nil {
+			return err
+		}
+	}
+
 	l.coll, err = ebpf.NewCollection(spec)
 	if err != nil {
 		return fmt.Errorf("failed to create BPF collection: %v", err)
@@ -253,6 +271,7 @@ func (l *Loader) Load() error {
 		SynCookieStats:      l.coll.Maps["syncookie_stats"],
 		SynCookieVerifiedV4: l.coll.Maps["syncookie_verified_v4"],
 		SynCookieVerifiedV6: l.coll.Maps["syncookie_verified_v6"],
+		ScrubConnStats:      l.coll.Maps["scrub_conn_stats"],
 		RulesTrieSpecV4:     innerSpec(spec, "rules_v4"),
 		RulesTrieSpecV6:     innerSpec(spec, "rules_v6"),
 		RuleHostSpecV4:      innerSpec(spec, "rule_hosts_v4"),

@@ -339,9 +339,17 @@ enum RuleAction {
   RULE_ACTION_DROP = 1;
   RULE_ACTION_RATE_LIMIT = 2;
   RULE_ACTION_PASS = 3;
+  // Drop TCP packets, other than the opening SYN, that belong to no connection
+  // the collector knows. Packets of known connections go on to the next rule.
+  // Only sent to collectors that track connections (-scrub-connections). Such
+  // rules may only narrow the match by ports and source prefixes.
+  RULE_ACTION_DROP_UNESTABLISHED = 4;
+  // Count what RULE_ACTION_DROP_UNESTABLISHED would drop, and learn the
+  // connections, without changing what happens to any packet.
+  RULE_ACTION_COUNT_UNESTABLISHED = 5;
   // Change how scrub collectors treat traffic for dst_prefix, see
   // Rule.tuning. Decides nothing about a packet: other rules apply as if this
-  // one did not exist. (4 and 5 are taken by a pending change.)
+  // one did not exist.
   RULE_ACTION_TUNE = 6;
 }
 
@@ -354,6 +362,9 @@ message RuleSet {
 
 message PushRulesAck {
   uint32 collectors = 1; // scrub collectors that received the resulting changes
+  // How many scrub collectors track connections, and so apply the
+  // *_UNESTABLISHED actions; the others are not sent such rules.
+  uint32 connection_collectors = 2;
 }
 
 message ListRulesRequest {
@@ -364,7 +375,8 @@ message ListRulesResponse {
   // Unexpired rules by scope, with the ids they were pushed with, so a set
   // can be edited and pushed back.
   repeated RuleSet rule_sets = 1;
-  // false: -dry-run or the kill switch is on and collectors only get PASS rules.
+  // false: -dry-run or the kill switch is on and collectors only get
+  // PASS and COUNT_UNESTABLISHED rules.
   bool enforcing = 2;
 }
 
@@ -379,6 +391,7 @@ message UpdateRulesResponse {
   // The change is live but could not be saved in -rule-state-dir: a restarted
   // analyzer goes back to the last saved rules.
   string save_error = 2;
+  uint32 connection_collectors = 3; // as in PushRulesAck
 }
 
 // ScrubSettings are the built-in filters of scrub collectors, normally set by
@@ -644,6 +657,10 @@ message ScrubFingerprint {
   uint64 packets = 9;
   uint32 interval_seconds = 10;
   uint64 bytes = 11;
+  // A *_UNESTABLISHED rule matched: the packets belong to no known connection.
+  // With dropped = false they were only counted.
+  // They are counted per destination: src_net is empty and dst_port 0.
+  bool unestablished = 12;
 }
 
 // ScrubDestination is what a scrub collector saw for one destination over one

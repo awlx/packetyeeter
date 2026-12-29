@@ -333,7 +333,7 @@ func (a *Analyzer) UpdateScrubSettings(ctx context.Context, req *apiv1.UpdateScr
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
 	saveError := a.persistSettings()
-	n := a.distribute(ctx, logrus.Fields{"overrides": next.String(), "expires": expires}, "Scrub settings updated")
+	n, _ := a.distribute(ctx, logrus.Fields{"overrides": next.String(), "expires": expires}, "Scrub settings updated")
 	return &apiv1.UpdateScrubSettingsResponse{Overrides: next, ExpiresAt: wireExpiry(expires), Collectors: n, SaveError: saveError}, nil
 }
 
