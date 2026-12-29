@@ -132,6 +132,12 @@ e2e-scrub-test: proto bpf
 bench-scrub-veth: proto bpf
 	sudo -E ./scripts/xdp_scrub_bench.sh
 
+# Check that the XDP programs, as compiled by $(CLANG), fit the stack of Linux
+# 6.8 and older. Loads nothing into the kernel, so it needs no root.
+.PHONY: bpf-stack-test
+bpf-stack-test: bpf
+	$(GO) test -tags e2e_ebpf -count=1 -run '^TestScrubChecksStackFitsOldKernels$$' -v ./pkg/collector
+
 # Run every xdp_scrub test (TestScrub*) on the running kernel, without network
 # interfaces. Requires root and Linux 6.0+. The tests that need forwarding skip
 # here and run in scrub-regress.
