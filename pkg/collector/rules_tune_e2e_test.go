@@ -252,3 +252,30 @@ func TestScrubTuneHandshakes(t *testing.T) {
 		})
 	}
 }
+
+// The options are for all traffic to the destination, also from allowlisted
+// sources: anyone can fake those, and DROP rules apply to them too.
+func TestScrubTuneAllowlisted(t *testing.T) {
+	const packets = 30001
+	src, dst := net.IPv4(198, 51, 100, 30), net.IPv4(198, 51, 100, 10)
+	p, m := loadScrub(t, pyebpf.LoaderConfig{Fingerprints: true})
+	if err := m.AddAllowlistEntry(&net.IPNet{IP: src.To4(), Mask: net.CIDRMask(32, 32)}); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.SetFingerprintGeneration(1); err != nil {
+		t.Fatal(err)
+	}
+	applyRules(t, newRuleEngine(m),
+		testRule("tune", hostPrefix(dst), 9, tuneRule(&apiv1.RuleTuning{FingerprintDropSample: proto.Uint32(16)})),
+		testRule("drop", hostPrefix(dst), 1))
+	if v := runEach(t, p, vIPv4(17, src, dst, vUDP()), packets); v != xdpDrop {
+		t.Fatalf("verdict %d, want the DROP rule to apply", v)
+	}
+	fps, err := m.DrainFingerprints(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(fps) != 1 || fps[0].Key.Dropped != 1 || fps[0].Sample != 16 || math.Abs(float64(fps[0].Packets)/packets-1) > 0.15 {
+		t.Errorf("fingerprints %+v, want about %d dropped packets sampled at 1 in 16", fps, packets)
+	}
+}
