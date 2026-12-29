@@ -1747,7 +1747,7 @@ static __always_inline int scrub_hs_select(struct scrub_hs *hs, __u64 addrs, __u
     return 1;
 }
 
-static __always_inline void scrub_hs_prepare_v4(struct scrub_hs *hs, struct iphdr *ip, void *data_end) {
+static __always_inline void scrub_hs_prepare_v4(struct scrub_hs *hs, struct iphdr *ip, void *data_end, __u64 now) {
     // Later fragments carry payload where the TCP header would be.
     if (ip->protocol != IPPROTO_TCP || (ip->frag_off & bpf_htons(IP_OFFSET)))
         return;
@@ -1759,6 +1759,7 @@ static __always_inline void scrub_hs_prepare_v4(struct scrub_hs *hs, struct iphd
                          hash_mix(hash_mix(scrub_hash_keys[0], 1, IPPROTO_TCP), 2, ip->saddr), tcp))
         return;
     hs->op = scrub_hs_op(tcp);
+    hs->now = now;
     hs->key.v4.saddr = ip->saddr;
     hs->key.v4.daddr = ip->daddr;
     hs->key.v4.sport = tcp->source;
@@ -1766,7 +1767,7 @@ static __always_inline void scrub_hs_prepare_v4(struct scrub_hs *hs, struct iphd
 }
 
 static __always_inline void scrub_hs_prepare_v6(struct scrub_hs *hs, struct ipv6hdr *ip6, void *l4_hdr,
-                                                void *data_end) {
+                                                void *data_end, __u64 now) {
     struct tcphdr *tcp = l4_hdr;
     if ((void *)(tcp + 1) > data_end)
         return;
@@ -1775,6 +1776,7 @@ static __always_inline void scrub_hs_prepare_v6(struct scrub_hs *hs, struct ipv6
                          hash_v6(hash_mix(scrub_hash_keys[0], 1, IPPROTO_TCP), 2, &ip6->saddr), tcp))
         return;
     hs->op = scrub_hs_op(tcp);
+    hs->now = now;
     hs->key.v6.saddr = ip6->saddr;
     hs->key.v6.daddr = ip6->daddr;
     hs->key.v6.sport = tcp->source;
@@ -1926,7 +1928,7 @@ static __always_inline int scrub_fib_lookup(struct xdp_md *ctx, struct bpf_fib_l
 }
 
 static __always_inline int scrub_forward_v4(struct xdp_md *ctx, struct ethhdr *eth, struct iphdr *ip,
-                                            int tagged, int is_monitor, struct scrub_hs *hs) {
+                                            int tagged, int is_monitor, struct scrub_hs *hs, __u64 now) {
     // Options such as source routing or router alert need the kernel, which
     // applies its own policy (accept_source_route) to them. Before the VLAN
     // check, which is exempt from the slow-path limit.
@@ -1948,7 +1950,7 @@ static __always_inline int scrub_forward_v4(struct xdp_md *ctx, struct ethhdr *e
     fib.ipv4_dst = ip->daddr;
     fib.ifindex = ctx->ingress_ifindex;
 
-    int rc = scrub_fib_lookup(ctx, &fib, ip->tos, hs->now);
+    int rc = scrub_fib_lookup(ctx, &fib, ip->tos, now);
     if (rc != BPF_FIB_LKUP_RET_SUCCESS)
         return scrub_fib_slow_path(ctx, rc, SCRUB_FAMILY_V4, is_monitor);
     // XDP_PASS on a miss, so a route out of any other port is checked before
@@ -1961,7 +1963,7 @@ static __always_inline int scrub_forward_v4(struct xdp_md *ctx, struct ethhdr *e
 }
 
 static __always_inline int scrub_forward_v6(struct xdp_md *ctx, struct ethhdr *eth, struct ipv6hdr *ip6,
-                                            int tagged, int is_monitor, struct scrub_hs *hs) {
+                                            int tagged, int is_monitor, struct scrub_hs *hs, __u64 now) {
     if (tagged)
         return scrub_slow_path(ctx, SCRUB_SLOW_VLAN, SCRUB_FAMILY_V6, is_monitor);
     if (ip6->hop_limit <= 1)
@@ -1977,7 +1979,7 @@ static __always_inline int scrub_forward_v6(struct xdp_md *ctx, struct ethhdr *e
     fib.ifindex = ctx->ingress_ifindex;
 
     __u8 tos = bpf_ntohl(fib.flowinfo) >> 20;
-    int rc = scrub_fib_lookup(ctx, &fib, tos, hs->now);
+    int rc = scrub_fib_lookup(ctx, &fib, tos, now);
     if (rc != BPF_FIB_LKUP_RET_SUCCESS)
         return scrub_fib_slow_path(ctx, rc, SCRUB_FAMILY_V6, is_monitor);
     // XDP_PASS on a miss, so a route out of any other port is checked before
@@ -3526,12 +3528,12 @@ static __always_inline int scrub_ipv4(struct xdp_md *ctx, struct ethhdr *eth, vo
         scrub_fingerprint(&rp, 0);
     }
 
-    struct scrub_hs hs = { .now = now };
+    struct scrub_hs hs = {};
     if (track) {
-        scrub_hs_prepare_v4(&hs, ip, data_end);
+        scrub_hs_prepare_v4(&hs, ip, data_end, now);
         scrub_hs_close(&scrub_handshakes, &hs);
     }
-    return scrub_forward_v4(ctx, eth, ip, tagged, is_monitor, &hs);
+    return scrub_forward_v4(ctx, eth, ip, tagged, is_monitor, &hs, now);
 }
 
 static __always_inline int scrub_ipv6(struct xdp_md *ctx, struct ethhdr *eth, void *l3, void *data_end,
@@ -3636,14 +3638,12 @@ static __always_inline int scrub_ipv6(struct xdp_md *ctx, struct ethhdr *eth, vo
             scrub_fingerprint(&rp, 0);
     }
 
-    // Forwarding takes the time from hs too: keeping now as well would need
-    // stack this chain does not have.
-    struct scrub_hs hs = { .now = now };
+    struct scrub_hs hs = {};
     if (track) {
-        scrub_hs_prepare_v6(&hs, ip6, l4_hdr, data_end);
+        scrub_hs_prepare_v6(&hs, ip6, l4_hdr, data_end, now);
         scrub_hs_close(&scrub_handshakes_v6, &hs);
     }
-    return scrub_forward_v6(ctx, eth, ip6, tagged, is_monitor, &hs);
+    return scrub_forward_v6(ctx, eth, ip6, tagged, is_monitor, &hs, now);
 }
 
 // Per-family entry points, global so each is verified once from a clean
