@@ -43,6 +43,7 @@ type retiredSlot struct {
 type ruleEngine struct {
 	mu        sync.Mutex
 	maps      ruleMaps
+	conns     bool // the node tracks connections
 	rules     map[string]*scrubrules.Rule
 	installed map[string]installedRule
 	free      []uint16
@@ -89,6 +90,11 @@ func (e *ruleEngine) Apply(delta *apiv1.RuleSetDelta, now time.Time) (ruleApplyR
 	}
 	seen := map[string]bool{}
 	for _, pr := range delta.GetUpsert() {
+		// The analyzer never sends these; without the maps every packet
+		// would pass as established.
+		if !e.conns && scrubrules.NeedsConnections(pr) {
+			return ruleApplyResult{}, fmt.Errorf("rule %q: %v needs -scrub-connections", pr.GetId(), pr.GetAction())
+		}
 		r, err := scrubrules.Parse(pr, now)
 		if err != nil {
 			return ruleApplyResult{}, err

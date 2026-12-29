@@ -173,6 +173,7 @@ func compareFingerprints(a, b ebpf.Fingerprint) int {
 		cmp.Compare(ka.SizeBucket, kb.SizeBucket),
 		cmp.Compare(ka.TTLBucket, kb.TTLBucket),
 		cmp.Compare(ka.Dropped, kb.Dropped),
+		cmp.Compare(ka.Unestablished, kb.Unestablished),
 	)
 }
 
@@ -180,6 +181,10 @@ func fingerprintSignal(collectorID string, fp ebpf.Fingerprint, interval time.Du
 	secs := uint32(interval.Round(time.Second) / time.Second)
 	if secs == 0 {
 		secs = 1
+	}
+	srcNet := fp.Key.SrcNetIP()
+	if fp.Key.Unestablished != 0 {
+		srcNet = nil // counted per destination only
 	}
 	return &apiv1.Signal{
 		Id:        fmt.Sprintf("fingerprint-%d-%d", now.UnixNano(), seq),
@@ -195,11 +200,12 @@ func fingerprintSignal(collectorID string, fp ebpf.Fingerprint, interval time.Du
 			DstPort:         uint32(fp.Key.DstPort),
 			SizeBucket:      uint32(fp.Key.SizeBucket),
 			TtlBucket:       uint32(fp.Key.TTLBucket),
-			SrcNet:          fp.Key.SrcNetIP(),
+			SrcNet:          srcNet,
 			Dropped:         fp.Key.Dropped != 0,
 			Packets:         fp.Packets,
 			Bytes:           fp.Bytes,
 			IntervalSeconds: secs,
+			Unestablished:   fp.Key.Unestablished != 0,
 		},
 	}
 }

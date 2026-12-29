@@ -51,7 +51,7 @@ func rulesListCmd(args []string, stdout, stderr io.Writer) int {
 		return 0
 	}
 	if !resp.GetEnforcing() {
-		fmt.Fprintln(stdout, "The analyzer is not enforcing: collectors only hold the PASS rules.")
+		fmt.Fprintln(stdout, "The analyzer is not enforcing: collectors only hold the PASS and COUNT_UNESTABLISHED rules.")
 	}
 	if len(resp.GetRuleSets()) == 0 {
 		fmt.Fprintln(stdout, "No rules.")
@@ -128,6 +128,7 @@ func rulesUpdateCmd(verb string, args []string, stdout, stderr io.Writer) int {
 		what = "Upserted " + describeRules(req.GetUpsert()) + " in"
 	}
 	fmt.Fprintf(stdout, "%s scope %q; %d scrub collector(s) were sent the result\n", what, req.GetScope(), resp.GetCollectors())
+	warnUntracked(stderr, req.GetUpsert(), resp.GetCollectors(), resp.GetConnectionCollectors())
 	return savedCode(stderr, cmd, resp.GetSaveError())
 }
 

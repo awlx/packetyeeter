@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -118,7 +119,16 @@ func rulesPushCmd(args []string, stdout, stderr io.Writer) int {
 	}
 	fmt.Fprintf(stdout, "Pushed %s to scope %q; %d scrub collector(s) were sent the set\n",
 		describeRules(rs.GetRules()), rs.GetScope(), ack.GetCollectors())
+	warnUntracked(stderr, rs.GetRules(), ack.GetCollectors(), ack.GetConnectionCollectors())
 	return 0
+}
+
+// warnUntracked says when scrub collectors were not sent the UNESTABLISHED
+// rules among those added.
+func warnUntracked(stderr io.Writer, added []*apiv1.Rule, collectors, tracking uint32) {
+	if tracking < collectors && slices.ContainsFunc(added, scrubrules.NeedsConnections) {
+		fmt.Fprintf(stderr, "Warning: the UNESTABLISHED rules went to %d of them only; the others run without -scrub-connections\n", tracking)
+	}
 }
 
 // rulesDiffCmd compares a rule file with the analyzer's persisted rule state.

@@ -25,7 +25,8 @@ type FingerprintKey struct {
 	TTLBucket  uint8
 	Dropped    uint8
 	Family     uint8 // 0 IPv4, 1 IPv6
-	Pad        uint8
+	// A *_UNESTABLISHED rule found no connection for the packets.
+	Unestablished uint8
 }
 
 // DstIP returns the destination as a 4- or 16-byte address.

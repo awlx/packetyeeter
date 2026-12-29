@@ -384,6 +384,8 @@ type collectorStream struct {
 	abort context.CancelCauseFunc
 
 	role atomic.Value // string, from the collector's role signal
+	// connections: the role signal said the collector tracks connections.
+	connections atomic.Bool
 	// status is the last SIGNAL_SCRUB_STATUS, nil before the first.
 	status atomic.Pointer[scrubStatusReport]
 	// statusProblems are the errors last reported, so that only changes are
@@ -410,7 +412,7 @@ type collectorStream struct {
 	// for one more send that covers them all.
 	syncMu      sync.Mutex
 	syncing     bool
-	syncWaiters []chan<- error
+	syncWaiters []chan<- ruleSyncResult
 }
 
 // errCommandSendStalled ends a collector stream whose Send did not return in
