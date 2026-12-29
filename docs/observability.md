@@ -427,7 +427,10 @@ time:
 - `packetyeeter_scrub_rule_matches_total{action}` (counter): packets matching a
   runtime rule, by its action (`drop`, `rate_limit`, `pass`). Rate-limited
   packets count whether or not they were over the rate, and also when the
-  allowlist exempts them from it. Rule drops (and, in
+  allowlist exempts them from it. Packets from a blocked source may count as
+  blocked instead (incident reason `blocked_ip` or `policy_block`) when more
+  than 4 rules cover the destination, because the source is then checked first;
+  a `pass` rule still wins. Rule drops (and, in
   monitor mode, would-be drops) are also logged as incidents with reason
   `rule_match`, sampled like all incidents.
 - `packetyeeter_scrub_settings_overridden` (gauge): built-in filter settings
