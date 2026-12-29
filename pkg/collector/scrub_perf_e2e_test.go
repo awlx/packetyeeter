@@ -223,7 +223,8 @@ func TestScrubEmptyTablesTakeEffect(t *testing.T) {
 					if err := m.SyncAllowlist([]*net.IPNet{host(fam.src)}); err != nil {
 						t.Fatal(err)
 					}
-					check(tc.name+" with the source allowlisted", false)
+					// The allowlist suppresses blocks and policies, but not DROP rules.
+					check(tc.name+" with the source allowlisted", tc.name == "rule")
 					clearMap(t, allowlist)
 					check(tc.name+" after leaving the allowlist", true)
 					if err := tc.del(); err != nil {
