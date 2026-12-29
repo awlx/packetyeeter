@@ -58,9 +58,9 @@ type Fingerprint struct {
 
 // fpCounter mirrors struct fp_counter.
 type fpCounter struct {
-	Packets    uint64
-	Bytes      uint64
-	SynsSample uint64 // low 48 bits: syns; high 16: sample
+	Packets     uint32
+	Syns        uint32
+	BytesSample uint64 // low 48 bits: bytes; high 16: sample
 }
 
 // fpOverflow mirrors struct fp_overflow.
@@ -194,12 +194,12 @@ func sumFingerprints(keys []FingerprintKey, perCPU []fpCounter, cpus int) []Fing
 	for i, k := range keys {
 		fp := Fingerprint{Key: k}
 		for _, v := range perCPU[i*cpus : (i+1)*cpus] {
-			fp.Packets += v.Packets
-			fp.Bytes += v.Bytes
-			fp.Syns += v.SynsSample & (1<<48 - 1)
+			fp.Packets += uint64(v.Packets)
+			fp.Bytes += v.BytesSample & (1<<48 - 1)
+			fp.Syns += uint64(v.Syns)
 			// CPUs differ only if a rule changed the rate meanwhile, or in
 			// having seen no packet (0).
-			fp.Sample = max(fp.Sample, uint32(v.SynsSample>>48))
+			fp.Sample = max(fp.Sample, uint32(v.BytesSample>>48))
 		}
 		if fp.Packets > 0 {
 			out = append(out, fp)
@@ -209,7 +209,7 @@ func sumFingerprints(keys []FingerprintKey, perCPU []fpCounter, cpus int) []Fing
 }
 
 // FingerprintOverflow returns the packets not fingerprinted because the
-// active map was full (or an insert failed), summed over CPUs.
+// active map or their bucket was full (or an insert failed), summed over CPUs.
 func (m *Maps) FingerprintOverflow() (uint64, error) {
 	if m.FPOverflow == nil {
 		return 0, errors.New("fingerprint_overflow map not loaded")

@@ -453,7 +453,8 @@ time:
   in the last `-fingerprint-interval`, before the caps.
 - `packetyeeter_scrub_fingerprint_overflow_total` (counter): packets not
   fingerprinted because the map was full (a new bucket that did not fit), or,
-  rarely, because the insert lost a bucket-lock race. A full map or a
+  rarely, because the insert lost a bucket-lock race or a bucket reached 2^32
+  packets on one CPU within an interval. A full map or a
   timed-out bucket lock stops new buckets on that CPU until the next interval;
   existing buckets keep counting. A rising rate is expected under spoofed-source floods; the sent top buckets
   then reflect the earliest traffic of each interval.

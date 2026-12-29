@@ -8,6 +8,7 @@ package collector
 
 import (
 	"encoding/binary"
+	"math"
 	"math/rand/v2"
 	"net"
 	"testing"
@@ -264,6 +265,54 @@ func TestScrubFingerprintMapFull(t *testing.T) {
 	}
 	if after, _ := maps.FingerprintOverflow(); after != over {
 		t.Errorf("overflow rose from %d to %d with a drained map", over, after)
+	}
+}
+
+// A bucket that reaches 2^32 packets on one CPU keeps its count, and the rest go
+// to the overflow counter.
+func TestScrubFingerprintBucketFull(t *testing.T) {
+	l, prog := loadScrubForTest(t, true)
+	maps := l.GetMaps()
+	f := newFingerprinter(maps)
+	if err := f.start(); err != nil {
+		t.Fatal(err)
+	}
+	pkt := fpPacket{src: net.ParseIP("198.51.100.1"), dst: net.ParseIP("192.0.2.10"), proto: 17, ttl: 64, sport: 1, dport: 53, payload: 32}
+	runPacket(t, prog, pkt.frame())
+
+	type counter struct { // struct fp_counter
+		Packets, Syns uint32
+		BytesSample   uint64
+	}
+	var key ebpf.FingerprintKey
+	var perCPU []counter
+	if it := maps.FingerprintsA.Iterate(); !it.Next(&key, &perCPU) {
+		t.Fatalf("no bucket: %v", it.Err())
+	}
+	for i := range perCPU {
+		perCPU[i] = counter{Packets: math.MaxUint32 - 2, BytesSample: 1<<48 | 1000}
+	}
+	if err := maps.FingerprintsA.Put(key, perCPU); err != nil {
+		t.Fatal(err)
+	}
+	for range 5 {
+		runPacket(t, prog, pkt.frame())
+	}
+	over, err := maps.FingerprintOverflow()
+	if err != nil {
+		t.Fatal(err)
+	}
+	fps, _, err := f.flip()
+	if err != nil || len(fps) != 1 {
+		t.Fatalf("%d buckets, err %v; want 1", len(fps), err)
+	}
+	seeded := uint64(len(perCPU)) * (math.MaxUint32 - 2)
+	if got := fps[0].Packets + over; got != seeded+5 {
+		t.Errorf("%d packets in the bucket and %d in the overflow counter, want %d in all", fps[0].Packets, over, seeded+5)
+	}
+	// Runs may land on different CPUs, each with room for two.
+	if fps[0].Packets == seeded || len(perCPU) == 1 && over != 3 {
+		t.Errorf("%d packets added to the bucket, %d to the overflow counter", fps[0].Packets-seeded, over)
 	}
 }
 

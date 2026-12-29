@@ -2844,11 +2844,14 @@ struct fp_key {
 
 // syns are the TCP SYNs without ACK among the packets. Not part of the key, so
 // that they do not take buckets of their own. sample is the rate (one in N) that
-// packets was scaled up by last.
+// packets was scaled up by last. Kept to 16 bytes: at 24, a flood that a rule
+// drops costs about 5% more, since some counters span two cache lines. packets
+// cannot wrap, see fp_add, and is never below syns; 2^32 packets of at most 65535
+// bytes fit in 48 bits.
 struct fp_counter {
-    __u64 packets;
-    __u64 bytes;
-    __u64 syns   : 48;
+    __u32 packets;
+    __u32 syns;
+    __u64 bytes  : 48;
     __u64 sample : 16;
 };
 
@@ -2879,23 +2882,30 @@ struct {
     __type(value, struct fp_overflow);
 } fingerprint_overflow SEC(".maps");
 
+// Fails if the counter has no room, after 2^32 packets on one CPU and interval.
+static __always_inline int fp_add(struct fp_counter *c, __u64 len, __u32 packets, __u32 syns) {
+    __u32 sum = c->packets + packets;
+    if (sum < packets)
+        return 0;
+    c->packets = sum;
+    c->syns += syns;
+    c->bytes += len;
+    c->sample = packets;
+    return 1;
+}
+
 // packets and len are already scaled up by the sampling rate, so packets is that
 // rate.
 static __always_inline void fp_bump(void *map, struct fp_key *k, __u64 len, __u32 gen, __u32 packets, __u32 syns) {
     struct fp_counter *c = bpf_map_lookup_elem(map, k);
-    if (c) {
-        c->packets += packets;
-        c->bytes += len;
-        c->syns += syns;
-        c->sample = packets;
+    if (c && fp_add(c, len, packets, syns))
         return;
-    }
     __u32 zero = 0;
     struct fp_overflow *o = bpf_map_lookup_elem(&fingerprint_overflow, &zero);
     // A failing insert takes a bucket lock and scans every CPU's free list;
     // under a spoofed-source flood that would hit every packet, so stop trying
     // until the next generation.
-    if (o && o->full_gen == gen) {
+    if (o && (c || o->full_gen == gen)) {
         o->packets += packets;
         return;
     }
@@ -2907,12 +2917,8 @@ static __always_inline void fp_bump(void *map, struct fp_key *k, __u64 len, __u3
     // not have its count overwritten.
     if (err == -FP_EEXIST) {
         c = bpf_map_lookup_elem(map, k);
-        if (c) {
-            c->packets += packets;
-            c->bytes += len;
-            c->syns += syns;
-            c->sample = packets;
-        }
+        if (c)
+            fp_add(c, len, packets, syns);
         return;
     }
     if (o) {

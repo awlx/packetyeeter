@@ -1500,7 +1500,7 @@ apply in scrub mode.
 
 Cost: one hash lookup per packet (an insert for a new bucket), less with
 [sampling](#sampling). The two maps
-hold 65,536 buckets each and preallocate their per-CPU counters, about 3 MiB
+hold 65,536 buckets each and preallocate their per-CPU counters, about 2 MiB
 per CPU in total (nothing with `-fingerprint-interval 0`).
 
 Limitation: with spoofed sources, every random source /24 is a new bucket, so
