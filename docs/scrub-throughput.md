@@ -61,7 +61,7 @@ Node set-up:
    `packetyeeter-collector -mode scrub -i <outside> -inside-if <inside> -analyzer-addr <analyzer>`.
 5. The per-source UDP limit (2500 pps) drops single-source UDP streams, so
    vary the source address over a large range in every profile. Do not
-   allowlist the generator instead: allowlisted sources skip rule matching.
+   allowlist the generator instead: allowlisted sources skip the per-source checks.
 
 ### TRex (stateless)
 
@@ -144,6 +144,27 @@ Kernel counters, to cross-check and to find losses outside `xdp_scrub`:
 | NIC | CPU | Kernel | Scenario | Packet size | Rules | Forward Mpps | Drop Mpps | Notes |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | | | | | | | | | |
+
+## Regression check
+
+`make scrub-regress` (`scripts/scrub_regress.sh [verdicts|speed|all] [base ref]`)
+compares `xdp_scrub` in the working tree with a base commit, `origin/main` by
+default, on the kernel it runs on. It needs root, Linux 6.0+, clang, libbpf
+headers and iproute2, and only touches a network namespace of its own.
+
+- `verdicts` sends 240,000 generated packets (valid, malformed, fragmented,
+  IPv4 and IPv6, against random rules, blocks, policies and SYN cookies)
+  through both builds and fails if any verdict or output frame differs, or any
+  of the counters, tracked handshakes and fingerprints. The per-source limits
+  are lifted, since they depend on timing; they have their own tests. A change
+  that alters verdicts on purpose fails here: check that the listed packets are
+  the intended ones and say so in the PR.
+- `speed` measures typical and hostile traffic in alternating runs and fails if
+  a scenario is slower by more than `MAX_PCT` (30) percent plus `MAX_NS` (25)
+  ns per packet. On shared machines smaller differences are noise.
+
+CI runs both on pull requests. `speed` does not block there, because hosted
+runners vary too much.
 
 ## Program cost per packet
 

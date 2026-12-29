@@ -21,6 +21,9 @@ type LoaderConfig struct {
 	Connections  uint32
 
 	ConnectionFloodPPS uint32
+
+	HandshakeSample   uint32
+	FingerprintSample uint32
 }
 
 type Loader struct {

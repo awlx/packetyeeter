@@ -39,6 +39,8 @@ func main() {
 		handshakeLRU    = flag.String("scrub-handshake-lru", "auto", "Scrub mode: LRU lists of the handshake maps: auto (per-CPU, sized for the online CPUs; common when that needs over 1M entries), percpu or common")
 		connections     = flag.Uint("scrub-connections", 0, "Scrub mode: TCP connections remembered per address family, so that DROP_UNESTABLISHED rules can drop packets of no known connection, e.g. 262144 (about 82 MiB); 0 = off")
 		connFloodPPS    = flag.Uint("scrub-connection-flood-pps", ebpf.DefaultConnectionFloodPPS, "Scrub mode: with -scrub-connections, the largest flood in packets/s during which connections that were already open are still learned; costs 8 bytes per packet, rounded up to a power of two")
+		handshakeSample = flag.Uint("scrub-handshake-sample", 1, "Scrub mode: track one in this many TCP handshakes and scale the reports up; a power of two up to 1024 (1 = all)")
+		fpSample        = flag.Uint("fingerprint-sample", 1, "Scrub mode: count one in this many packets in the fingerprints and scale the counts up; a power of two up to 1024 (1 = all)")
 		analyzerAddr    = flag.String("analyzer-addr", "127.0.0.1:9090", "Analyzer gRPC address")
 		analyzerTLSCA   = flag.String("analyzer-tls-ca", "", "PEM CA bundle that verifies the analyzer's certificate; enables TLS. Re-read on change")
 		analyzerTLSCert = flag.String("analyzer-tls-cert", "", "PEM client certificate for mTLS to the analyzer (requires -analyzer-tls-key and -analyzer-tls-ca). Re-read on change")
@@ -146,6 +148,9 @@ func main() {
 		ScrubConnections:  uint32(min(*connections, math.MaxUint32)),
 
 		ScrubConnectionFloodPPS: uint32(min(*connFloodPPS, math.MaxUint32)),
+
+		ScrubHandshakeSample: uint32(min(*handshakeSample, math.MaxUint32)),
+		FingerprintSample:    uint32(min(*fpSample, math.MaxUint32)),
 	}
 
 	coll, err := collector.New(cfg, logger)

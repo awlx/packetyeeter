@@ -1,5 +1,92 @@
 # PacketYeeter Changelog
 
+## 2026-12-27 - Container images on Debian 13 (trixie)
+
+- The `packetyeeter-analyzer` and `packetyeeter-collector` images, and their
+  builder stage, moved from Debian 12 (bookworm) to Debian 13 (trixie). Images
+  published from `main` since this change use it; the `v0.2.0` images are still
+  bookworm.
+- If you build on top of these images, `apt-get` now installs trixie packages
+  and the C library is glibc 2.41 instead of 2.36.
+- The eBPF object in the collector image is now compiled with clang 19 instead
+  of 14. CI builds these images but does not load that object into a kernel, so
+  update one collector host first.
+- Standalone binaries and `.deb` packages are built outside these images and
+  are not affected.
+
+## 2026-12-26 - Security: DROP rules apply to allowlisted sources
+
+Only scrub mode changes.
+
+- Runtime `DROP` rules now also drop packets from allowlisted sources. Before,
+  anyone who faked an allowlisted source address passed every rule. The
+  allowlist still skips `RATE_LIMIT` rules, the block list, `-policy`, the
+  per-source rate limits, the TCP flag check and SYN cookies.
+- Splitting the TCP header over fragments, or burying it behind IPv6 extension
+  headers, does not hide a packet from these rules.
+
+**Stricter by default.** A broad `DROP` rule can now hit your own monitoring or
+peers. Check the active rules before upgrading, and put a narrow `PASS` rule in
+front where needed: see [Rules and the
+allowlist](docs/operations.md#rules-and-the-allowlist).
+
+## 2026-12-26 - Security: stricter packet checks in scrub mode
+
+Upgrade scrub nodes. Host mode is not affected.
+
+- Rules on `pkt_len` trusted the length in the IP header, so a flood of large
+  frames that declared a small length passed them. They now use the frame's
+  length when it is larger. Padding of minimum-size frames does not count.
+  Fingerprint sizes and bytes follow.
+- Packets with a source no other host can have (`0.0.0.0/8`, `127.0.0.0/8`,
+  multicast, broadcast, `::`, `::1`, IPv4-mapped, or the destination's own
+  address) were forwarded. They are now dropped as incident `malformed`, as are
+  packets whose IPv4 header runs past the end of the frame.
+- Packets with IPv4 options are no longer redirected in XDP. The filters still
+  apply, then the kernel forwards them, counted as
+  `packetyeeter_scrub_slow_path_total{reason="ip_options"}` and against
+  `-scrub-slow-path-pps`.
+- ICMPv6 types 133-137 to the node's own addresses skipped the block list and
+  `-policy` whatever their hop limit. Only packets with hop limit 255, which
+  all real neighbour discovery has, still do.
+- `-scrub-syn-cookies` now loads on kernels such as Linux 6.2, 6.5 and 6.8.
+  The program needed more stack than their verifier allows, so the collector
+  failed to start.
+
+**Stricter by default.** See [Packets scrub mode
+refuses](docs/operations.md#packets-scrub-mode-refuses) for checking a node in
+`-dry-run` first.
+
+## 2026-12-26 - Security: fragments no longer bypass the XDP filters
+
+Upgrade collectors in both modes. A sender could hide a packet from the filters
+by fragmenting it, or by marking it as a fragment:
+
+- IPv6: the headers behind a Fragment header were not inspected, except for UDP
+  directly behind it. ICMPv6 floods and bad TCP flags passed with a Fragment
+  header alone; with a Destination Options header after it, so did the UDP rate
+  limit, runtime rules and SYN cookies. First and atomic fragments now go
+  through the same checks as unfragmented packets.
+- IPv4: TCP split so that the first fragment ends inside the 20-byte TCP header
+  passed port and flag rules, the bad-flags check and SYN cookies.
+
+**Stricter by default.** These are now dropped, whatever `-udp-frag-mode` says:
+
+- TCP fragments that split the TCP header (IPv4 and IPv6);
+- IPv6 first fragments that end inside their extension headers or before the
+  end of the TCP or UDP header. For other protocols the upper-layer header is
+  not checked;
+- IPv6 packets with two Fragment headers.
+
+They are logged as incident `malformed`. With `-udp-frag-mode drop`, a later
+IPv6 fragment that starts inside the TCP header is logged as `udp_frag`, like
+every other IPv6 fragment that mode drops.
+
+ICMPv6 fragments now count against the ICMP limit, as IPv4 ones already did.
+Ordinary fragmented traffic is not affected. See
+[Fragments](docs/operations.md#fragments) for checking a node in `-dry-run`
+first.
+
 ## 2026-12-26 - Scrub evidence blocks only proven source addresses
 
 **Behaviour change for scrub mode.** A scrub node sees no replies and cannot
@@ -96,7 +183,8 @@ answer.
 - Off by default twice: collectors need the new flag `-scrub-connections N`
   (memory allocated at start, about 82 MiB for 262144; for floods over 4 Mpps
   per node raise `-scrub-connection-flood-pps`), and nothing is tracked
-  for a destination without a rule. Update the analyzer before pushing these
+  for a destination without a rule. Like `DROP`, the rules also apply to
+  allowlisted sources. Update the analyzer before pushing these
   rules. It leaves them out for collectors that do not track connections;
   `connection_collectors` in the responses of `PushRules` and `UpdateRules`
   counts those that do.
@@ -106,6 +194,38 @@ answer.
 - `WatchDecisions` no longer shows a changed rule set while no scrub collector
   is connected, and shows these rules only if a connected one tracks
   connections. An event still means an attempt to send, not a delivery.
+
+## 2026-12-25 - Faster scrub mode under floods
+
+`xdp_scrub` spends less time per packet. Program time against the previous
+version, IPv4, 4 vCPU cloud VM without a NIC (`scripts/scrub_regress.sh`):
+
+| Traffic | before | after |
+| --- | --- | --- |
+| UDP flood, random sources | 1028 ns | 441 ns |
+| SYN flood, random sources | 1053 ns | 662 ns |
+| SYN flood, `-scrub-handshake-sample 16` | – | about 410 ns |
+| SYN flood, also `-fingerprint-sample 16` | – | about 240 ns |
+| Clean UDP / TCP | 310 / 310 ns | 229 / 210 ns |
+| 32 rules, port does not match | 420 ns | 220 ns |
+| 32 rules, only the source does not match | 650 ns | 710 ns |
+| Blocked source, 32 rules | 600 ns | 79 ns |
+
+- A source enters the UDP/ICMP rate maps only once it sends over an eighth of
+  the limit (at most 64 packets) in about a second. A new source may get that
+  many packets more through in its first second; nothing is limited earlier
+  than before. In scrub mode these maps hold 1M sources each instead of 3M.
+- New `-scrub-handshake-sample` and `-fingerprint-sample` record one in N
+  handshakes and packets and scale the reports up. Off by default. See
+  [docs/operations.md](docs/operations.md#sampling).
+- With more than 4 rules on a destination, the block list and `-policy` are
+  checked before the rules. `pass` rules still override both, but a packet from
+  a blocked source that also matches a `drop` or `rate_limit` rule now counts as
+  blocked, not as a rule match.
+- Lookups in empty tables (allowlist, policy, block list, rules) are skipped.
+- `make scrub-regress` compares the verdicts and speed of `xdp_scrub` with a
+  base commit; CI runs it on pull requests.
+- Host mode is unchanged.
 
 ## 2026-12-19 - Go 1.27.5 and module refresh
 

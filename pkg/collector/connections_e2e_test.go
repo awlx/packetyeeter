@@ -9,6 +9,7 @@ package collector
 import (
 	"math"
 	"math/rand"
+	"net"
 	"net/netip"
 	"testing"
 	"time"
@@ -376,6 +377,47 @@ func TestScrubConnectionsRSTSkipsCookieCheck(t *testing.T) {
 				t.Fatal(err)
 			}
 			wantDrop("RST before a PASS rule", s.frame())
+		})
+	}
+}
+
+// A flood can fake an allowlisted source, so the rule applies to it as DROP does.
+func TestScrubConnectionsAllowlisted(t *testing.T) {
+	for _, f := range connFamilies {
+		t.Run(f.name, func(t *testing.T) {
+			m, prog := loadConnScrub(t, true, f.prefix, countUnest, dropUnest)
+			if err := m.SetSynCookies(ebpf.SynCookieConfig{Mode: ebpf.SynCookiesOn, TTL: time.Minute}); err != nil {
+				t.Fatal(err)
+			}
+			bits := f.src.BitLen()
+			if err := m.SyncAllowlist([]*net.IPNet{{IP: f.src.AsSlice(), Mask: net.CIDRMask(bits, bits)}}); err != nil {
+				t.Fatal(err)
+			}
+			check := func(what string, frame []byte, drop bool) {
+				t.Helper()
+				if v, _ := run(t, prog, frame); v == xdpTX || (v == xdpDrop) != drop {
+					t.Errorf("%s: verdict %d, want drop=%v", what, v, drop)
+				}
+			}
+			seg := func(sport uint16, flags uint8, seq uint32) []byte {
+				return tcpSeg{src: f.src, dst: f.dst, sport: sport, dport: 443, flags: flags, seq: seq, ack: 9}.frame()
+			}
+			check("SYN", seg(8000, tcpSYN, 42), false) // not challenged
+			check("handshake ACK", seg(8000, tcpACK, 43), false)
+			check("data", seg(8000, tcpACK, 1<<30), false)
+			check("ACK of no connection", seg(8001, tcpACK, 7), true)
+			check("its retransmission", seg(8001, tcpACK, 7), false)
+			// Without a challenge there is no cookie a RST could carry.
+			check("SYN before a RST", seg(8002, tcpSYN, 42), false)
+			check("RST after a SYN", seg(8002, tcpRST, 1<<30), true)
+
+			// The first 8 bytes of a TCP header, so its flags are not seen.
+			ack := vTCP(8000, tcpACK)[:8]
+			tiny := vIPv4Frag(6, f.src.AsSlice(), f.dst.AsSlice(), ipv4MoreFragments, ack)
+			if f.src.Is6() {
+				tiny = vIPv6(ipv6FragmentNext, f.src.AsSlice(), f.dst.AsSlice(), vIPv6Frag(6, 0, true, ack))
+			}
+			check("split TCP header", tiny, true)
 		})
 	}
 }

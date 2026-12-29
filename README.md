@@ -18,7 +18,7 @@ PacketYeeter is a high-performance, eBPF-based DDoS protection and traffic filte
     *   Each detection is classified by scan type and reported to the analyzer as a `SIGNAL_BAD_FLAGS` signal (previously these drops were kernel-only and invisible outside `packetyeeter_tcp_bad_flags_blocks_total`). Repeat offenders accumulate reputation penalties and can be banned via the same feedback loop used for other floods.
 
 3.  **IP Allowlist (CIDR Support)**
-    *   Protect specific IPs or ranges (CIDR notation) from ever being blocked.
+    *   Protect specific IPs or ranges (CIDR notation) from ever being blocked. In scrub mode, runtime `DROP` rules still apply to them (see [Rules and the allowlist](docs/operations.md#rules-and-the-allowlist)).
     *   Allowlisted CIDRs are synced into kernel-space LPM trie maps (`allowlist_v4`/`allowlist_v6`) at startup and updated dynamically when the analyzer pushes allowlist commands, so the XDP program bypasses matching traffic directly; the collector's userspace block-decision path also honors the same list as a second layer of defense. (TC-side handshake/latency tracking still observes allowlisted traffic — it only tracks state, it never blocks.)
     *   Supports both IPv4 and IPv6 CIDRs.
 
@@ -226,7 +226,9 @@ The `AnalyzerService` gRPC contract (`api/proto/v1/packetyeeter.proto`) exposes 
     **Testing tiers**:
     - `make portable-test` — unit/integration tests that don't need Linux/eBPF; runs anywhere.
     - `make e2e-test` — spins up a real `haproxy` binary (must be on `PATH`) and drives it against the collector's HAProxy peer-protocol listener and SPOE agent to validate wire compatibility. Portable to any OS with `haproxy` installed; no kernel/eBPF required.
-    - `make e2e-ebpf-test` — loads and attaches the real eBPF/XDP program to a scratch dummy interface and verifies that a block command from the analyzer is written to and readable from the real kernel map. Requires Linux, root, and the compiled BPF object (`make bpf`); not portable.
+    - `make e2e-scrub-kernel-test` — runs `xdp_scrub` on generated packets in the kernel: rules, SYN cookies, rate limits, sampling. Requires Linux 6.0+ and root.
+    - `make scrub-regress` — compares the verdicts and speed of `xdp_scrub` with a base commit (default `origin/main`). Requires Linux, root and `iproute2`; see [docs/scrub-throughput.md](docs/scrub-throughput.md#regression-check).
+    - `make e2e-ebpf-test` — loads and attaches the real eBPF/XDP program to a scratch dummy interface and verifies that a block command from the analyzer is written to and readable from the real kernel map, then runs crafted and fragmented packets through the real XDP programs and checks the verdicts. Requires Linux, root, and the compiled BPF object (`make bpf`); not portable.
 
 3.  **Remote deployment** with `deploy.sh`:
     ```bash
@@ -264,7 +266,8 @@ The `AnalyzerService` gRPC contract (`api/proto/v1/packetyeeter.proto`) exposes 
       Build locally with `make install-nfpm packages`.
     - Docker images at `ghcr.io/awlx/packetyeeter-analyzer` and
       `ghcr.io/awlx/packetyeeter-collector`, tagged `main`/commit SHA from
-      `main` pushes, and `<tag>`/`latest`/commit SHA from version tags. Build
+      `main` pushes, and `<tag>`/`latest`/commit SHA from version tags. They are
+      based on Debian 13 (trixie), the `v0.2.0` images on Debian 12. Build
       locally with `docker build --target analyzer .` or
       `docker build --target collector .`. The collector image needs to run
       with the same capabilities as the systemd unit below (`NET_ADMIN`,
@@ -317,6 +320,8 @@ sudo ./packetyeeter-collector -i eth0 -analyzer-addr 127.0.0.1:9090
 | `-scrub-connections` | `0` | Scrub mode: TCP connections remembered per address family, so that `DROP_UNESTABLISHED` rules can drop packets of no known connection (ACK floods), e.g. `262144` (about 82 MiB). `0` = off. See [connection tracking](docs/operations.md#connection-tracking). |
 | `-scrub-connection-flood-pps` | `4000000` | Scrub mode, with `-scrub-connections`: the largest flood in packets/s during which connections that were already open are still learned (8 bytes per packet, rounded up to a power of two). |
 | `-scrub-handshake-lru` | `auto` | Scrub mode: LRU lists of the handshake maps. `auto` uses per-CPU lists sized for the online CPUs, or one common list when that would need over 1M entries per family; `percpu` or `common` force one. See [scrub handshakes](docs/operations.md#scrub-mode). |
+| `-scrub-handshake-sample` | `1` | Scrub mode: track one in this many TCP handshakes (a power of two up to 1024) and scale the incomplete-handshake reports up. `1` = all. Cheaper under SYN floods, but slow sources go unnoticed; see [sampling](docs/operations.md#sampling). |
+| `-fingerprint-sample` | `1` | Scrub mode: count one in this many packets (a power of two up to 1024) in the fingerprints and scale the counts up. `1` = all. |
 | `-analyzer-addr` | `127.0.0.1:9090` | Analyzer gRPC address to connect to. |
 | `-analyzer-tls-ca` | `""` | PEM CA bundle that verifies the analyzer's certificate. Enables TLS to the analyzer; unset = plaintext. See [TLS and mTLS](docs/operations.md#tls-and-mtls). |
 | `-analyzer-tls-cert` | `""` | PEM client certificate for mTLS. Requires `-analyzer-tls-key` and `-analyzer-tls-ca`. |
@@ -326,14 +331,14 @@ sudo ./packetyeeter-collector -i eth0 -analyzer-addr 127.0.0.1:9090
 | `-spoe-port` | `9876` | HAProxy SPOE agent port. |
 | `-socket` | `/var/run/packetyeeter-collector.sock` | UNIX socket for `yeetctl`. |
 | `-geoip-asn` | `""` | Path to `GeoLite2-ASN.mmdb` for ASN enrichment. |
-| `-allowlist` | `""` | Comma-separated CIDRs to bypass all filtering (IPv4/IPv6), at most 1024 per family. The collector refuses to start if they do not fit. |
+| `-allowlist` | `""` | Comma-separated CIDRs to bypass filtering (IPv4/IPv6), at most 1024 per family. Runtime `DROP` rules in scrub mode still apply. The collector refuses to start if they do not fit. |
 | `-policy` | `""` | Comma-separated per-CIDR policy overrides as `CIDR=action` (`block` or `monitor`), e.g. `203.0.113.0/24=block,198.51.100.0/24=monitor`; at most 1024 per family. The collector refuses to start if they do not fit. |
 | `-block-duration` | `5m` | Default duration to keep an IP blocked. `0` or a negative value keeps each block until an unblock command removes it. |
 | `-poll-interval` | `1s` | How often to poll the eBPF maps. |
 | `-signal-queue-size` | `10000` | Collector → analyzer signal queue size. |
 | `-egress-accounting` | `false` | Enable per-client eBPF TC egress byte counters. Required for the analyzer's sustained-download **volume** path; off by default because it adds two per-client maps and a counter update per egress packet. |
 | `-egress-min-bytes` | `1048576` | Minimum bytes accumulated in one poll interval before a client is reported to the analyzer. Keeps ordinary browsing out of the signal stream. |
-| `-udp-frag-mode` | `rate` | Fragmented UDP / IPv6 Fragment policy: `rate` (default) rate-limits instead of hard-dropping solely for fragmentation; `drop` restores the legacy unconditional drop. |
+| `-udp-frag-mode` | `rate` | Fragmented UDP / IPv6 Fragment policy: `rate` (default) rate-limits instead of hard-dropping solely for fragmentation; `drop` restores the legacy unconditional drop. See [Fragments](docs/operations.md#fragments). |
 | `-dry-run` | `false` | Monitor mode: the collector's own kernel-space detections (bad flags, SYN-flood blocklist, ICMP/UDP rate limits) log/count but never drop traffic. Independent of the analyzer's `-dry-run`, which only suppresses BLOCK commands sent back over gRPC. |
 | `-v` | `false` | Verbose logging. |
 

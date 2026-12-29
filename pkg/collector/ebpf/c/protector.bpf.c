@@ -109,7 +109,7 @@ struct bad_flags_info {
 #define INCIDENT_UDP_RATE     4 // UDP rate limit exceeded
 #define INCIDENT_UDP_FRAG     5 // Fragmented UDP/IPv6 fragment extension header
 #define INCIDENT_BAD_FLAGS    6 // SYN+FIN / Xmas / NULL scan TCP flags
-#define INCIDENT_MALFORMED    7 // Unparseable/over-limit headers (fail-closed drop)
+#define INCIDENT_MALFORMED    7 // Unparseable/over-limit headers, TCP header split by fragmentation, impossible source (fail-closed drop)
 #define INCIDENT_RULE_MATCH   8 // Scrub-mode runtime rule (DROP, or RATE_LIMIT over its rate)
 
 struct incident_event {
@@ -334,9 +334,10 @@ struct {
 //   6 = scrub mode: fingerprint generation (0 = off; parity selects the map)
 //   7-11 = scrub mode: SYN cookies (see CONFIG_KEY_SC_*)
 //   12 = do not check TCP flags (nonzero = off)
+//   13 = scrub mode: tables known to be empty (see SCRUB_EMPTY_*)
 struct {
     __uint(type, BPF_MAP_TYPE_ARRAY);
-    __uint(max_entries, 13);
+    __uint(max_entries, 14);
     __type(key, __u32);
     __type(value, __u32);
 } config_map SEC(".maps");
@@ -383,10 +384,81 @@ struct event_metadata {
 
 // --- Helpers ---
 
+// Hash for picking slots and samples. The sum over all words i of
+// scrub_hash_keys[i] * word[i] (mod 2^64) plus a key, of which the top 32 bits
+// are used, is strongly universal: without the keys, any two different inputs
+// collide only by chance, however they were chosen. That needs a key of its own
+// for every word, so callers number the words, from 1. The loader sets random
+// keys on each load.
+#define HASH_KEYS 10
+volatile const __u64 scrub_hash_keys[HASH_KEYS] = {};
+
+static __always_inline __u64 hash_mix(__u64 h, const int i, __u32 w) {
+    return h + scrub_hash_keys[i] * w;
+}
+
+static __always_inline __u64 hash_v6(__u64 h, const int i, struct in6_addr *a) {
+    h = hash_mix(h, i, a->in6_u.u6_addr32[0]);
+    h = hash_mix(h, i + 1, a->in6_u.u6_addr32[1]);
+    h = hash_mix(h, i + 2, a->in6_u.u6_addr32[2]);
+    return hash_mix(h, i + 3, a->in6_u.u6_addr32[3]);
+}
+
+// Scrub mode only: admission to the per-source rate maps. A flood from random
+// sources would insert into (and, once full, evict from) an LRU on every
+// packet, for sources that each send a packet or two. Sources therefore count
+// in a fixed array of hashed slots first and enter the LRU only once their
+// slot passes a small share of the limit. Sources sharing a slot are admitted
+// early; that only costs an insert, since the limit is always enforced on the
+// source's own LRU count. The slots are shared by all CPUs, so spreading one
+// source over RX queues does not keep it out.
+#define RATE_GATE_BITS  20
+#define RATE_GATE_SLOTS (1 << RATE_GATE_BITS)
+// Upper bound on the packets per window a source may send untracked. Userspace
+// does not see them either and reports a flood from 1000 pps (rateMinFloodPPS),
+// so this is how far over that a new source's first second can go unreported.
+// Floods from random sources pass the gate from RATE_GATE_SLOTS * 64 = 67M pps.
+#define RATE_GATE_MAX   64
+
+struct rate_gate_slot {
+    __u32 window;
+    __u32 count;
+};
+
+struct {
+    __uint(type, BPF_MAP_TYPE_ARRAY);
+    __uint(max_entries, RATE_GATE_SLOTS);
+    __type(key, __u32);
+    __type(value, struct rate_gate_slot);
+} rate_gate SEC(".maps");
+
+static __always_inline int rate_gate_admits(__u32 hash, __u32 limit, __u64 now) {
+    __u32 quiet = limit >> 3;
+    if (quiet > RATE_GATE_MAX)
+        quiet = RATE_GATE_MAX;
+    __u32 idx = hash >> (32 - RATE_GATE_BITS);
+    struct rate_gate_slot *slot = bpf_map_lookup_elem(&rate_gate, &idx);
+    if (!slot)
+        return 1;
+    // About one second. CPUs racing over a new window lose a few counts.
+    __u32 window = now >> 30;
+    if (slot->window != window) {
+        slot->window = window;
+        slot->count = 0;
+    }
+    if (slot->count >= quiet)
+        return 1;
+    __sync_fetch_and_add(&slot->count, 1);
+    return 0;
+}
+
 // Check rate limit. Returns 1 if limit exceeded (block), 0 if OK.
+// gated: a source not in the map yet must first pass rate_gate_admits, so a
+// new source may send up to limit/8 packets more in its first window.
 // When first_trip is non-NULL it is set to 1 only on the first packet in the
 // current 1s window that crossed the limit (edge-triggered incident signal).
-static __always_inline int check_rate_limit(void *map, void *key, __u32 limit, __u64 now, __u8 *first_trip) {
+static __always_inline int check_rate_limit(void *map, void *key, __u32 limit, __u64 now, __u8 *first_trip,
+                                            const int gated, __u32 hash) {
     if (first_trip)
         *first_trip = 0;
     struct rate_limit *rate = bpf_map_lookup_elem(map, key);
@@ -427,6 +499,8 @@ static __always_inline int check_rate_limit(void *map, void *key, __u32 limit, _
             return 0;
         }
     } else {
+        if (gated && !rate_gate_admits(hash, limit, now))
+            return 0;
         struct rate_limit new_rate = { .last_time = now, .count = 1, .incident_emitted = 0 };
         bpf_map_update_elem(map, key, &new_rate, BPF_ANY);
         return 0;
@@ -469,6 +543,22 @@ static __always_inline struct tcphdr *ipv4_tcp_header(struct iphdr *ip, void *da
     if ((void *)(tcp + 1) > data_end)
         return 0;
     return tcp;
+}
+
+// ipv4_tiny_tcp_frag reports a TCP fragment that splits the 20-byte TCP header:
+// a first fragment that ends inside it, or a later one that starts inside it
+// (RFC 1858, RFC 3128). Real senders do not produce these: it would take a
+// link with an MTU below 100 bytes. But the receiver reassembles them into a segment whose ports
+// and flags no check has seen. The declared length decides, not the frame's:
+// bytes behind the IP packet (Ethernet padding) are the sender's to choose and
+// must not pass for the rest of the header.
+static __always_inline int ipv4_tiny_tcp_frag(struct iphdr *ip) {
+    __u16 frag = bpf_ntohs(ip->frag_off);
+    if (ip->protocol != IPPROTO_TCP || !(frag & (IP_MF | IP_OFFSET)))
+        return 0;
+    if (frag & IP_OFFSET)
+        return (frag & IP_OFFSET) * 8 < sizeof(struct tcphdr);
+    return bpf_ntohs(ip->tot_len) < ip->ihl * 4 + sizeof(struct tcphdr);
 }
 
 // Per-CPU emission budgets. Under a multi-Mpps flood the program would
@@ -549,14 +639,15 @@ static __always_inline __u32 udp_frag_mode(void) {
     return UDP_FRAG_MODE_RATE;
 }
 
-// IPv6 Fragment header (fixed 8 bytes). Used when parse_ipv6_l4 stops on a
-// Fragment extension so RATE mode can still rate-limit first-fragment UDP.
+// IPv6 Fragment header (fixed 8 bytes).
 struct ip6_frag_hdr {
     __u8 nexthdr;
     __u8 reserved;
     __be16 frag_off;
     __be32 identification;
 };
+
+#define IP6_FRAG_OFFSET 0xFFF8 // in bytes, after bpf_ntohs
 
 // account_egress_v4/v6 add this packet's length to the client's cumulative
 // counter. The add is atomic because the same client can be transmitted to from
@@ -793,60 +884,113 @@ static __always_inline __u8 estimate_payload_entropy(void *payload_start, void *
 // Count IPv6 extension headers
 // Generic IPv6 extension header: next-header byte + length in 8-octet units
 // (excluding the first 8 octets), matching Hop-by-Hop/Routing/Destination
-// Options. The Fragment header is a fixed 8 bytes and is reported to the caller
-// rather than skipped, so the fragment-drop policy still applies.
+// Options. The Fragment header is a fixed 8 bytes; its second byte is
+// reserved, not a length.
 struct ipv6_ext_hdr {
     __u8 next_hdr;
     __u8 hdr_ext_len;
 };
 
-// parse_ipv6_l4 walks the IPv6 extension-header chain to find the true
+// ipv6_l4_walk walks the IPv6 extension-header chain at l3_off to find the true
 // upper-layer protocol and the offset of its header. Dispatching on
 // ip6->nexthdr directly lets a single extension header hide the L4 protocol and
 // bypass every IPv6 check, so every L4 decision must run off this result.
 //
-// Returns 0 on success, setting *l4_proto, *l4_hdr, *ext_count. Success
-// includes the case of exactly MAX_IPV6_EXT_HEADERS extension headers followed
-// by a valid upper-layer protocol: the L4 discovered at the supported limit is
-// still dispatched. A Fragment header stops the walk and is returned as the
-// protocol.
+// Returns the L4 offset from the IPv6 header, with the protocol and
+// IPV6_L4_FRAG packed above it (see parse_ipv6_l4). Success includes the case
+// of exactly MAX_IPV6_EXT_HEADERS extension headers followed by a valid
+// upper-layer protocol: the L4 discovered at the supported limit is still
+// dispatched.
+//
+// A Fragment header sets IPV6_L4_FRAG. At offset 0 (a first fragment, or an
+// atomic one that is the whole packet) the walk continues behind it, as the
+// receiver does. A later fragment has no headers to walk: the protocol is then
+// IP6_EXT_FRAGMENT and the offset that of the Fragment header.
 //
 // Returns -1 only when the chain cannot be inspected: it is truncated (a header
-// runs past data_end) or it still carries an extension header after
-// MAX_IPV6_EXT_HEADERS have been walked (over-limit). The caller treats -1 as
+// runs past data_end), it still carries an extension header after
+// MAX_IPV6_EXT_HEADERS have been walked (over-limit), it has a second Fragment
+// header, or a first fragment ends before its TCP or UDP header does. RFC 7112
+// requires the whole chain in the first fragment. The caller treats -1 as
 // "cannot inspect" and fails closed in enforcement mode while honoring
 // monitor/dry-run mode.
-static __always_inline int parse_ipv6_l4(struct ipv6hdr *ip6, void *data_end,
-                                         __u8 *l4_proto, void **l4_hdr, __u8 *ext_count) {
+//
+// Global, returning a plain number, so the verifier checks the walk once and
+// the code behind it once instead of once per possible chain length.
+#define IPV6_L4_OFF_MASK    0x7FFF
+#define IPV6_L4_PROTO_SHIFT 16
+#define IPV6_L4_FRAG        (1 << 24)
+
+__attribute__((noinline)) int ipv6_l4_walk(struct xdp_md *ctx, __u32 l3_off) {
+    if (!ctx)
+        return -1;
+    void *data = (void *)(long)ctx->data;
+    void *data_end = (void *)(long)ctx->data_end;
+    // In asm for the reason given in scrub_ipv6_entry.
+    __u64 off = l3_off;
+    asm volatile("%0 &= 0x1f" : "+r"(off));
+    struct ipv6hdr *ip6 = data + off;
+    if ((void *)(ip6 + 1) > data_end)
+        return -1;
+
     __u8 next = ip6->nexthdr;
     void *cur = (void *)(ip6 + 1);
-    __u8 count = 0;
+    __u32 l4_off = sizeof(*ip6);
+    int frag = 0;
 
     // Iterate one extra time (<= MAX) so that a chain of exactly
     // MAX_IPV6_EXT_HEADERS extension headers still gets its trailing L4
     // protocol dispatched instead of being rejected.
     #pragma unroll
     for (int i = 0; i <= MAX_IPV6_EXT_HEADERS; i++) {
-        if (next != IP6_EXT_HOPOPTS && next != IP6_EXT_ROUTING && next != IP6_EXT_DSTOPTS) {
-            // Fragment header or a real upper-layer protocol: stop here.
-            *l4_proto = next;
-            *l4_hdr = cur;
-            *ext_count = count;
-            return 0;
+        __u32 hdr_len = 8;
+        if (next == IP6_EXT_FRAGMENT) {
+            struct ip6_frag_hdr *fh = cur;
+            if (frag || (void *)(fh + 1) > data_end)
+                return -1;
+            frag = IPV6_L4_FRAG;
+            if (bpf_ntohs(fh->frag_off) & IP6_FRAG_OFFSET) {
+                if (fh->nexthdr == IP6_EXT_FRAGMENT)
+                    return -1;
+                return l4_off | (IP6_EXT_FRAGMENT << IPV6_L4_PROTO_SHIFT) | frag;
+            }
+        } else if (next == IP6_EXT_HOPOPTS || next == IP6_EXT_ROUTING || next == IP6_EXT_DSTOPTS) {
+            struct ipv6_ext_hdr *eh = cur;
+            if ((void *)(eh + 1) > data_end)
+                return -1;
+            hdr_len = ((__u32)eh->hdr_ext_len + 1) * 8;
+        } else {
+            // The upper layer. A first fragment is judged by its declared
+            // length, not the frame's, as in ipv4_tiny_tcp_frag.
+            __u32 need = next == IPPROTO_TCP ? sizeof(struct tcphdr)
+                       : next == IPPROTO_UDP ? sizeof(struct udphdr) : 0;
+            if (frag && l4_off + need > sizeof(*ip6) + bpf_ntohs(ip6->payload_len))
+                return -1;
+            return l4_off | ((__u32)next << IPV6_L4_PROTO_SHIFT) | frag;
         }
-        if (count >= MAX_IPV6_EXT_HEADERS)
+        if (i == MAX_IPV6_EXT_HEADERS)
             return -1; // still an extension header past the limit: over-limit
-        struct ipv6_ext_hdr *eh = cur;
-        if ((void *)(eh + 1) > data_end)
-            return -1;
-        __u32 hdr_len = ((__u32)eh->hdr_ext_len + 1) * 8;
-        next = eh->next_hdr;
+        next = ((struct ipv6_ext_hdr *)cur)->next_hdr;
         cur += hdr_len;
+        l4_off += hdr_len;
         if (cur > data_end)
             return -1;
-        count++;
     }
     return -1; // unreachable, but keeps the verifier and compiler happy
+}
+
+// parse_ipv6_l4 unpacks ipv6_l4_walk; returns 0, or -1 if the chain cannot be
+// inspected. For a later fragment *l4_proto is IP6_EXT_FRAGMENT and *l4_hdr
+// its Fragment header; *is_frag is set for every fragment.
+static __always_inline int parse_ipv6_l4(struct xdp_md *ctx, struct ipv6hdr *ip6, __u32 l3_off,
+                                         __u8 *l4_proto, void **l4_hdr, __u8 *is_frag) {
+    int l4 = ipv6_l4_walk(ctx, l3_off);
+    if (l4 < 0)
+        return -1;
+    *l4_proto = (l4 >> IPV6_L4_PROTO_SHIFT) & 0xFF;
+    *l4_hdr = (void *)ip6 + (l4 & IPV6_L4_OFF_MASK);
+    *is_frag = (l4 & IPV6_L4_FRAG) != 0;
+    return 0;
 }
 
 // --- Shared XDP stages ---
@@ -990,11 +1134,14 @@ static __always_inline int check_blocked_v6(struct xdp_md *ctx, struct in6_addr 
 }
 
 static __always_inline int check_l4_v4(struct xdp_md *ctx, struct iphdr *ip, void *data_end,
-                                       __u32 saddr, __u64 now, int is_monitor) {
+                                       __u32 saddr, __u64 now, int is_monitor, const int scrub) {
+    __u32 hash = 0;
+    if (scrub)
+        hash = hash_mix(hash_mix(scrub_hash_keys[0], 1, ip->protocol), 2, saddr) >> 32;
     if (ip->protocol == IPPROTO_ICMP) {
         __u32 limit = config_limit(CONFIG_KEY_ICMP_LIMIT, DEFAULT_ICMP_LIMIT);
         __u8 first_trip = 0;
-        if (check_rate_limit(&icmp_rates, &saddr, limit, now, &first_trip)) {
+        if (check_rate_limit(&icmp_rates, &saddr, limit, now, &first_trip, scrub, hash)) {
             if (first_trip)
                 emit_incident_v4(ctx, saddr, INCIDENT_ICMP_RATE, now);
             if (!is_monitor) return CHECK_DROP;
@@ -1013,7 +1160,7 @@ static __always_inline int check_l4_v4(struct xdp_md *ctx, struct iphdr *ip, voi
         // Rate Limit UDP (covers non-frag and RATE-mode fragments)
         __u32 limit = config_limit(CONFIG_KEY_UDP_LIMIT, DEFAULT_UDP_LIMIT);
         __u8 first_trip = 0;
-        if (check_rate_limit(&udp_rates, &saddr, limit, now, &first_trip)) {
+        if (check_rate_limit(&udp_rates, &saddr, limit, now, &first_trip, scrub, hash)) {
             if (first_trip) {
                 // Prefer udp_frag label when the trip was on fragmented UDP
                 // so operators can still see fragment pressure under RATE mode.
@@ -1022,6 +1169,11 @@ static __always_inline int check_l4_v4(struct xdp_md *ctx, struct iphdr *ip, voi
             }
             if (!is_monitor) return CHECK_DROP;
         }
+    }
+
+    if (ipv4_tiny_tcp_frag(ip)) {
+        emit_incident_v4(ctx, saddr, INCIDENT_MALFORMED, now);
+        return is_monitor ? CHECK_STOP : CHECK_DROP;
     }
 
     if (ip->protocol == IPPROTO_TCP) {
@@ -1056,49 +1208,58 @@ static __always_inline int check_l4_v4(struct xdp_md *ctx, struct iphdr *ip, voi
     return CHECK_CONTINUE;
 }
 
-static __always_inline int check_l4_v6(struct xdp_md *ctx, __u8 l4_proto, void *l4_hdr, void *data_end,
-                                       struct in6_addr *saddr, __u64 now, int is_monitor) {
-    if (l4_proto == IPPROTO_ICMPV6) {
+// l4_proto, l4_hdr and is_frag come from parse_ipv6_l4.
+static __always_inline int check_l4_v6(struct xdp_md *ctx, __u8 l4_proto, void *l4_hdr, int is_frag, void *data_end,
+                                       struct in6_addr *saddr, __u64 now, int is_monitor, const int scrub) {
+    // DROP mode hard-drops every IPv6 fragment. RATE mode checks fragments like
+    // any other packet, so low-MTU paths are not unconditionally blackholed.
+    if (is_frag && udp_frag_mode() == UDP_FRAG_MODE_DROP) {
+        emit_incident_v6(ctx, saddr, INCIDENT_UDP_FRAG, now);
+        if (!is_monitor) return CHECK_DROP;
+    }
+
+    // A later fragment carries no L4 header, only the first header behind its
+    // Fragment header, which is a hint: the receiver uses the first fragment's.
+    __u8 rate_proto = l4_proto;
+    if (l4_proto == IP6_EXT_FRAGMENT) {
+        struct ip6_frag_hdr *fh = l4_hdr;
+        if ((void *)(fh + 1) > data_end) return CHECK_STOP;
+        rate_proto = fh->nexthdr;
+        // Starts inside the TCP header; see ipv4_tiny_tcp_frag.
+        if (rate_proto == IPPROTO_TCP &&
+            (bpf_ntohs(fh->frag_off) & IP6_FRAG_OFFSET) < sizeof(struct tcphdr)) {
+            emit_incident_v6(ctx, saddr, INCIDENT_MALFORMED, now);
+            return is_monitor ? CHECK_STOP : CHECK_DROP;
+        }
+        // The protocol sits behind headers only the first fragment has. Hold
+        // it to the UDP limit rather than let it pass uncounted.
+        if (rate_proto == IP6_EXT_HOPOPTS || rate_proto == IP6_EXT_ROUTING ||
+            rate_proto == IP6_EXT_DSTOPTS)
+            rate_proto = IPPROTO_UDP;
+    }
+
+    __u32 hash = 0;
+    // Fragments of a UDP packet share the hash of whole ones.
+    if (scrub)
+        hash = hash_v6(hash_mix(scrub_hash_keys[0], 1, rate_proto == IPPROTO_ICMPV6 ? IPPROTO_ICMPV6 : IPPROTO_UDP),
+                       2, saddr) >> 32;
+    if (rate_proto == IPPROTO_ICMPV6) {
         __u32 limit = config_limit(CONFIG_KEY_ICMP_LIMIT, DEFAULT_ICMP_LIMIT); // Shared threshold
         __u8 first_trip = 0;
-        if (check_rate_limit(&icmp_rates_v6, saddr, limit, now, &first_trip)) {
+        if (check_rate_limit(&icmp_rates_v6, saddr, limit, now, &first_trip, scrub, hash)) {
             if (first_trip)
                 emit_incident_v6(ctx, saddr, INCIDENT_ICMP_RATE, now);
             if (!is_monitor) return CHECK_DROP;
         }
     }
 
-    if (l4_proto == IPPROTO_UDP) {
+    if (rate_proto == IPPROTO_UDP) {
         __u32 limit = config_limit(CONFIG_KEY_UDP_LIMIT, DEFAULT_UDP_LIMIT); // Shared threshold
         __u8 first_trip = 0;
-        if (check_rate_limit(&udp_rates_v6, saddr, limit, now, &first_trip)) {
+        if (check_rate_limit(&udp_rates_v6, saddr, limit, now, &first_trip, scrub, hash)) {
             if (first_trip)
-                emit_incident_v6(ctx, saddr, INCIDENT_UDP_RATE, now);
+                emit_incident_v6(ctx, saddr, is_frag ? INCIDENT_UDP_FRAG : INCIDENT_UDP_RATE, now);
             if (!is_monitor) return CHECK_DROP;
-        }
-    }
-
-    // IPv6 Fragment extension header. DROP mode keeps the legacy hard drop.
-    // RATE mode rate-limits every UDP fragment and otherwise passes so
-    // low-MTU paths are not unconditionally blackholed.
-    if (l4_proto == IP6_EXT_FRAGMENT) {
-        if (udp_frag_mode() == UDP_FRAG_MODE_DROP) {
-            emit_incident_v6(ctx, saddr, INCIDENT_UDP_FRAG, now);
-            if (!is_monitor) return CHECK_DROP;
-        } else {
-            struct ip6_frag_hdr *fh = l4_hdr;
-            if ((void *)(fh + 1) <= data_end) {
-                // RFC 8200 4.5: every fragment of one packet carries the same Next Header.
-                if (fh->nexthdr == IPPROTO_UDP) {
-                    __u32 limit = config_limit(CONFIG_KEY_UDP_LIMIT, DEFAULT_UDP_LIMIT);
-                    __u8 first_trip = 0;
-                    if (check_rate_limit(&udp_rates_v6, saddr, limit, now, &first_trip)) {
-                        if (first_trip)
-                            emit_incident_v6(ctx, saddr, INCIDENT_UDP_FRAG, now);
-                        if (!is_monitor) return CHECK_DROP;
-                    }
-                }
-            }
         }
     }
 
@@ -1173,7 +1334,7 @@ int xdp_filter(struct xdp_md *ctx) {
         if (check_blocked_v4(ctx, saddr, now, is_monitor) == CHECK_DROP)
             return XDP_DROP;
 
-        if (check_l4_v4(ctx, ip, data_end, saddr, now, is_monitor) == CHECK_DROP)
+        if (check_l4_v4(ctx, ip, data_end, saddr, now, is_monitor, 0) == CHECK_DROP)
             return XDP_DROP;
 
     } else if (h_proto == bpf_htons(ETH_P_IPV6)) {
@@ -1201,8 +1362,8 @@ int xdp_filter(struct xdp_md *ctx) {
         // check below, so all L4 decisions run off this walk.
         __u8 l4_proto = 0;
         void *l4_hdr = (void *)(ip6 + 1);
-        __u8 ext_count = 0;
-        if (parse_ipv6_l4(ip6, data_end, &l4_proto, &l4_hdr, &ext_count) < 0) {
+        __u8 is_frag = 0;
+        if (parse_ipv6_l4(ctx, ip6, cursor - data, &l4_proto, &l4_hdr, &is_frag) < 0) {
             // Extension-header chain truncated or longer than we walk: we
             // cannot locate L4 to enforce on it. Fail closed in enforcement
             // (drop) rather than fail open, mirroring the deep-VLAN policy
@@ -1212,7 +1373,7 @@ int xdp_filter(struct xdp_md *ctx) {
             return XDP_PASS;
         }
 
-        if (check_l4_v6(ctx, l4_proto, l4_hdr, data_end, &saddr, now, is_monitor) == CHECK_DROP)
+        if (check_l4_v6(ctx, l4_proto, l4_hdr, is_frag, data_end, &saddr, now, is_monitor, 0) == CHECK_DROP)
             return XDP_DROP;
     }
 
@@ -1253,13 +1414,34 @@ int xdp_filter(struct xdp_md *ctx) {
 #define SCRUB_SLOW_VLAN         5
 #define SCRUB_SLOW_MALFORMED    6
 #define SCRUB_SLOW_NOT_FWDED    7
-#define SCRUB_SLOW_REASONS      8
+#define SCRUB_SLOW_IP_OPTIONS   8
+#define SCRUB_SLOW_REASONS      9
 
 #define SCRUB_SLOW_BASE    (SCRUB_VERDICTS * SCRUB_FAMILIES)
 #define SCRUB_SLOW_LIMITED (SCRUB_SLOW_BASE + SCRUB_SLOW_REASONS)
 #define SCRUB_STATS_SIZE   (SCRUB_SLOW_LIMITED + 1)
 
 #define CONFIG_KEY_SCRUB_SLOW_PPS 5
+
+// Tables userspace knows to be empty, whose lookups xdp_scrub skips. A clear
+// bit means "look it up": userspace clears a bit before the first insert and
+// sets it only once the table is empty, so a stale or missing value costs a
+// lookup, never a match. pkg/collector/ebpf/empty.go mirrors the bits.
+#define CONFIG_KEY_SCRUB_EMPTY    13
+#define SCRUB_EMPTY_ALLOWLIST_V4  (1 << 0)
+#define SCRUB_EMPTY_ALLOWLIST_V6  (1 << 1)
+#define SCRUB_EMPTY_POLICY_V4     (1 << 2)
+#define SCRUB_EMPTY_POLICY_V6     (1 << 3)
+#define SCRUB_EMPTY_BLOCKED_V4    (1 << 4)
+#define SCRUB_EMPTY_BLOCKED_V6    (1 << 5)
+#define SCRUB_EMPTY_RULES_V4      (1 << 6)
+#define SCRUB_EMPTY_RULES_V6      (1 << 7)
+
+// Set by the loader: 2^n - 1 to sample one in 2^n, 0 (the default) for all.
+// Handshakes are picked by a seeded 4-tuple hash, so a SYN and its ACK agree
+// on every CPU and a sender cannot tell which of its tuples are tracked.
+volatile const __u32 scrub_hs_sample_mask = 0;
+volatile const __u32 scrub_fp_sample_mask = 0;
 
 struct scrub_counter {
     __u64 packets;
@@ -1322,6 +1504,72 @@ static __always_inline int scrub_count(struct xdp_md *ctx, __u32 idx, int action
         c->bytes += ctx->data_end - ctx->data;
     }
     return action;
+}
+
+static __always_inline __u32 scrub_empty_tables(void) {
+    __u32 key = CONFIG_KEY_SCRUB_EMPTY;
+    __u32 *v = bpf_map_lookup_elem(&config_map, &key);
+    return v ? *v : 0;
+}
+
+// What the policy and block tables say about a source. Possibly looked up
+// before the rule walk, but only applied after it: a PASS rule overrides both.
+#define SCRUB_SRC_POLICY_BLOCK 1
+#define SCRUB_SRC_BLOCKED      2
+
+static __always_inline int scrub_src_lookup_v4(__u32 saddr, __u32 empty, int *is_monitor) {
+    int hit = 0;
+    if (!(empty & SCRUB_EMPTY_POLICY_V4)) {
+        struct lpm_key_v4 key = { .prefixlen = 32, .data = saddr };
+        struct policy_entry *policy = bpf_map_lookup_elem(&policy_v4, &key);
+        if (policy && policy->action == POLICY_MONITOR)
+            *is_monitor = 1;
+        else if (policy && policy->action == POLICY_BLOCK)
+            hit = SCRUB_SRC_POLICY_BLOCK;
+    }
+    if (hit && !*is_monitor)
+        return hit;
+    if (!(empty & SCRUB_EMPTY_BLOCKED_V4) && bpf_map_lookup_elem(&blocked_ips, &saddr))
+        hit |= SCRUB_SRC_BLOCKED;
+    return hit;
+}
+
+// key is the source's /128, which the caller has on its stack anyway: the
+// stack of this call chain is close to the verifier's 512-byte limit.
+static __always_inline int scrub_src_lookup_v6(struct lpm_key_v6 *key, __u32 empty, int *is_monitor) {
+    int hit = 0;
+    if (!(empty & SCRUB_EMPTY_POLICY_V6)) {
+        struct policy_entry *policy = bpf_map_lookup_elem(&policy_v6, key);
+        if (policy && policy->action == POLICY_MONITOR)
+            *is_monitor = 1;
+        else if (policy && policy->action == POLICY_BLOCK)
+            hit = SCRUB_SRC_POLICY_BLOCK;
+    }
+    if (hit && !*is_monitor)
+        return hit;
+    if (!(empty & SCRUB_EMPTY_BLOCKED_V6) && bpf_map_lookup_elem(&blocked_ips_v6, key->data))
+        hit |= SCRUB_SRC_BLOCKED;
+    return hit;
+}
+
+// Counts and reports a source hit. The caller drops the packet unless the
+// source is monitored.
+static __always_inline void scrub_src_report_v4(struct xdp_md *ctx, __u32 saddr, int hit, __u64 now) {
+    if (hit & SCRUB_SRC_POLICY_BLOCK) {
+        count_policy_block(ctx, POLICY_STATS_V4);
+        emit_incident_v4(ctx, saddr, INCIDENT_POLICY_BLOCK, now);
+    }
+    if (hit & SCRUB_SRC_BLOCKED)
+        emit_incident_v4(ctx, saddr, INCIDENT_BLOCKED_IP, now);
+}
+
+static __always_inline void scrub_src_report_v6(struct xdp_md *ctx, struct in6_addr *saddr, int hit, __u64 now) {
+    if (hit & SCRUB_SRC_POLICY_BLOCK) {
+        count_policy_block(ctx, POLICY_STATS_V6);
+        emit_incident_v6(ctx, saddr, INCIDENT_POLICY_BLOCK, now);
+    }
+    if (hit & SCRUB_SRC_BLOCKED)
+        emit_incident_v6(ctx, saddr, INCIDENT_BLOCKED_IP, now);
 }
 
 // scrub_slow_over_limit enforces -scrub-slow-path-pps so floods that force the
@@ -1416,12 +1664,20 @@ static __always_inline __u32 scrub_hs_op(struct tcphdr *tcp) {
     return SCRUB_HS_NONE;
 }
 
+static __always_inline int scrub_hs_sampled(__u64 h, struct tcphdr *tcp) {
+    h = hash_mix(h, 1, ((__u32)tcp->source << 16) | tcp->dest);
+    return ((h >> 32) & scrub_hs_sample_mask) == 0;
+}
+
 static __always_inline void scrub_hs_prepare_v4(struct scrub_hs *hs, struct iphdr *ip, void *data_end, __u64 now) {
     // Later fragments carry payload where the TCP header would be.
     if (ip->protocol != IPPROTO_TCP || (ip->frag_off & bpf_htons(IP_OFFSET)))
         return;
     struct tcphdr *tcp = ipv4_tcp_header(ip, data_end);
     if (!tcp)
+        return;
+    if (scrub_hs_sample_mask &&
+        !scrub_hs_sampled(hash_mix(hash_mix(scrub_hash_keys[0], 2, ip->saddr), 3, ip->daddr), tcp))
         return;
     hs->op = scrub_hs_op(tcp);
     hs->now = now;
@@ -1435,6 +1691,9 @@ static __always_inline void scrub_hs_prepare_v6(struct scrub_hs *hs, struct ipv6
                                                 void *data_end, __u64 now) {
     struct tcphdr *tcp = l4_hdr;
     if ((void *)(tcp + 1) > data_end)
+        return;
+    if (scrub_hs_sample_mask &&
+        !scrub_hs_sampled(hash_v6(hash_v6(scrub_hash_keys[0], 2, &ip6->saddr), 6, &ip6->daddr), tcp))
         return;
     hs->op = scrub_hs_op(tcp);
     hs->now = now;
@@ -1485,6 +1744,11 @@ static __always_inline void ip_decrease_ttl(struct iphdr *ip) {
 
 static __always_inline int scrub_forward_v4(struct xdp_md *ctx, struct ethhdr *eth, struct iphdr *ip,
                                             int tagged, int is_monitor, struct scrub_hs *hs) {
+    // Options such as source routing or router alert need the kernel, which
+    // applies its own policy (accept_source_route) to them. Before the VLAN
+    // check, which is exempt from the slow-path limit.
+    if (ip->ihl > 5)
+        return scrub_slow_path(ctx, SCRUB_SLOW_IP_OPTIONS, SCRUB_FAMILY_V4, is_monitor);
     // Forwarding a tagged frame would carry the outside VLAN onto the inside;
     // the kernel's VLAN sub-interfaces handle it correctly.
     if (tagged)
@@ -1553,10 +1817,33 @@ static __always_inline int scrub_link_scope_v6(struct in6_addr *daddr) {
     return b0 == 0xFF || (b0 == 0xFE && (b1 & 0xC0) == 0x80);
 }
 
+// Sources no real packet from another host can have. The kernel refuses them
+// when it routes or receives a packet, but a redirected packet never gets
+// there. 240.0.0.0/4 is not listed because the kernel accepts it as unicast.
+static __always_inline int scrub_bogus_src_v4(__u32 saddr, __u32 daddr) {
+    __u32 net = saddr & bpf_htonl(0xFF000000);
+    return net == 0 || net == bpf_htonl(0x7F000000) ||      // 0/8, 127/8
+           (saddr & bpf_htonl(0xF0000000)) == bpf_htonl(0xE0000000) || // 224/4
+           saddr == 0xFFFFFFFF || saddr == daddr;
+}
+
+static __always_inline int scrub_bogus_src_v6(struct in6_addr *saddr, struct in6_addr *daddr) {
+    __u32 *s = saddr->in6_u.u6_addr32;
+    __u32 *d = daddr->in6_u.u6_addr32;
+    if ((s[0] & bpf_htonl(0xFF000000)) == bpf_htonl(0xFF000000)) // ff00::/8
+        return 1;
+    if (s[0] == 0 && s[1] == 0 &&
+        (s[2] == bpf_htonl(0xFFFF) ||                          // ::ffff:0:0/96
+         (s[2] == 0 && (s[3] == 0 || s[3] == bpf_htonl(1)))))  // ::, ::1
+        return 1;
+    return s[0] == d[0] && s[1] == d[1] && s[2] == d[2] && s[3] == d[3];
+}
+
 // Neighbour discovery (ICMPv6 133-137) may be unicast to a global address,
-// e.g. NUD probes from the edge router.
+// e.g. NUD probes from the edge router. Hop limit 255 proves it was sent on
+// this link (RFC 4861); anything else gets the checks other packets get.
 static __always_inline int scrub_is_nd(struct ipv6hdr *ip6, void *data_end) {
-    if (ip6->nexthdr != IPPROTO_ICMPV6)
+    if (ip6->nexthdr != IPPROTO_ICMPV6 || ip6->hop_limit != 255)
         return 0;
     __u8 *type = (void *)(ip6 + 1);
     if ((void *)(type + 1) > data_end)
@@ -1628,10 +1915,28 @@ struct scrub_rule {
     __u32 src_hi;
 };
 
+// The part of a rule that rejects most packets, kept next to the slot so a
+// miss does not touch the rule body. It may only reject packets the body
+// would reject too: port bounds span all of the rule's ranges, and anything
+// it cannot express is left open (proto_any, 0-65535, 0-0xFFFFFFFF).
+struct rule_summary {
+    __u32 src_lo;           // IPv4 only, host byte order, as in scrub_rule
+    __u32 src_hi;
+    __u16 sport_lo;
+    __u16 sport_hi;
+    __u16 dport_lo;
+    __u16 dport_hi;
+    __u8  proto;
+    __u8  proto_any;        // any protocol, or more than one
+    __u8  pad[2];
+};
+
 struct rule_list {
-    __u16 count;
-    __u16 conns; // one of the rules is an UNESTABLISHED one
+    __u32 count;
+    __u16 has_pass;         // a listed rule has RULE_ACTION_PASS
+    __u16 conns;            // a listed rule is an UNESTABLISHED one
     __u16 slots[RULES_PER_DST];
+    struct rule_summary summary[RULES_PER_DST];
 };
 
 struct rule_bucket {
@@ -1707,12 +2012,24 @@ struct rule_pkt {
     __u8  is_frag;
     __u8  v6;
     __u8  ttl;
-    __u8  conn;          // CONN_*, set by the first rule that asks
-    __u8  unestablished; // a DROP_ or COUNT_UNESTABLISHED rule matched
-    __u8  learn;         // an opening SYN to a destination with such a rule
-    __u32 seq;
-    __u32 ack_seq;
+    __u8  allowlisted;      // here because the IPv6 path is short of stack
+    __u8  hidden;           // RULE_HIDDEN_* bits
+    // Bits, since one more byte would exceed the stack of the IPv6 path.
+    __u8  blocked : 1;       // dropped unless a PASS rule matches
+    __u8  conn : 2;          // CONN_*, set by the first rule that asks
+    __u8  unestablished : 1; // a DROP_ or COUNT_UNESTABLISHED rule matched
+    __u8  learn : 1;         // an opening SYN to a destination with such a rule
+    __u8  simple : 1;        // for TCP: as for scrub_syncookie
 };
+
+// Header fields that XDP cannot read but the receiver may. Set only for
+// allowlisted sources: other senders' packets like this are dropped as
+// malformed, or rate limited as UDP, after the rules. A DROP rule treats a
+// condition on a hidden field as met, as do the UNESTABLISHED ones, and other rules as failed, so hiding the
+// field does not get a packet past a DROP rule.
+#define RULE_HIDDEN_L4    1 // ports and TCP flags
+#define RULE_HIDDEN_PROTO 2
+#define RULE_HIDDEN_FRAG  4 // whether it is a fragment
 
 static __always_inline void rule_pkt_ports(struct rule_pkt *p, __u8 proto, void *l4, void *data_end) {
     if (proto == IPPROTO_TCP) {
@@ -1724,8 +2041,6 @@ static __always_inline void rule_pkt_ports(struct rule_pkt *p, __u8 proto, void 
         p->has_ports = 1;
         p->has_tcp = 1;
         p->tcp_flags = tcp_flags_raw(tcp);
-        p->seq = bpf_ntohl(tcp->seq);
-        p->ack_seq = bpf_ntohl(tcp->ack_seq);
     } else if (proto == IPPROTO_UDP) {
         struct udphdr *udp = l4;
         if ((void *)(udp + 1) > data_end)
@@ -1736,39 +2051,65 @@ static __always_inline void rule_pkt_ports(struct rule_pkt *p, __u8 proto, void 
     }
 }
 
+// Shorter frames are padded, so up to this many bytes from the IP header on may
+// be padding. With a VLAN tag it can be 4 bytes less, never more.
+#define ETH_MIN_PAYLOAD 46
+
+// The sender chooses the declared length, so the frame's counts when it is
+// larger: otherwise a flood of large frames passes a rule on packet length by
+// declaring a small one. A frame shorter than declared keeps the declared
+// length, since data_end only covers the first buffer of a multi-buffer frame.
+static __always_inline __u16 rule_pkt_len(void *l3, void *data_end, __u32 declared) {
+    __u32 len = data_end - l3;
+    return len > declared && len > ETH_MIN_PAYLOAD ? len : declared;
+}
+
 static __always_inline void rule_pkt_v4(struct rule_pkt *p, struct iphdr *ip, void *data_end) {
     p->src[0] = ip->saddr;
     p->dst[0] = ip->daddr;
-    p->len = bpf_ntohs(ip->tot_len);
+    p->len = rule_pkt_len(ip, data_end, bpf_ntohs(ip->tot_len));
     p->proto = ip->protocol;
     p->is_frag = (ip->frag_off & bpf_htons(IP_MF | IP_OFFSET)) != 0;
-    // Later fragments carry payload where the L4 header would be.
+    // Later fragments carry payload where the L4 header would be, and tiny
+    // ones only part of it.
+    if (ipv4_tiny_tcp_frag(ip)) {
+        if (p->allowlisted)
+            p->hidden = RULE_HIDDEN_L4;
+        return;
+    }
     if (ip->frag_off & bpf_htons(IP_OFFSET))
         return;
     __u32 ihl = ip->ihl;
     if (ihl < 5 || ihl > 15)
         return;
+    p->simple = ihl == 5 && !p->is_frag;
     rule_pkt_ports(p, ip->protocol, (void *)ip + ihl * 4, data_end);
 }
 
 static __always_inline void rule_pkt_v6(struct rule_pkt *p, struct ipv6hdr *ip6, __u8 l4_proto,
-                                        void *l4_hdr, void *data_end) {
+                                        void *l4_hdr, int is_frag, void *data_end) {
     __builtin_memcpy(p->src, &ip6->saddr, 16);
     __builtin_memcpy(p->dst, &ip6->daddr, 16);
     p->v6 = 1;
-    p->len = bpf_ntohs(ip6->payload_len) + sizeof(struct ipv6hdr);
+    p->len = rule_pkt_len(ip6, data_end, bpf_ntohs(ip6->payload_len) + sizeof(struct ipv6hdr));
     p->proto = l4_proto;
+    p->is_frag = is_frag;
     if (l4_proto == IP6_EXT_FRAGMENT) {
+        // Later fragment: no L4 header, so no ports or flags.
         struct ip6_frag_hdr *fh = l4_hdr;
-        p->is_frag = 1;
         if ((void *)(fh + 1) > data_end)
             return;
         p->proto = fh->nexthdr;
-        if (bpf_ntohs(fh->frag_off) & 0xFFF8)
+        // The two cases check_l4_v6 does not take at face value either.
+        if (!p->allowlisted)
             return;
-        l4_proto = fh->nexthdr;
-        l4_hdr = fh + 1;
+        if (p->proto == IPPROTO_TCP && (bpf_ntohs(fh->frag_off) & IP6_FRAG_OFFSET) < sizeof(struct tcphdr))
+            p->hidden = RULE_HIDDEN_L4;
+        else if (p->proto == IP6_EXT_HOPOPTS || p->proto == IP6_EXT_ROUTING || p->proto == IP6_EXT_DSTOPTS)
+            p->hidden = RULE_HIDDEN_PROTO;
+        return;
     }
+    p->simple = l4_hdr == (void *)(ip6 + 1);
     rule_pkt_ports(p, l4_proto, l4_hdr, data_end);
 }
 
@@ -1843,14 +2184,23 @@ static __always_inline int rule_src_match(struct scrub_rule *r, struct rule_pkt 
 }
 
 static __always_inline int rule_match(struct scrub_rule *r, struct rule_pkt *p) {
-    if (!r->any_proto && !(r->proto_bits[(p->proto >> 6) & 3] & (1ULL << (p->proto & 63))))
+    __u8 hidden = p->hidden;
+    // DROP and the UNESTABLISHED actions; PASS and RATE_LIMIT lie between.
+    if (hidden && (r->action == RULE_ACTION_RATE_LIMIT || r->action == RULE_ACTION_PASS)) {
+        if ((!r->any_proto && (hidden & RULE_HIDDEN_PROTO)) || (r->fragment && (hidden & RULE_HIDDEN_FRAG)))
+            return 0;
+        hidden = 0; // ports and flags fail below, being unset
+    }
+    if (!r->any_proto && !(hidden & RULE_HIDDEN_PROTO) && !(r->proto_bits[(p->proto >> 6) & 3] & (1ULL << (p->proto & 63))))
         return 0;
-    if (r->fragment == RULE_FRAG_ONLY && !p->is_frag)
+    if (r->fragment == RULE_FRAG_ONLY && !p->is_frag && !(hidden & RULE_HIDDEN_FRAG))
         return 0;
     if (r->fragment == RULE_FRAG_NONE && p->is_frag)
         return 0;
     if (r->len_to && (p->len < r->len_from || p->len > r->len_to))
         return 0;
+    if (hidden & RULE_HIDDEN_L4)
+        goto src; // a shared call keeps the verifier's work down
     if (r->tcp_flags_mask && (!p->has_tcp || (p->tcp_flags & r->tcp_flags_mask) != r->tcp_flags_value))
         return 0;
     // A port condition cannot hold for packets without ports (other
@@ -1860,6 +2210,7 @@ static __always_inline int rule_match(struct scrub_rule *r, struct rule_pkt *p) 
     if (!rule_range_match(r->sports, r->n_sports, p->sport) ||
         !rule_range_match(r->dports, r->n_dports, p->dport))
         return 0;
+src:
     return rule_src_match(r, p);
 }
 
@@ -2034,14 +2385,21 @@ static __always_inline int sc_awaits_rst(struct rule_pkt *p, __u64 now);
 // remembers the packet.
 // Call once per packet: a second call would take the packet for its own
 // retransmission. Global so the verifier checks it once.
-__attribute__((noinline)) int scrub_conn_state(struct rule_pkt *p) {
+__attribute__((noinline)) int scrub_conn_state(struct rule_pkt *p, __u32 seq, __u32 ack_seq) {
     if (!p)
         return CONN_ESTABLISHED;
     __u32 mask = scrub_seen_mask;
-    if (!mask || !p->has_tcp)
+    if (!mask)
+        return CONN_ESTABLISHED;
+    __u32 family = p->v6 ? 1 : 0;
+    // As for a DROP rule, hiding the TCP header does not help.
+    if (p->hidden) {
+        conn_count(family, CONN_EV_UNESTABLISHED);
+        return CONN_UNESTABLISHED;
+    }
+    if (!p->has_tcp)
         return CONN_ESTABLISHED;
 
-    __u32 family = p->v6 ? 1 : 0;
     __u8 flags = p->tcp_flags;
     int syn = conn_opening_syn(flags);
     __u64 now = bpf_ktime_get_ns();
@@ -2084,8 +2442,8 @@ __attribute__((noinline)) int scrub_conn_state(struct rule_pkt *p) {
         // Testing the flag here too saves 32 bytes of stack on old kernels.
         if ((flags & CONN_RST) && (seen & SEEN_SYN) && sc_awaits_rst(p, now))
             return CONN_COOKIE_RST;
-        if (!(flags & CONN_RST) && seen_near(p->seq >> 20, (__u32)(seen >> 40)) &&
-            ((seen & SEEN_SYN) || seen_near(p->ack_seq >> 20, (__u32)(seen >> 28)))) {
+        if (!(flags & CONN_RST) && seen_near(seq >> 20, (__u32)(seen >> 40)) &&
+            ((seen & SEEN_SYN) || seen_near(ack_seq >> 20, (__u32)(seen >> 28)))) {
             conn_lookup(p, now, 1);
             conn_count(family, CONN_EV_ADMITTED);
             return CONN_ESTABLISHED;
@@ -2095,9 +2453,9 @@ __attribute__((noinline)) int scrub_conn_state(struct rule_pkt *p) {
     if (!(flags & CONN_RST)) {
         __u64 c = ((__u64)tick << 52) | tag;
         if (syn)
-            c |= ((__u64)((p->seq + 1) >> 20) << 40) | SEEN_SYN;
+            c |= ((__u64)((seq + 1) >> 20) << 40) | SEEN_SYN;
         else
-            c |= ((__u64)(p->seq >> 20) << 40) | ((__u64)(p->ack_seq >> 20) << 28);
+            c |= ((__u64)(seq >> 20) << 40) | ((__u64)(ack_seq >> 20) << 28);
         b->cells[slot & (SEEN_CELLS - 1)] = c;
     }
     if (syn)
@@ -2112,6 +2470,45 @@ static __always_inline void rule_count_match(__u32 action) {
         (*matches)++;
 }
 
+static __always_inline int rule_summary_match(struct rule_summary *s, struct rule_pkt *p, __u32 src) {
+    // Hidden fields are resolved by rule_match; the summary must not reject a
+    // DROP rule before that logic sees them.
+    if (!p->hidden) {
+        if (!s->proto_any && s->proto != p->proto)
+            return 0;
+        // Packets without ports have both set to 0; a rule with port conditions
+        // that lets them through here rejects them in rule_match.
+        if (p->dport < s->dport_lo || p->dport > s->dport_hi ||
+            p->sport < s->sport_lo || p->sport > s->sport_hi)
+            return 0;
+    }
+    return src >= s->src_lo && src <= s->src_hi;
+}
+
+// With more rules than this for a destination, the source is looked up before
+// the walk, so a blocked source skips it. With fewer, the walk costs less than
+// a miss in the large block table, which every packet caught by a DROP rule
+// would pay for nothing.
+#define RULES_BEFORE_SRC 4
+
+static __noinline struct rule_list *scrub_rule_list(struct rule_pkt *p) {
+    __u32 zero = 0;
+    if (p->v6) {
+        void *trie = bpf_map_lookup_elem(&rules_v6, &zero);
+        if (!trie)
+            return NULL;
+        struct lpm_key_v6 key;
+        key.prefixlen = 128;
+        __builtin_memcpy(key.data, p->dst, 16);
+        return bpf_map_lookup_elem(trie, &key);
+    }
+    void *trie = bpf_map_lookup_elem(&rules_v4, &zero);
+    if (!trie)
+        return NULL;
+    struct lpm_key_v4 key = { .prefixlen = 32, .data = p->dst[0] };
+    return bpf_map_lookup_elem(trie, &key);
+}
+
 // Returns ((slot + 1) << 3) | action for the first matching rule, or 0. An
 // UNESTABLISHED rule is also returned while p->conn is still unknown: the
 // caller then finds it out and calls again. p->learn is set for every opening
@@ -2120,34 +2517,20 @@ static __always_inline void rule_count_match(__u32 action) {
 // Deliberately a global function: the verifier checks it once on its own,
 // whereas inlined, the rule loop is re-explored for every state of xdp_scrub
 // and exceeds the instruction limit.
-__attribute__((noinline)) int scrub_match_rules(struct rule_pkt *p) {
-    if (!p)
+__attribute__((noinline)) int scrub_match_rules(struct rule_pkt *p, struct rule_list *list) {
+    if (!p || !list)
         return 0;
-    __u32 zero = 0;
-    struct rule_list *list = NULL;
-    if (p->v6) {
-        void *trie = bpf_map_lookup_elem(&rules_v6, &zero);
-        if (!trie)
-            return 0;
-        struct lpm_key_v6 key;
-        key.prefixlen = 128;
-        __builtin_memcpy(key.data, p->dst, 16);
-        list = bpf_map_lookup_elem(trie, &key);
-    } else {
-        void *trie = bpf_map_lookup_elem(&rules_v4, &zero);
-        if (!trie)
-            return 0;
-        struct lpm_key_v4 key = { .prefixlen = 32, .data = p->dst[0] };
-        list = bpf_map_lookup_elem(trie, &key);
-    }
-    if (!list)
+    if (p->blocked && !list->has_pass)
         return 0;
 
     if (list->conns && p->has_tcp && conn_opening_syn(p->tcp_flags))
         p->learn = 1;
+    __u32 src = p->v6 ? 0 : bpf_ntohl(p->src[0]);
     for (int i = 0; i < RULES_PER_DST; i++) {
         if (i >= list->count)
             break;
+        if (!rule_summary_match(&list->summary[i], p, src))
+            continue;
         __u32 slot = list->slots[i];
         struct scrub_rule *r = bpf_map_lookup_elem(&scrub_rules, &slot);
         if (!r || !rule_match(r, p))
@@ -2222,10 +2605,11 @@ struct {
     __type(value, struct fp_overflow);
 } fingerprint_overflow SEC(".maps");
 
-static __always_inline void fp_bump(void *map, struct fp_key *k, __u64 len, __u32 gen) {
+// packets and len are already scaled up by the sampling rate.
+static __always_inline void fp_bump(void *map, struct fp_key *k, __u64 len, __u32 gen, __u32 packets) {
     struct scrub_counter *c = bpf_map_lookup_elem(map, k);
     if (c) {
-        c->packets++;
+        c->packets += packets;
         c->bytes += len;
         return;
     }
@@ -2235,10 +2619,10 @@ static __always_inline void fp_bump(void *map, struct fp_key *k, __u64 len, __u3
     // under a spoofed-source flood that would hit every packet, so stop trying
     // until the next generation.
     if (o && o->full_gen == gen) {
-        o->packets++;
+        o->packets += packets;
         return;
     }
-    struct scrub_counter init = { .packets = 1, .bytes = len };
+    struct scrub_counter init = { .packets = packets, .bytes = len };
     long err = bpf_map_update_elem(map, k, &init, BPF_NOEXIST);
     if (err == 0)
         return;
@@ -2247,13 +2631,13 @@ static __always_inline void fp_bump(void *map, struct fp_key *k, __u64 len, __u3
     if (err == -FP_EEXIST) {
         c = bpf_map_lookup_elem(map, k);
         if (c) {
-            c->packets++;
+            c->packets += packets;
             c->bytes += len;
         }
         return;
     }
     if (o) {
-        o->packets++;
+        o->packets += packets;
         // Only a lost bucket-lock trylock (-EBUSY) is cheap and worth
         // retrying next packet. A full map (-E2BIG) stays full, and an
         // rqspinlock timeout or deadlock (-ETIMEDOUT/-EDEADLK) means the
@@ -2275,6 +2659,11 @@ __attribute__((noinline)) int scrub_fingerprint(struct rule_pkt *p, __u32 droppe
     __u32 gen = *genp;
     if (!gen)
         return 0;
+    // Random rather than every n-th packet, so periodic traffic is not
+    // systematically missed or overcounted.
+    if (scrub_fp_sample_mask && (bpf_get_prandom_u32() & scrub_fp_sample_mask))
+        return 0;
+    __u32 packets = scrub_fp_sample_mask + 1;
 
     struct fp_key k = {};
     __builtin_memcpy(k.dst, p->dst, 16);
@@ -2291,16 +2680,16 @@ __attribute__((noinline)) int scrub_fingerprint(struct rule_pkt *p, __u32 droppe
             k.dport = p->dport;
     }
     k.proto = p->proto;
-    __u16 len = p->len;
+    __u64 len = p->len;
     k.size_bucket = len < 128 ? 0 : len < 256 ? 1 : len < 512 ? 2 : len < 1024 ? 3 : 4;
     k.ttl_bucket = p->ttl >> 5;
     k.dropped = dropped != 0;
     k.unestablished = p->unestablished;
 
     if (gen & 1)
-        fp_bump(&fingerprints_a, &k, len, gen);
+        fp_bump(&fingerprints_a, &k, len * packets, gen, packets);
     else
-        fp_bump(&fingerprints_b, &k, len, gen);
+        fp_bump(&fingerprints_b, &k, len * packets, gen, packets);
     return 0;
 }
 
@@ -2315,38 +2704,52 @@ static __always_inline int scrub_drop(struct xdp_md *ctx, struct rule_pkt *p, __
 #define RULE_VERDICT_DROP 1
 #define RULE_VERDICT_PASS 2 // skip the per-source checks
 
-// simple: as for scrub_syncookie.
-static __always_inline int scrub_eval_rules(struct xdp_md *ctx, struct rule_pkt *p, __u64 now, int simple,
-                                            int is_monitor) {
-    int m = scrub_match_rules(p);
+// Passes the sequence numbers along, since rule_pkt has no room for them: the
+// IPv6 path is short of stack.
+static __always_inline int scrub_conn_judge(struct rule_pkt *p, void *l4, void *data_end) {
+    struct tcphdr *tcp = l4;
+    if (!p->has_tcp || (void *)(tcp + 1) > data_end)
+        return scrub_conn_state(p, 0, 0);
+    return scrub_conn_state(p, bpf_ntohl(tcp->seq), bpf_ntohl(tcp->ack_seq));
+}
+
+// The node cannot tell an allowlisted source from someone faking its address,
+// so DROP rules apply to it too. RATE_LIMIT rules match but do not limit it.
+// l4 is the TCP header if p->has_tcp.
+static __always_inline int scrub_eval_rules(struct xdp_md *ctx, struct rule_pkt *p, struct rule_list *list, __u64 now,
+                                            void *l4, void *data_end, int is_monitor) {
+    int m = scrub_match_rules(p, list);
     // Not called from scrub_match_rules: one call level more would exceed the
     // stack that nested BPF calls share.
     if (m > 0 && p->conn == CONN_UNKNOWN && (m & (RULE_ACTIONS - 1)) >= RULE_ACTION_DROP_UNESTABLISHED) {
-        int conn = scrub_conn_state(p);
+        int conn = scrub_conn_judge(p, l4, data_end);
         p->conn = conn == CONN_UNESTABLISHED ? CONN_UNESTABLISHED : CONN_ESTABLISHED;
-        m = scrub_match_rules(p);
+        m = scrub_match_rules(p, list);
         // Left to the cookie check, so it must get there: scrub_syncookie does
         // not check these packets, and a PASS rule skips it.
         if (conn == CONN_COOKIE_RST &&
-            (!simple || is_monitor || (m > 0 && (m & (RULE_ACTIONS - 1)) == RULE_ACTION_PASS))) {
+            (!p->simple || is_monitor || p->allowlisted || (m > 0 && (m & (RULE_ACTIONS - 1)) == RULE_ACTION_PASS))) {
             conn_count(p->v6 ? 1 : 0, CONN_EV_UNESTABLISHED);
             p->conn = CONN_UNESTABLISHED;
-            m = scrub_match_rules(p);
+            m = scrub_match_rules(p, list);
         }
     } else if (p->learn) {
-        scrub_conn_state(p);
+        scrub_conn_judge(p, l4, data_end);
     }
     if (m <= 0)
         return RULE_VERDICT_NONE;
     __u32 action = m & (RULE_ACTIONS - 1);
     __u32 slot = ((__u32)m >> 3) - 1;
+    // The source is dropped as blocked whatever a DROP or RATE_LIMIT says.
+    if (p->blocked && action != RULE_ACTION_PASS)
+        return RULE_VERDICT_NONE;
 
     rule_count_match(action);
     if (action == RULE_ACTION_PASS)
         return RULE_VERDICT_PASS;
     if (action == RULE_ACTION_RATE_LIMIT) {
         struct scrub_rule *r = bpf_map_lookup_elem(&scrub_rules, &slot);
-        if (!r || !rule_over_rate(slot, r, now))
+        if (!r || p->allowlisted || !rule_over_rate(slot, r, now))
             return RULE_VERDICT_NONE;
     }
     if (p->v6)
@@ -2784,11 +3187,24 @@ static __always_inline int scrub_reply(struct xdp_md *ctx, struct rule_pkt *p, _
     return XDP_TX;
 }
 
+static __always_inline int scrub_allowlisted_v4(__u32 saddr, __u32 empty) {
+    return !(empty & SCRUB_EMPTY_ALLOWLIST_V4) && source_allowlisted_v4(saddr);
+}
+
+static __always_inline int scrub_allowlisted_v6(struct lpm_key_v6 *src, __u32 empty) {
+    return !(empty & SCRUB_EMPTY_ALLOWLIST_V6) && bpf_map_lookup_elem(&allowlist_v6, src);
+}
+
 static __always_inline int scrub_ipv4(struct xdp_md *ctx, struct ethhdr *eth, void *l3, void *data_end,
                                       __u32 l3_off, int tagged, int is_monitor) {
     struct iphdr *ip = l3;
     if ((void *)(ip + 1) > data_end || ip->version != 4 || ip->ihl < 5)
         return scrub_malformed(ctx, SCRUB_FAMILY_V4, is_monitor);
+    // Its ports and flags are outside the frame, so no rule on them can match.
+    if ((void *)ip + ip->ihl * 4 > data_end) {
+        emit_incident_v4(ctx, ip->saddr, INCIDENT_MALFORMED, bpf_ktime_get_ns());
+        return scrub_malformed(ctx, SCRUB_FAMILY_V4, is_monitor);
+    }
 
     __u32 daddr = ip->daddr;
     if (scrub_link_scope_v4(daddr))
@@ -2796,47 +3212,89 @@ static __always_inline int scrub_ipv4(struct xdp_md *ctx, struct ethhdr *eth, vo
 
     __u64 now = bpf_ktime_get_ns();
     __u32 saddr = ip->saddr;
-    // Allowlisted sources are not tracked; userspace would never report them.
-    struct scrub_hs hs = {};
+    __u32 empty = scrub_empty_tables();
     // The node's own addresses (BGP, SSH, VIPs) get the operator's block
     // decisions but not the rate limits, which are sized for forwarded
     // traffic and would throttle the control plane.
     if (bpf_map_lookup_elem(&local_addrs_v4, &daddr)) {
-        if (!source_allowlisted_v4(saddr) &&
-            (check_policy_v4(ctx, saddr, now, &is_monitor) == CHECK_DROP ||
-             check_blocked_v4(ctx, saddr, now, is_monitor) == CHECK_DROP))
-            return scrub_verdict(ctx, SCRUB_VERDICT_DROP, SCRUB_FAMILY_V4, XDP_DROP);
+        if (!scrub_allowlisted_v4(saddr, empty)) {
+            int hit = scrub_src_lookup_v4(saddr, empty, &is_monitor);
+            if (hit)
+                scrub_src_report_v4(ctx, saddr, hit, now);
+            if (hit && !is_monitor)
+                return scrub_verdict(ctx, SCRUB_VERDICT_DROP, SCRUB_FAMILY_V4, XDP_DROP);
+        }
         return scrub_verdict(ctx, SCRUB_VERDICT_LOCAL, SCRUB_FAMILY_V4, XDP_PASS);
     }
 
-    struct rule_pkt rp = {};
-    rule_pkt_v4(&rp, ip, data_end);
-    rp.ttl = ip->ttl;
-    if (!source_allowlisted_v4(saddr)) {
-        int simple = ip->ihl == 5 && !rp.is_frag;
-        int rv = scrub_eval_rules(ctx, &rp, now, simple, is_monitor);
+    // Before the allowlist and rules: neither can make such a source real.
+    // Monitor mode keeps forwarding, since the kernel would drop the packet.
+    if (scrub_bogus_src_v4(saddr, daddr)) {
+        emit_incident_v4(ctx, saddr, INCIDENT_MALFORMED, now);
+        if (!is_monitor)
+            return scrub_verdict(ctx, SCRUB_VERDICT_DROP, SCRUB_FAMILY_V4, XDP_DROP);
+    }
+
+    // Allowlisted sources are not tracked; userspace would never report them.
+    int track = 0;
+    // The block ends rp's lifetime before hs starts, so both can use the same
+    // stack: this call chain is close to the verifier's 512-byte limit.
+    {
+        struct rule_pkt rp = {};
+        rp.allowlisted = scrub_allowlisted_v4(saddr, empty);
+        rule_pkt_v4(&rp, ip, data_end);
+        rp.ttl = ip->ttl;
+        // A MONITOR policy protects the source from everything but the rules.
+        int src_monitor = is_monitor;
+        int hit = 0, src_known = 0;
+        int rv = RULE_VERDICT_NONE;
+        struct rule_list *list = NULL;
+        if (!(empty & SCRUB_EMPTY_RULES_V4))
+            list = scrub_rule_list(&rp);
+        if (list) {
+            if (!rp.allowlisted && list->count > RULES_BEFORE_SRC) {
+                hit = scrub_src_lookup_v4(saddr, empty, &src_monitor);
+                rp.blocked = hit && !src_monitor;
+                src_known = 1;
+            }
+            rv = scrub_eval_rules(ctx, &rp, list, now, (void *)ip + ip->ihl * 4, data_end, is_monitor);
+        }
         if (rv == RULE_VERDICT_DROP)
             return scrub_drop(ctx, &rp, SCRUB_FAMILY_V4, 1);
-        // CHECK_STOP (TCP header not locatable) forwards, as host mode passes
-        // it: dropping would break fragmented TCP whose later fragments carry
-        // no header.
-        if (rv != RULE_VERDICT_PASS &&
-            (check_policy_v4(ctx, saddr, now, &is_monitor) == CHECK_DROP ||
-             check_blocked_v4(ctx, saddr, now, is_monitor) == CHECK_DROP ||
-             check_l4_v4(ctx, ip, data_end, saddr, now, is_monitor) == CHECK_DROP))
-            return scrub_drop(ctx, &rp, SCRUB_FAMILY_V4, 1);
-        if (scrub_syncookies && rv != RULE_VERDICT_PASS && rp.has_tcp) {
-            int sc = scrub_syncookie(ctx, &rp, l3_off, simple, is_monitor);
-            if (sc == SC_DROP)
+        if (!rp.allowlisted) {
+            if (rv != RULE_VERDICT_PASS) {
+                if (!src_known)
+                    hit = scrub_src_lookup_v4(saddr, empty, &src_monitor);
+                is_monitor = src_monitor;
+                if (hit)
+                    scrub_src_report_v4(ctx, saddr, hit, now);
+                if (hit && !is_monitor)
+                    return scrub_drop(ctx, &rp, SCRUB_FAMILY_V4, 1);
+            }
+            // CHECK_STOP (TCP header not locatable) forwards, as host mode passes
+            // it: dropping would break fragmented TCP whose later fragments carry
+            // no header.
+            if (rv != RULE_VERDICT_PASS &&
+                check_l4_v4(ctx, ip, data_end, saddr, now, is_monitor, 1) == CHECK_DROP)
                 return scrub_drop(ctx, &rp, SCRUB_FAMILY_V4, 1);
-            if (sc > 0)
-                return scrub_reply(ctx, &rp, SCRUB_FAMILY_V4, sc);
+            if (scrub_syncookies && rv != RULE_VERDICT_PASS && rp.has_tcp) {
+                int sc = scrub_syncookie(ctx, &rp, l3_off, rp.simple, is_monitor);
+                if (sc == SC_DROP)
+                    return scrub_drop(ctx, &rp, SCRUB_FAMILY_V4, 1);
+                if (sc > 0)
+                    return scrub_reply(ctx, &rp, SCRUB_FAMILY_V4, sc);
+            }
+            track = 1;
         }
+
+        scrub_fingerprint(&rp, 0);
+    }
+
+    struct scrub_hs hs = {};
+    if (track) {
         scrub_hs_prepare_v4(&hs, ip, data_end, now);
         scrub_hs_close(&scrub_handshakes, &hs);
     }
-
-    scrub_fingerprint(&rp, 0);
     return scrub_forward_v4(ctx, eth, ip, tagged, is_monitor, &hs);
 }
 
@@ -2846,65 +3304,107 @@ static __always_inline int scrub_ipv6(struct xdp_md *ctx, struct ethhdr *eth, vo
     if ((void *)(ip6 + 1) > data_end || ip6->version != 6)
         return scrub_malformed(ctx, SCRUB_FAMILY_V6, is_monitor);
 
-    struct in6_addr daddr = ip6->daddr;
-    if (scrub_link_scope_v6(&daddr))
+    // Pointers into the packet, not copies: with SYN cookies on, this function,
+    // xdp_scrub and scrub_syncookie share 512 bytes of stack, and older
+    // verifiers (Linux 6.8 and before) round each up to 32 bytes.
+    struct in6_addr *saddr = &ip6->saddr, *daddr = &ip6->daddr;
+    if (scrub_link_scope_v6(daddr))
         return scrub_verdict(ctx, SCRUB_VERDICT_LOCAL, SCRUB_FAMILY_V6, XDP_PASS);
 
     __u64 now = bpf_ktime_get_ns();
-    struct in6_addr saddr = ip6->saddr;
-    if (bpf_map_lookup_elem(&local_addrs_v6, &daddr)) {
-        if (!scrub_is_nd(ip6, data_end) && !source_allowlisted_v6(&saddr) &&
-            (check_policy_v6(ctx, &saddr, now, &is_monitor) == CHECK_DROP ||
-             check_blocked_v6(ctx, &saddr, now, is_monitor) == CHECK_DROP))
-            return scrub_verdict(ctx, SCRUB_VERDICT_DROP, SCRUB_FAMILY_V6, XDP_DROP);
+    __u32 empty = scrub_empty_tables();
+    if (bpf_map_lookup_elem(&local_addrs_v6, daddr)) {
+        struct lpm_key_v6 src = { .prefixlen = 128 };
+        __builtin_memcpy(src.data, saddr, 16);
+        if (!scrub_is_nd(ip6, data_end) && !scrub_allowlisted_v6(&src, empty)) {
+            int hit = scrub_src_lookup_v6(&src, empty, &is_monitor);
+            if (hit)
+                scrub_src_report_v6(ctx, saddr, hit, now);
+            if (hit && !is_monitor)
+                return scrub_verdict(ctx, SCRUB_VERDICT_DROP, SCRUB_FAMILY_V6, XDP_DROP);
+        }
         return scrub_verdict(ctx, SCRUB_VERDICT_LOCAL, SCRUB_FAMILY_V6, XDP_PASS);
     }
 
-    struct scrub_hs hs = {};
-    __u8 l4_proto = 0;
-    void *l4_hdr = (void *)(ip6 + 1);
-    __u8 ext_count = 0;
-    int l4_ok = parse_ipv6_l4(ip6, data_end, &l4_proto, &l4_hdr, &ext_count) == 0;
-    // Rules and fingerprints use L4 fields, so they only see packets whose
-    // header chain parsed; a malformed chain keeps its host-mode handling.
-    struct rule_pkt rp = {};
-    if (l4_ok) {
-        rule_pkt_v6(&rp, ip6, l4_proto, l4_hdr, data_end);
-        rp.ttl = ip6->hop_limit;
-    }
-    if (!source_allowlisted_v6(&saddr)) {
-        int rv = RULE_VERDICT_NONE;
-        int simple = l4_proto == IPPROTO_TCP && l4_hdr == (void *)(ip6 + 1);
-        if (l4_ok)
-            rv = scrub_eval_rules(ctx, &rp, now, simple, is_monitor);
-        if (rv == RULE_VERDICT_DROP)
-            return scrub_drop(ctx, &rp, SCRUB_FAMILY_V6, 1);
-        if (rv != RULE_VERDICT_PASS) {
-            if (check_policy_v6(ctx, &saddr, now, &is_monitor) == CHECK_DROP ||
-                check_blocked_v6(ctx, &saddr, now, is_monitor) == CHECK_DROP)
-                return scrub_drop(ctx, &rp, SCRUB_FAMILY_V6, l4_ok);
-            if (!l4_ok) {
-                emit_incident_v6(ctx, &saddr, INCIDENT_MALFORMED, now);
-                return scrub_malformed(ctx, SCRUB_FAMILY_V6, is_monitor);
-            }
-            if (check_l4_v6(ctx, l4_proto, l4_hdr, data_end, &saddr, now, is_monitor) == CHECK_DROP)
-                return scrub_drop(ctx, &rp, SCRUB_FAMILY_V6, 1);
-        }
-        if (scrub_syncookies && rv != RULE_VERDICT_PASS && rp.has_tcp) {
-            int sc = scrub_syncookie(ctx, &rp, l3_off, simple, is_monitor);
-            if (sc == SC_DROP)
-                return scrub_drop(ctx, &rp, SCRUB_FAMILY_V6, 1);
-            if (sc > 0)
-                return scrub_reply(ctx, &rp, SCRUB_FAMILY_V6, sc);
-        }
-        if (l4_proto == IPPROTO_TCP) {
-            scrub_hs_prepare_v6(&hs, ip6, l4_hdr, data_end, now);
-            scrub_hs_close(&scrub_handshakes_v6, &hs);
-        }
+    if (scrub_bogus_src_v6(saddr, daddr)) { // see scrub_ipv4
+        emit_incident_v6(ctx, saddr, INCIDENT_MALFORMED, now);
+        if (!is_monitor)
+            return scrub_verdict(ctx, SCRUB_VERDICT_DROP, SCRUB_FAMILY_V6, XDP_DROP);
     }
 
-    if (l4_ok)
-        scrub_fingerprint(&rp, 0);
+    __u8 l4_proto = 0;
+    void *l4_hdr = (void *)(ip6 + 1);
+    __u8 is_frag = 0;
+    int l4_ok = parse_ipv6_l4(ctx, ip6, l3_off, &l4_proto, &l4_hdr, &is_frag) == 0;
+    // Allowlisted sources are not tracked; userspace would never report them.
+    int track = 0;
+    // The block ends rp's lifetime before hs starts, so both can use the same
+    // stack: this call chain is close to the verifier's 512-byte limit.
+    {
+        struct lpm_key_v6 src = { .prefixlen = 128 };
+        __builtin_memcpy(src.data, saddr, 16);
+        // Rules and fingerprints use L4 fields, so they only see packets whose
+        // header chain parsed; a malformed chain keeps its host-mode handling.
+        struct rule_pkt rp = {};
+        rp.allowlisted = scrub_allowlisted_v6(&src, empty);
+        if (l4_ok) {
+            rule_pkt_v6(&rp, ip6, l4_proto, l4_hdr, is_frag, data_end);
+            rp.ttl = ip6->hop_limit;
+        } else if (rp.allowlisted) {
+            rule_pkt_v6(&rp, ip6, IPPROTO_NONE, ip6 + 1, 0, data_end);
+            rp.hidden = RULE_HIDDEN_L4 | RULE_HIDDEN_PROTO | RULE_HIDDEN_FRAG;
+        }
+        int src_monitor = is_monitor;
+        int hit = 0, src_known = 0;
+        int rv = RULE_VERDICT_NONE;
+        struct rule_list *list = NULL;
+        if ((l4_ok || rp.allowlisted) && !(empty & SCRUB_EMPTY_RULES_V6))
+            list = scrub_rule_list(&rp);
+        if (list) {
+            if (!rp.allowlisted && list->count > RULES_BEFORE_SRC) {
+                hit = scrub_src_lookup_v6(&src, empty, &src_monitor);
+                rp.blocked = hit && !src_monitor;
+                src_known = 1;
+            }
+            rv = scrub_eval_rules(ctx, &rp, list, now, l4_hdr, data_end, is_monitor);
+        }
+        if (rv == RULE_VERDICT_DROP)
+            return scrub_drop(ctx, &rp, SCRUB_FAMILY_V6, l4_ok);
+        if (!rp.allowlisted) {
+            if (rv != RULE_VERDICT_PASS) {
+                if (!src_known)
+                    hit = scrub_src_lookup_v6(&src, empty, &src_monitor);
+                is_monitor = src_monitor;
+                if (hit)
+                    scrub_src_report_v6(ctx, saddr, hit, now);
+                if (hit && !is_monitor)
+                    return scrub_drop(ctx, &rp, SCRUB_FAMILY_V6, l4_ok);
+                if (!l4_ok) {
+                    emit_incident_v6(ctx, saddr, INCIDENT_MALFORMED, now);
+                    return scrub_malformed(ctx, SCRUB_FAMILY_V6, is_monitor);
+                }
+                if (check_l4_v6(ctx, l4_proto, l4_hdr, is_frag, data_end, saddr, now, is_monitor, 1) == CHECK_DROP)
+                    return scrub_drop(ctx, &rp, SCRUB_FAMILY_V6, 1);
+            }
+            if (scrub_syncookies && rv != RULE_VERDICT_PASS && rp.has_tcp) {
+                int sc = scrub_syncookie(ctx, &rp, l3_off, rp.simple, is_monitor);
+                if (sc == SC_DROP)
+                    return scrub_drop(ctx, &rp, SCRUB_FAMILY_V6, 1);
+                if (sc > 0)
+                    return scrub_reply(ctx, &rp, SCRUB_FAMILY_V6, sc);
+            }
+            track = l4_proto == IPPROTO_TCP;
+        }
+
+        if (l4_ok)
+            scrub_fingerprint(&rp, 0);
+    }
+
+    struct scrub_hs hs = {};
+    if (track) {
+        scrub_hs_prepare_v6(&hs, ip6, l4_hdr, data_end, now);
+        scrub_hs_close(&scrub_handshakes_v6, &hs);
+    }
     return scrub_forward_v6(ctx, eth, ip6, tagged, is_monitor, &hs);
 }
 

@@ -223,6 +223,8 @@ pol4=$(metric packetyeeter_policy_blocked_packets_total 'family="ipv4"')
 http_ok --interface "$POLICY4" "http://$DST4:8080/" && bad "policy-blocked source got through" || pass "policy-blocked source dropped"
 increased "$pol4" "$(metric packetyeeter_policy_blocked_packets_total 'family="ipv4"')" \
   && pass "policy_blocked_packets{ipv4} counted" || bad "policy_blocked_packets{ipv4} did not increase"
+# The collector had flagged the table as empty, which xdp_scrub then skips.
+bpftool map update id "$(scrub_map_id config_map)" key 13 0 0 0 value 0 0 0 0
 bpftool map update id "$(scrub_map_id blocked_ips)" key ${BLOCKED4//./ } value 0 0 0 0 0 0 0 0
 http_ok --interface "$BLOCKED4" "http://$DST4:8080/" && bad "blocked_ips source got through" || pass "blocked_ips source dropped"
 increased "$drop4" "$(metric packetyeeter_scrub_packets_total 'family="ipv4",verdict="drop"')" \
@@ -245,6 +247,11 @@ ttl=$(metric packetyeeter_scrub_ttl_expired_total)
 out=$(src ping -c1 -W1 -t1 "$DST4" 2>&1 || true)
 grep -qi "exceeded" <<<"$out" && pass "TTL 1 answered with time exceeded" || bad "no ICMP time exceeded: $out"
 increased "$ttl" "$(metric packetyeeter_scrub_ttl_expired_total)" && pass "ttl_expired counted" || bad "ttl_expired did not increase"
+
+opts=$(metric packetyeeter_scrub_slow_path_total 'reason="ip_options"')
+src ping -c1 -W1 -R "$DST4" >/dev/null 2>&1 && pass "ping with IPv4 options forwarded" || bad "ping with IPv4 options failed"
+increased "$opts" "$(metric packetyeeter_scrub_slow_path_total 'reason="ip_options"')" \
+  && pass "slow_path{ip_options} counted" || bad "slow_path{ip_options} did not increase"
 
 neigh=$(metric packetyeeter_scrub_slow_path_total 'reason="no_neigh"')
 scr ip neigh flush dev in0

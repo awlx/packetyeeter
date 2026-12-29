@@ -2,6 +2,7 @@ package ebpf
 
 import (
 	"net"
+	"sync"
 
 	"github.com/cilium/ebpf"
 )
@@ -45,7 +46,12 @@ type Maps struct {
 	ScrubConnStats      *ebpf.Map     // Per-CPU connection tracking events by family
 	RulesTrieSpecV4     *ebpf.MapSpec // Template for replacement tries
 	RulesTrieSpecV6     *ebpf.MapSpec
-	connSlots           [RuleSlots]bool // rule slots with an UNESTABLISHED action
-	AllowedNets         []*net.IPNet    // Userspace check
+	AllowedNets         []*net.IPNet // Userspace check
 	DryRun              bool
+
+	emptyMu        sync.Mutex // held across every insert into a table with an empty bit
+	emptyTables    uint32     // bits last written to config_map
+	rulesInstalled [2]bool    // IPv4, IPv6: the live trie has entries
+
+	ruleSummaries [RuleSlots]ruleSummary // of the bodies in ScrubRules
 }

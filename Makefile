@@ -26,7 +26,7 @@ LDFLAGS := -s -w \
 	-X PacketYeeter/pkg/buildinfo.Commit=$(COMMIT) \
 	-X PacketYeeter/pkg/buildinfo.BuildDate=$(BUILD_DATE)
 
-.PHONY: all proto proto-lint proto-breaking bpf collector analyzer yeetctl clean install-buf install-nfpm deps lint test portable-test e2e-test e2e-ebpf-test e2e-scrub-test bench-scrub-veth linux install-services run-collector run-analyzer dist-binaries packages
+.PHONY: all proto proto-lint proto-breaking bpf collector analyzer yeetctl clean install-buf install-nfpm deps lint test portable-test e2e-test e2e-ebpf-test e2e-scrub-test bench-scrub-veth scrub-regress linux install-services run-collector run-analyzer dist-binaries packages
 
 # Default target
 all: proto collector analyzer
@@ -102,14 +102,15 @@ portable-test: proto
 e2e-test: proto
 	$(GO) test -tags e2e -v ./pkg/collector/haproxy/...
 
-# Run the Linux/eBPF kernel-enforcement e2e test. Requires root (to
+# Run the Linux/eBPF kernel-enforcement, XDP verdict, fragment and scrub check e2e tests. Requires root (to
 # load/attach the real XDP program) and a Linux kernel with BPF support;
-# not runnable on macOS/portable environments. See pkg/collector/ebpf_e2e_test.go
-# and source_verified_e2e_test.go for exactly what this does and does not verify. PATH is passed through
+# not runnable on macOS/portable environments. See pkg/collector/ebpf_e2e_test.go,
+# xdp_verdict_e2e_test.go, fragment_e2e_test.go, scrub_checks_e2e_test.go
+# and source_verified_e2e_test.go for what this verifies. PATH is passed through
 # because sudo's secure_path would otherwise pick the system go, not the
 # toolchain setup-go installed.
 e2e-ebpf-test: proto bpf
-	sudo -E env "PATH=$$PATH" $(GO) test -tags e2e_ebpf -run 'TestKernelBlockEnforcement|TestScrubSourceVerified|TestScrubConnections' -v ./pkg/collector/...
+	sudo -E env "PATH=$$PATH" $(GO) test -tags e2e_ebpf -run 'TestKernelBlockEnforcement|TestScrubSourceVerified|TestXDPVerdicts|Fragment|ScrubChecks|AllowlistRules|TestScrubConnections' -v ./pkg/collector/...
 
 # Check against the real kernel maps that a collector whose -dry-run,
 # -allowlist or -policy cannot be applied does not attach. Same requirements as
@@ -130,6 +131,19 @@ e2e-scrub-test: proto bpf
 # Requires the e2e-scrub-test dependencies plus tc and trafgen (netsniff-ng).
 bench-scrub-veth: proto bpf
 	sudo -E ./scripts/xdp_scrub_bench.sh
+
+# Run every xdp_scrub test (TestScrub*) on the running kernel, without network
+# interfaces. Requires root and Linux 6.0+. The tests that need forwarding skip
+# here and run in scrub-regress.
+.PHONY: e2e-scrub-kernel-test
+e2e-scrub-kernel-test: bpf
+	sudo -E env "PATH=$$PATH" $(GO) test -tags e2e_ebpf -count=1 -run '^TestScrub' -v ./pkg/collector
+
+# Compare xdp_scrub with SCRUB_REGRESS_BASE: same verdicts, not much slower.
+# Requires root, Linux 6.0+ and iproute2; see docs/scrub-throughput.md.
+SCRUB_REGRESS_BASE ?= origin/main
+scrub-regress: proto
+	sudo -E env "PATH=$$PATH" ./scripts/scrub_regress.sh all "$(SCRUB_REGRESS_BASE)"
 
 # Run linter
 lint:
