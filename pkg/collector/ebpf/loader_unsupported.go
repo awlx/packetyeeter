@@ -24,6 +24,8 @@ type LoaderConfig struct {
 
 	HandshakeSample   uint32
 	FingerprintSample uint32
+
+	RouteCache bool
 }
 
 type Loader struct {
