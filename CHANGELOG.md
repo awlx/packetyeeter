@@ -1,5 +1,14 @@
 # PacketYeeter Changelog
 
+## 2026-12-30 - Image builds check the eBPF stack size
+
+- New `make bpf-stack-test` checks that the XDP programs fit the 512 bytes of
+  stack that Linux 6.8 and older allow. It needs the compiled eBPF object, but
+  no root.
+- The Dockerfile runs it, so building the images now fails if the object is too
+  big. The images are compiled with clang 19, which can need more stack than the
+  newer clang of the CI tests. The collector and the analyzer do not change.
+
 ## 2026-12-28 - Scrub options per destination, pushed as rules
 
 - New rule action `TUNE`: changes `-scrub-handshake-min-syns`,
