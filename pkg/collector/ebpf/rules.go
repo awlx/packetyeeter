@@ -1,6 +1,7 @@
 package ebpf
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"math"
@@ -91,11 +92,109 @@ type ScrubRule struct {
 	SrcHi         uint32
 }
 
+// RuleEntry is what SwapRules installs for one destination prefix.
+type RuleEntry struct {
+	Slots []uint16 // in evaluation order
+	Tune  RuleTuning
+}
+
+// RuleTuning is what TUNE rules set for a destination. The zero value leaves
+// the collector's own options in force.
+type RuleTuning struct {
+	HandshakeMinSYNs      *uint32
+	FingerprintSample     uint32 // one in N; 0: not set
+	FingerprintDropSample uint32
+	SynCookies            SynCookieMode // "": not set
+	// OnlyReduce is about the values of this one rule. Reduce applies it before
+	// rules are merged, so Merge does not carry it over: it must not limit what
+	// other rules set.
+	OnlyReduce bool
+}
+
+// Reduce raises the values that t sets to those of the collector's flags, if t
+// asks for it, so that it never makes a collector record more.
+func (t RuleTuning) Reduce(handshakeMinSYNs, sample, dropSample uint32) RuleTuning {
+	if !t.OnlyReduce {
+		return t
+	}
+	if n := t.HandshakeMinSYNs; n != nil && *n < handshakeMinSYNs {
+		t.HandshakeMinSYNs = &handshakeMinSYNs
+	}
+	if t.FingerprintSample != 0 {
+		t.FingerprintSample = max(t.FingerprintSample, sample)
+	}
+	if t.FingerprintDropSample != 0 {
+		t.FingerprintDropSample = max(t.FingerprintDropSample, dropSample)
+	}
+	return t
+}
+
+// Merge fills what t leaves unset from o.
+func (t RuleTuning) Merge(o RuleTuning) RuleTuning {
+	if t.HandshakeMinSYNs == nil {
+		t.HandshakeMinSYNs = o.HandshakeMinSYNs
+	}
+	t.FingerprintSample = cmp.Or(t.FingerprintSample, o.FingerprintSample)
+	t.FingerprintDropSample = cmp.Or(t.FingerprintDropSample, o.FingerprintDropSample)
+	t.SynCookies = cmp.Or(t.SynCookies, o.SynCookies)
+	return t
+}
+
+// ruleTune mirrors struct rule_tune.
+type ruleTune struct {
+	HandshakeGate     uint16
+	FingerprintSample uint8
+	SynCookieMode     uint8
+}
+
+// tuneDefaults are the options the program was loaded with, which decide what
+// a partly set RuleTuning means.
+type tuneDefaults struct {
+	handshakeSample       uint32
+	fingerprintSample     uint32
+	fingerprintDropSample uint32
+}
+
+func (d tuneDefaults) encode(t RuleTuning) (ruleTune, error) {
+	var out ruleTune
+	if n := t.HandshakeMinSYNs; n != nil {
+		if err := ValidateHandshakeMinSYNs(*n); err != nil {
+			return ruleTune{}, fmt.Errorf("handshake_min_syns: %w", err)
+		}
+		limit, _ := handshakeGate(*n, d.handshakeSample, 0)
+		out.HandshakeGate = uint16(limit + 1)
+	}
+	if t.FingerprintSample != 0 || t.FingerprintDropSample != 0 {
+		forwarded := max(cmp.Or(t.FingerprintSample, d.fingerprintSample), 1)
+		// As with the flags, the higher rate applies to dropped packets.
+		dropped := max(cmp.Or(t.FingerprintDropSample, d.fingerprintDropSample), forwarded)
+		for _, n := range []uint32{forwarded, dropped} {
+			if err := ValidateSample(n); err != nil {
+				return ruleTune{}, fmt.Errorf("fingerprint sampling: %w", err)
+			}
+		}
+		out.FingerprintSample = uint8(bits.Len32(forwarded) | bits.Len32(dropped)<<4)
+	}
+	switch t.SynCookies {
+	case "", SynCookiesNode:
+	case SynCookiesOff:
+		out.SynCookieMode = 1
+	case SynCookiesAuto:
+		out.SynCookieMode = uint8(scModeAuto + 1)
+	case SynCookiesOn:
+		out.SynCookieMode = uint8(scModeOn + 1)
+	default:
+		return ruleTune{}, fmt.Errorf("invalid SYN cookie mode %q", t.SynCookies)
+	}
+	return out, nil
+}
+
 // ruleList mirrors struct rule_list.
 type ruleList struct {
-	Count   uint32
-	HasPass uint16
-	Conns   uint16 // 1: one of the rules is an UNESTABLISHED one
+	Count   uint16
+	HasPass uint8
+	Conns   uint8 // 1: one of the rules is an UNESTABLISHED one
+	Tune    ruleTune
 	Slots   [RulesPerDst]uint16
 	Summary [RulesPerDst]ruleSummary
 }
@@ -185,7 +284,7 @@ func (m *Maps) ResetRuleBucket(slot uint16) error {
 // makes it the live one with a single write to config_map, so a packet sees
 // either the old or the new rules, never a mix. The slots' bodies must have
 // been written with PutRuleBody. Not safe for concurrent use with it.
-func (m *Maps) SwapRules(v6 bool, entries map[netip.Prefix][]uint16) error {
+func (m *Maps) SwapRules(v6 bool, entries map[netip.Prefix]RuleEntry) error {
 	prefixes, prefixSpec := m.RulesV4, m.RulesTrieSpecV4
 	hosts, hostSpec := m.RuleHostsV4, m.RuleHostSpecV4
 	fam, bit := 0, emptyRulesV4
@@ -217,12 +316,18 @@ func (m *Maps) SwapRules(v6 bool, entries map[netip.Prefix][]uint16) error {
 	}
 	defer table.Close()
 
-	for prefix, slots := range entries {
+	challenge := false
+	for prefix, entry := range entries {
+		slots := entry.Slots
 		if len(slots) > RulesPerDst {
 			return fmt.Errorf("%s: %d rules, at most %d", prefix, len(slots), RulesPerDst)
 		}
 		var list ruleList
-		list.Count = uint32(len(slots))
+		list.Count = uint16(len(slots))
+		if list.Tune, err = m.tuneDefaults.encode(entry.Tune); err != nil {
+			return fmt.Errorf("%s: %w", prefix, err)
+		}
+		challenge = challenge || list.Tune.SynCookieMode > 1
 		copy(list.Slots[:], slots)
 		for i, slot := range slots {
 			list.Summary[i] = m.ruleSummaries[slot]
@@ -270,6 +375,7 @@ func (m *Maps) SwapRules(v6 bool, entries map[netip.Prefix][]uint16) error {
 		}
 		m.rulesWord = flags
 		m.rulesInstalled[fam] = len(entries) > 0
+		m.rulesChallenge[fam].Store(challenge)
 		return nil
 	})
 }

@@ -22,7 +22,7 @@ type FingerprintKey struct {
 	DstPort    uint16   // 0 when not TCP/UDP or a later fragment
 	Proto      uint8
 	SizeBucket uint8
-	TTLBucket  uint8
+	TTLBucket  uint8 // TTL / 32
 	Dropped    uint8
 	Family     uint8 // 0 IPv4, 1 IPv6
 	// A *_UNESTABLISHED rule found no connection for the packets.
@@ -52,6 +52,15 @@ type Fingerprint struct {
 	Key     FingerprintKey
 	Packets uint64
 	Bytes   uint64
+	Syns    uint64 // TCP SYNs without ACK, included in Packets
+	Sample  uint32 // one in N packets was counted, and the counts scaled up by N
+}
+
+// fpCounter mirrors struct fp_counter.
+type fpCounter struct {
+	Packets     uint32
+	Syns        uint32
+	BytesSample uint64 // low 48 bits: bytes; high 16: sample
 }
 
 // fpOverflow mirrors struct fp_overflow.
@@ -131,7 +140,7 @@ func (m ciliumDrainMap) iterate() entryIterator { return m.Map.Iterate() }
 
 func drainFingerprints(fm drainMap, cpus int) ([]Fingerprint, error) {
 	keys := make([]FingerprintKey, fingerprintBatch)
-	vals := make([]ScrubCounter, fingerprintBatch*cpus)
+	vals := make([]fpCounter, fingerprintBatch*cpus)
 	var out []Fingerprint
 	var cursor ebpf.MapBatchCursor
 	for first := true; ; first = false {
@@ -155,7 +164,7 @@ func drainFingerprints(fm drainMap, cpus int) ([]Fingerprint, error) {
 func drainFingerprintsIter(fm drainMap) ([]Fingerprint, error) {
 	var (
 		k      FingerprintKey
-		perCPU []ScrubCounter
+		perCPU []fpCounter
 		keys   []FingerprintKey
 		out    []Fingerprint
 	)
@@ -180,13 +189,17 @@ func drainFingerprintsIter(fm drainMap) ([]Fingerprint, error) {
 }
 
 // sumFingerprints folds per-CPU values (cpus consecutive values per key).
-func sumFingerprints(keys []FingerprintKey, perCPU []ScrubCounter, cpus int) []Fingerprint {
+func sumFingerprints(keys []FingerprintKey, perCPU []fpCounter, cpus int) []Fingerprint {
 	out := make([]Fingerprint, 0, len(keys))
 	for i, k := range keys {
 		fp := Fingerprint{Key: k}
 		for _, v := range perCPU[i*cpus : (i+1)*cpus] {
-			fp.Packets += v.Packets
-			fp.Bytes += v.Bytes
+			fp.Packets += uint64(v.Packets)
+			fp.Bytes += v.BytesSample & (1<<48 - 1)
+			fp.Syns += uint64(v.Syns)
+			// CPUs differ only if a rule changed the rate meanwhile, or in
+			// having seen no packet (0).
+			fp.Sample = max(fp.Sample, uint32(v.BytesSample>>48))
 		}
 		if fp.Packets > 0 {
 			out = append(out, fp)
@@ -196,7 +209,7 @@ func sumFingerprints(keys []FingerprintKey, perCPU []ScrubCounter, cpus int) []F
 }
 
 // FingerprintOverflow returns the packets not fingerprinted because the
-// active map was full (or an insert failed), summed over CPUs.
+// active map or their bucket was full (or an insert failed), summed over CPUs.
 func (m *Maps) FingerprintOverflow() (uint64, error) {
 	if m.FPOverflow == nil {
 		return 0, errors.New("fingerprint_overflow map not loaded")

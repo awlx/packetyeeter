@@ -1,5 +1,25 @@
 # PacketYeeter Changelog
 
+## 2026-12-28 - Scrub options per destination, pushed as rules
+
+- New rule action `TUNE`: changes `-scrub-handshake-min-syns`,
+  `-fingerprint-sample`, `-fingerprint-drop-sample` and the SYN cookie mode for
+  one destination prefix until the rule expires, without a restart. The flags
+  stay the defaults for all other traffic. Pushed like any rule (`PushRules`,
+  `UpdateRules`, `yeetctl rules`), and off until someone pushes one.
+- New analyzer flag `-auto-tune` (default `off`): the analyzer pushes `TUNE` rules
+  for flooded addresses by itself. `log` only logs them, `record` reduces what is
+  recorded, `full` also turns SYN cookies on. `-auto-tune-syn-pps` and
+  `-auto-tune-drop-pps` set the thresholds. `record` and `full` require
+  `-scrub-client-names`. Scrub collectors now send packet, drop and SYN totals for
+  up to 256 destinations every `-fingerprint-interval`; older analyzers ignore them.
+  See [Automatic `TUNE` rules](docs/operations.md#automatic-tune-rules).
+- While the analyzer is not enforcing, `TUNE` rules still apply, but cannot make a
+  collector challenge more SYNs than it does by itself.
+- Upgrade the analyzer before pushing `TUNE` rules: older ones refuse them. Older
+  collectors are not sent them, and `yeetctl settings get` says which ones.
+- See [docs/operations.md](docs/operations.md#options-per-destination).
+
 ## 2026-12-28 - Faster single-address rules, optional lighter flood recording in scrub mode
 
 Program time of `xdp_scrub` per packet, IPv4, 4 vCPU cloud VM (Xeon, 2.3 GHz)

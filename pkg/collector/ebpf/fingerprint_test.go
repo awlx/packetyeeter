@@ -84,10 +84,10 @@ func TestSumFingerprints(t *testing.T) {
 	keys := []FingerprintKey{{Proto: 17}, {Proto: 6}, {Proto: 1}}
 	// Three CPUs per key; the third key only has zeroes, as a key inserted
 	// and then deleted mid-batch can.
-	perCPU := []ScrubCounter{
-		{1, 100}, {2, 200}, {0, 0},
-		{0, 0}, {0, 0}, {5, 300},
-		{0, 0}, {0, 0}, {0, 0},
+	perCPU := []fpCounter{
+		{1, 0, 100}, {2, 0, 200}, {0, 0, 0},
+		{0, 0, 0}, {8, 8, 40 | 8<<48}, {4, 2, 260 | 4<<48},
+		{0, 0, 0}, {0, 0, 0}, {0, 0, 0},
 	}
 	got := sumFingerprints(keys, perCPU, 3)
 	if len(got) != 2 {
@@ -96,14 +96,14 @@ func TestSumFingerprints(t *testing.T) {
 	if got[0].Key.Proto != 17 || got[0].Packets != 3 || got[0].Bytes != 300 {
 		t.Errorf("first = %+v, want proto 17, 3 packets, 300 bytes", got[0])
 	}
-	if got[1].Key.Proto != 6 || got[1].Packets != 5 || got[1].Bytes != 300 {
-		t.Errorf("second = %+v, want proto 6, 5 packets, 300 bytes", got[1])
+	if got[1].Key.Proto != 6 || got[1].Packets != 12 || got[1].Bytes != 300 || got[1].Syns != 10 || got[1].Sample != 8 {
+		t.Errorf("second = %+v, want proto 6, 12 packets, 300 bytes, 10 SYNs, one in 8", got[1])
 	}
 }
 
 // fakeFPMap is a per-CPU fingerprint map on a kernel without batch ops.
 type fakeFPMap struct {
-	entries map[FingerprintKey][]ScrubCounter
+	entries map[FingerprintKey][]fpCounter
 	order   []FingerprintKey
 	deleted []FingerprintKey
 	failAt  int // iteration fails before this position when > 0
@@ -141,7 +141,7 @@ func (it *fakeFPIter) Next(k, v any) bool {
 		it.pos++
 		if val, ok := it.m.entries[key]; ok {
 			*k.(*FingerprintKey) = key
-			*v.(*[]ScrubCounter) = append([]ScrubCounter(nil), val...)
+			*v.(*[]fpCounter) = append([]fpCounter(nil), val...)
 			return true
 		}
 	}
@@ -153,11 +153,11 @@ func (it *fakeFPIter) Err() error { return it.err }
 func (m *fakeFPMap) iterate() entryIterator { return &fakeFPIter{m: m} }
 
 func TestDrainFingerprintsWithoutBatchOps(t *testing.T) {
-	m := &fakeFPMap{entries: map[FingerprintKey][]ScrubCounter{}}
-	for i, pc := range [][]ScrubCounter{
-		{{1, 100}, {2, 200}},
-		{{0, 0}, {4, 400}},
-		{{0, 0}, {0, 0}},
+	m := &fakeFPMap{entries: map[FingerprintKey][]fpCounter{}}
+	for i, pc := range [][]fpCounter{
+		{{1, 0, 100}, {2, 0, 200}},
+		{{0, 0, 0}, {4, 0, 400}},
+		{{0, 0, 0}, {0, 0, 0}},
 	} {
 		k := FingerprintKey{Proto: uint8(i + 1)}
 		m.entries[k] = pc
@@ -177,10 +177,10 @@ func TestDrainFingerprintsWithoutBatchOps(t *testing.T) {
 }
 
 func TestDrainFingerprintsIterErrorDeletesWhatWasRead(t *testing.T) {
-	m := &fakeFPMap{entries: map[FingerprintKey][]ScrubCounter{}, failAt: 2}
+	m := &fakeFPMap{entries: map[FingerprintKey][]fpCounter{}, failAt: 2}
 	for i := range 3 {
 		k := FingerprintKey{Proto: uint8(i + 1)}
-		m.entries[k] = []ScrubCounter{{1, 10}}
+		m.entries[k] = []fpCounter{{1, 0, 10}}
 		m.order = append(m.order, k)
 	}
 

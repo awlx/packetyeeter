@@ -1710,7 +1710,8 @@ static __always_inline int scrub_fib_slow_path(struct xdp_md *ctx, int rc, __u32
 #define SCRUB_HS_CLOSE 2
 
 struct scrub_hs {
-    __u32 op;
+    __u16 op;
+    __u16 tune;             // rule_tune.hs_gate of the destination
     __u32 gate;             // hash of the source, for its rate_gate slot; bit 0: SCRUB_HS_ALWAYS
     __u64 now;
     union {
@@ -1747,6 +1748,11 @@ static __always_inline int scrub_hs_select(struct scrub_hs *hs, __u64 addrs, __u
     return 1;
 }
 
+// Whether handshakes need their hash, for sampling or the gate.
+static __always_inline int scrub_hs_selective(struct scrub_hs *hs) {
+    return scrub_hs_sample_mask || scrub_hs_gate || hs->tune > 1;
+}
+
 static __always_inline void scrub_hs_prepare_v4(struct scrub_hs *hs, struct iphdr *ip, void *data_end, __u64 now) {
     // Later fragments carry payload where the TCP header would be.
     if (ip->protocol != IPPROTO_TCP || (ip->frag_off & bpf_htons(IP_OFFSET)))
@@ -1754,7 +1760,7 @@ static __always_inline void scrub_hs_prepare_v4(struct scrub_hs *hs, struct iphd
     struct tcphdr *tcp = ipv4_tcp_header(ip, data_end);
     if (!tcp)
         return;
-    if ((scrub_hs_sample_mask || scrub_hs_gate) &&
+    if (scrub_hs_selective(hs) &&
         !scrub_hs_select(hs, hash_mix(hash_mix(scrub_hash_keys[0], 2, ip->saddr), 3, ip->daddr),
                          hash_mix(hash_mix(scrub_hash_keys[0], 1, IPPROTO_TCP), 2, ip->saddr), tcp))
         return;
@@ -1771,7 +1777,7 @@ static __always_inline void scrub_hs_prepare_v6(struct scrub_hs *hs, struct ipv6
     struct tcphdr *tcp = l4_hdr;
     if ((void *)(tcp + 1) > data_end)
         return;
-    if ((scrub_hs_sample_mask || scrub_hs_gate) &&
+    if (scrub_hs_selective(hs) &&
         !scrub_hs_select(hs, hash_v6(hash_v6(scrub_hash_keys[0], 2, &ip6->saddr), 6, &ip6->daddr),
                          hash_v6(hash_mix(scrub_hash_keys[0], 1, IPPROTO_TCP), 2, &ip6->saddr), tcp))
         return;
@@ -1786,14 +1792,14 @@ static __always_inline void scrub_hs_prepare_v6(struct scrub_hs *hs, struct ipv6
 // A SYN flood from random sources would insert into (and evict from) the
 // handshake map on every packet, for sources that each send one or two. SYNs
 // therefore pass the rate gate first; TCP hashes to other slots than the same
-// source's UDP or ICMP. A source over scrub_hs_gate in this window or the last
-// is busy, and one that keeps going is missed only for its first few SYNs.
-static __always_inline int scrub_hs_gate_open(struct scrub_hs *hs) {
+// source's UDP or ICMP. A source over gate in this window or the last is busy,
+// and one that keeps going is missed only for its first few SYNs.
+static __always_inline int scrub_hs_gate_open(struct scrub_hs *hs, __u32 gate) {
     struct rate_gate_slot *slot = rate_gate_slot(hs->gate, hs->now);
     if (!slot)
         return 1;
     int busy = rate_gate_tracked(slot, hs->now);
-    if (!rate_gate_over(slot, scrub_hs_gate))
+    if (!rate_gate_over(slot, gate))
         return busy || (hs->gate & SCRUB_HS_ALWAYS);
     // Marked before the handshake is inserted, so its ACK cannot overtake.
     rate_gate_set_tracked(slot, hs->now);
@@ -1818,8 +1824,14 @@ static __always_inline int scrub_hs_maybe_tracked(struct scrub_hs *hs) {
 // passed the checks, including ones the kernel forwards, since a close can
 // never blame anyone.
 static __always_inline void scrub_hs_open(void *map, struct scrub_hs *hs) {
-    if (hs->op != SCRUB_HS_OPEN || (scrub_hs_gate && !scrub_hs_gate_open(hs)) ||
-        bpf_map_lookup_elem(map, &hs->key))
+    if (hs->op != SCRUB_HS_OPEN)
+        return;
+    __u32 gate = hs->tune ? hs->tune - 1 : scrub_hs_gate;
+    // Tuned to track all under a gate of the node's own, sources are not marked:
+    // a flood would mark the slots that every destination and the UDP and ICMP
+    // limits share. If the rule goes before the ACK arrives, the few handshakes
+    // that a quiet source has in flight count as incomplete.
+    if ((gate && !scrub_hs_gate_open(hs, gate)) || bpf_map_lookup_elem(map, &hs->key))
         return;
     struct handshake_status status = {};
     status.begin_time = hs->now;
@@ -1827,7 +1839,9 @@ static __always_inline void scrub_hs_open(void *map, struct scrub_hs *hs) {
 }
 
 static __always_inline void scrub_hs_close(void *map, struct scrub_hs *hs) {
-    if (hs->op != SCRUB_HS_CLOSE || (scrub_hs_gate && !scrub_hs_maybe_tracked(hs)))
+    // Handshakes from before a TUNE rule came were tracked without a mark, so
+    // its destination always gets the lookup.
+    if (hs->op != SCRUB_HS_CLOSE || (scrub_hs_gate && !hs->tune && !scrub_hs_maybe_tracked(hs)))
         return;
     // Lookup first: the lockless lookup misses for almost every ACK, while an
     // LRU delete takes a bucket lock on each call.
@@ -2117,10 +2131,20 @@ struct rule_summary {
     __u8  pad[2];
 };
 
+// Options that TUNE rules set for a destination, resolved by userspace. In every
+// field 0 leaves the collector's own value in force.
+struct rule_tune {
+    __u16 hs_gate;          // scrub_hs_gate + 1
+    __u8  fp_sample;        // low half: forwarded, high half: dropped packets;
+                            // each n + 1 to count one in 2^n
+    __u8  sc_mode;          // SYN cookie mode + 1
+};
+
 struct rule_list {
-    __u32 count;
-    __u16 has_pass;         // a listed rule has RULE_ACTION_PASS
-    __u16 conns;            // a listed rule is an UNESTABLISHED one
+    __u16 count;            // may be 0: only TUNE rules
+    __u8  has_pass;         // a listed rule has RULE_ACTION_PASS
+    __u8  conns;            // a listed rule is an UNESTABLISHED one
+    struct rule_tune tune;
     __u16 slots[RULES_PER_DST];
     struct rule_summary summary[RULES_PER_DST];
 };
@@ -2224,17 +2248,20 @@ struct rule_pkt {
     __u8  has_ports;
     __u8  has_tcp;
     __u8  tcp_flags;
-    __u8  is_frag;
     __u8  v6;
-    __u8  ttl;
-    __u8  allowlisted;      // here because the IPv6 path is short of stack
-    __u8  hidden;           // RULE_HIDDEN_* bits
-    // Bits, since one more byte would exceed the stack of the IPv6 path.
-    __u8  blocked : 1;       // dropped unless a PASS rule matches
-    __u8  conn : 2;          // CONN_*, set by the first rule that asks
+    // Packed, because the IPv6 path has no stack left to grow into.
+    __u8  is_frag       : 1;
+    __u8  allowlisted   : 1;
+    __u8  hidden        : 3; // RULE_HIDDEN_* bits
+    __u8  ttl_bucket    : 3; // TTL or hop limit / 32
+    __u8  blocked       : 1; // dropped unless a PASS rule matches
+    __u8  sc_mode       : 2; // rule_tune.sc_mode
+    __u8  conn          : 2; // CONN_*, set by the first rule that asks
     __u8  unestablished : 1; // a DROP_ or COUNT_UNESTABLISHED rule matched
-    __u8  learn : 1;         // an opening SYN to a destination with such a rule
-    __u8  simple : 1;        // for TCP: as for scrub_syncookie
+    __u8  learn         : 1; // an opening SYN to a destination with such a rule
+    __u8  simple        : 1; // for TCP: as for scrub_syncookie
+    __u8  fp_sample;         // rule_tune.fp_sample
+    __u16 hs_gate;           // rule_tune.hs_gate
 };
 
 // Header fields that XDP cannot read but the receiver may. Set only for
@@ -2815,18 +2842,31 @@ struct fp_key {
     __u8  unestablished; // a rule found no connection; dropped says whether it enforced
 };
 
+// syns are the TCP SYNs without ACK among the packets. Not part of the key, so
+// that they do not take buckets of their own. sample is the rate (one in N) that
+// packets was scaled up by last. Kept to 16 bytes: at 24, a flood that a rule
+// drops costs about 5% more, since some counters span two cache lines. packets
+// cannot wrap, see fp_add, and is never below syns; 2^32 packets of at most 65535
+// bytes fit in 48 bits.
+struct fp_counter {
+    __u32 packets;
+    __u32 syns;
+    __u64 bytes  : 48;
+    __u64 sample : 16;
+};
+
 struct {
     __uint(type, BPF_MAP_TYPE_PERCPU_HASH);
     __uint(max_entries, FP_MAP_SIZE);
     __type(key, struct fp_key);
-    __type(value, struct scrub_counter);
+    __type(value, struct fp_counter);
 } fingerprints_a SEC(".maps");
 
 struct {
     __uint(type, BPF_MAP_TYPE_PERCPU_HASH);
     __uint(max_entries, FP_MAP_SIZE);
     __type(key, struct fp_key);
-    __type(value, struct scrub_counter);
+    __type(value, struct fp_counter);
 } fingerprints_b SEC(".maps");
 
 struct fp_overflow {
@@ -2842,24 +2882,34 @@ struct {
     __type(value, struct fp_overflow);
 } fingerprint_overflow SEC(".maps");
 
-// packets and len are already scaled up by the sampling rate.
-static __always_inline void fp_bump(void *map, struct fp_key *k, __u64 len, __u32 gen, __u32 packets) {
-    struct scrub_counter *c = bpf_map_lookup_elem(map, k);
-    if (c) {
-        c->packets += packets;
-        c->bytes += len;
+// Fails if the counter has no room, after 2^32 packets on one CPU and interval.
+static __always_inline int fp_add(struct fp_counter *c, __u64 len, __u32 packets, __u32 syns) {
+    __u32 sum = c->packets + packets;
+    if (sum < packets)
+        return 0;
+    c->packets = sum;
+    c->syns += syns;
+    c->bytes += len;
+    c->sample = packets;
+    return 1;
+}
+
+// packets and len are already scaled up by the sampling rate, so packets is that
+// rate.
+static __always_inline void fp_bump(void *map, struct fp_key *k, __u64 len, __u32 gen, __u32 packets, __u32 syns) {
+    struct fp_counter *c = bpf_map_lookup_elem(map, k);
+    if (c && fp_add(c, len, packets, syns))
         return;
-    }
     __u32 zero = 0;
     struct fp_overflow *o = bpf_map_lookup_elem(&fingerprint_overflow, &zero);
     // A failing insert takes a bucket lock and scans every CPU's free list;
     // under a spoofed-source flood that would hit every packet, so stop trying
     // until the next generation.
-    if (o && o->full_gen == gen) {
+    if (o && (c || o->full_gen == gen)) {
         o->packets += packets;
         return;
     }
-    struct scrub_counter init = { .packets = packets, .bytes = len };
+    struct fp_counter init = { .packets = packets, .bytes = len, .syns = syns, .sample = packets };
     long err = bpf_map_update_elem(map, k, &init, BPF_NOEXIST);
     if (err == 0)
         return;
@@ -2867,10 +2917,8 @@ static __always_inline void fp_bump(void *map, struct fp_key *k, __u64 len, __u3
     // not have its count overwritten.
     if (err == -FP_EEXIST) {
         c = bpf_map_lookup_elem(map, k);
-        if (c) {
-            c->packets += packets;
-            c->bytes += len;
-        }
+        if (c)
+            fp_add(c, len, packets, syns);
         return;
     }
     if (o) {
@@ -2899,6 +2947,9 @@ __attribute__((noinline)) int scrub_fingerprint(struct rule_pkt *p, __u32 droppe
     // Random rather than every n-th packet, so periodic traffic is not
     // systematically missed or overcounted.
     __u32 mask = dropped ? scrub_fp_drop_sample_mask : scrub_fp_sample_mask;
+    __u32 tuned = dropped ? p->fp_sample >> 4 : p->fp_sample & 0xF;
+    if (tuned)
+        mask = (1U << (tuned - 1)) - 1;
     if (mask && (bpf_get_prandom_u32() & mask))
         return 0;
     __u32 packets = mask + 1;
@@ -2920,14 +2971,15 @@ __attribute__((noinline)) int scrub_fingerprint(struct rule_pkt *p, __u32 droppe
     k.proto = p->proto;
     __u64 len = p->len;
     k.size_bucket = len < 128 ? 0 : len < 256 ? 1 : len < 512 ? 2 : len < 1024 ? 3 : 4;
-    k.ttl_bucket = p->ttl >> 5;
+    k.ttl_bucket = p->ttl_bucket;
     k.dropped = dropped != 0;
     k.unestablished = p->unestablished;
+    __u32 syns = p->proto == IPPROTO_TCP && (p->tcp_flags & 0x12) == 0x02 ? packets : 0;
 
     if (gen & 1)
-        fp_bump(&fingerprints_a, &k, len * packets, gen, packets);
+        fp_bump(&fingerprints_a, &k, len * packets, gen, packets, syns);
     else
-        fp_bump(&fingerprints_b, &k, len * packets, gen, packets);
+        fp_bump(&fingerprints_b, &k, len * packets, gen, packets, syns);
     return 0;
 }
 
@@ -2936,6 +2988,13 @@ static __always_inline int scrub_drop(struct xdp_md *ctx, struct rule_pkt *p, __
     if (fp)
         scrub_fingerprint(p, 1);
     return scrub_verdict(ctx, SCRUB_VERDICT_DROP, family, XDP_DROP);
+}
+
+// Puts the destination's tuning where the later stages look.
+static __always_inline void scrub_tune(struct rule_pkt *p, struct rule_list *list) {
+    p->fp_sample = list->tune.fp_sample;
+    p->sc_mode = list->tune.sc_mode;
+    p->hs_gate = list->tune.hs_gate;
 }
 
 #define RULE_VERDICT_NONE 0 // no rule, or under a rate limit: run the per-source checks
@@ -3112,7 +3171,7 @@ static __always_inline __u32 sc_cfg(__u32 key) {
 }
 
 static __always_inline int sc_active(struct rule_pkt *p, int syn, __u64 now) {
-    __u32 mode = sc_cfg(CONFIG_KEY_SC_MODE);
+    __u32 mode = p->sc_mode ? p->sc_mode - 1 : sc_cfg(CONFIG_KEY_SC_MODE);
     if (mode == SC_MODE_ON)
         return 1;
     if (mode != SC_MODE_AUTO)
@@ -3475,13 +3534,14 @@ static __always_inline int scrub_ipv4(struct xdp_md *ctx, struct ethhdr *eth, vo
 
     // Allowlisted sources are not tracked; userspace would never report them.
     int track = 0;
+    __u16 hs_gate = 0;
     // The block ends rp's lifetime before hs starts, so both can use the same
     // stack: this call chain is close to the verifier's 512-byte limit.
     {
         struct rule_pkt rp = {};
         rp.allowlisted = scrub_allowlisted_v4(saddr, empty);
         rule_pkt_v4(&rp, ip, data_end);
-        rp.ttl = ip->ttl;
+        rp.ttl_bucket = ip->ttl >> 5;
         // A MONITOR policy protects the source from everything but the rules.
         int src_monitor = is_monitor;
         int hit = 0, src_known = 0;
@@ -3490,6 +3550,7 @@ static __always_inline int scrub_ipv4(struct xdp_md *ctx, struct ethhdr *eth, vo
         if (!(empty & SCRUB_EMPTY_RULES_V4))
             list = scrub_rule_list(&rp);
         if (list) {
+            scrub_tune(&rp, list);
             if (!rp.allowlisted && list->count > RULES_BEFORE_SRC) {
                 hit = scrub_src_lookup_v4(saddr, empty, &src_monitor);
                 rp.blocked = hit && !src_monitor;
@@ -3526,10 +3587,12 @@ static __always_inline int scrub_ipv4(struct xdp_md *ctx, struct ethhdr *eth, vo
         }
 
         scrub_fingerprint(&rp, 0);
+        hs_gate = rp.hs_gate;
     }
 
     struct scrub_hs hs = {};
     if (track) {
+        hs.tune = hs_gate;
         scrub_hs_prepare_v4(&hs, ip, data_end, now);
         scrub_hs_close(&scrub_handshakes, &hs);
     }
@@ -3576,6 +3639,7 @@ static __always_inline int scrub_ipv6(struct xdp_md *ctx, struct ethhdr *eth, vo
     int l4_ok = parse_ipv6_l4(ctx, ip6, l3_off, &l4_proto, &l4_hdr, &is_frag) == 0;
     // Allowlisted sources are not tracked; userspace would never report them.
     int track = 0;
+    __u16 hs_gate = 0;
     // The block ends rp's lifetime before hs starts, so both can use the same
     // stack: this call chain is close to the verifier's 512-byte limit.
     {
@@ -3587,7 +3651,7 @@ static __always_inline int scrub_ipv6(struct xdp_md *ctx, struct ethhdr *eth, vo
         rp.allowlisted = scrub_allowlisted_v6(&src, empty);
         if (l4_ok) {
             rule_pkt_v6(&rp, ip6, l4_proto, l4_hdr, is_frag, data_end);
-            rp.ttl = ip6->hop_limit;
+            rp.ttl_bucket = ip6->hop_limit >> 5;
         } else if (rp.allowlisted) {
             rule_pkt_v6(&rp, ip6, IPPROTO_NONE, ip6 + 1, 0, data_end);
             rp.hidden = RULE_HIDDEN_L4 | RULE_HIDDEN_PROTO | RULE_HIDDEN_FRAG;
@@ -3599,6 +3663,7 @@ static __always_inline int scrub_ipv6(struct xdp_md *ctx, struct ethhdr *eth, vo
         if ((l4_ok || rp.allowlisted) && !(empty & SCRUB_EMPTY_RULES_V6))
             list = scrub_rule_list(&rp);
         if (list) {
+            scrub_tune(&rp, list);
             if (!rp.allowlisted && list->count > RULES_BEFORE_SRC) {
                 hit = scrub_src_lookup_v6(&src, empty, &src_monitor);
                 rp.blocked = hit && !src_monitor;
@@ -3636,10 +3701,12 @@ static __always_inline int scrub_ipv6(struct xdp_md *ctx, struct ethhdr *eth, vo
 
         if (l4_ok)
             scrub_fingerprint(&rp, 0);
+        hs_gate = rp.hs_gate;
     }
 
     struct scrub_hs hs = {};
     if (track) {
+        hs.tune = hs_gate;
         scrub_hs_prepare_v6(&hs, ip6, l4_hdr, data_end, now);
         scrub_hs_close(&scrub_handshakes_v6, &hs);
     }

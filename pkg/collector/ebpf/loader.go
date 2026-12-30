@@ -45,7 +45,8 @@ type LoaderConfig struct {
 	// this many packets in the fingerprints. Powers of two; 0 and 1 are all.
 	HandshakeSample   uint32
 	FingerprintSample uint32
-	// The same for the fingerprints of dropped packets.
+	// The same for the fingerprints of dropped packets; the higher of the two
+	// applies to them.
 	FingerprintDropSample uint32
 
 	// Scrub mode only: of sources sending at most this many SYNs per second,
@@ -228,6 +229,11 @@ func (l *Loader) Load() error {
 	}
 
 	l.maps = &Maps{
+		tuneDefaults: tuneDefaults{
+			handshakeSample:       l.cfg.HandshakeSample,
+			fingerprintSample:     l.cfg.FingerprintSample,
+			fingerprintDropSample: l.cfg.FingerprintDropSample,
+		},
 		BlockedIPs:          l.coll.Maps["blocked_ips"],
 		BlockedIPsV6:        l.coll.Maps["blocked_ips_v6"],
 		PendingHandshakes:   l.coll.Maps[handshakes],
@@ -299,7 +305,7 @@ func (l *Loader) configureScrubSpec(spec *ebpf.CollectionSpec) error {
 	if err != nil {
 		return fmt.Errorf("fingerprint sampling: %w", err)
 	}
-	fpDropMask, err := sampleMask(l.cfg.FingerprintDropSample)
+	fpDropMask, err := sampleMask(max(l.cfg.FingerprintDropSample, l.cfg.FingerprintSample))
 	if err != nil {
 		return fmt.Errorf("sampling fingerprints of drops: %w", err)
 	}

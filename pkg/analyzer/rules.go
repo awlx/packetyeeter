@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"math"
 	"slices"
 	"strings"
 	"sync"
@@ -70,6 +71,48 @@ func (s *ruleStore) update(scope string, upsert map[string]*apiv1.Rule, remove [
 	return s.replaceLocked(scope, next, now)
 }
 
+// replaceAutoTune sets the rules of -auto-tune, which must have distinct ids,
+// and returns whether they changed. Where not all fit next to the other scopes,
+// it leaves some out, the last ones first.
+func (s *ruleStore) replaceAutoTune(rules []*apiv1.Rule, now time.Time) (changed bool, leftOut int, err error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	next := map[string]*apiv1.Rule{}
+	// Halving finds the few that do not fit without checking each alone.
+	var add func([]*apiv1.Rule)
+	add = func(part []*apiv1.Rule) {
+		if len(part) == 0 {
+			return
+		}
+		try := maps.Clone(next)
+		for _, r := range part {
+			try[r.GetId()] = r
+		}
+		parsed, size, tryErr := s.unionLocked(autoTuneScope, "", try, now)
+		if tryErr == nil {
+			tryErr = checkFit(parsed, size)
+		}
+		switch {
+		case tryErr == nil:
+			next = try
+		case len(part) == 1:
+			leftOut++
+			err = tryErr
+		default:
+			add(part[:len(part)/2])
+			add(part[len(part)/2:])
+		}
+	}
+	add(rules)
+	if maps.EqualFunc(s.scopes[autoTuneScope], next, func(a, b *apiv1.Rule) bool { return proto.Equal(a, b) }) {
+		return false, leftOut, err
+	}
+	if replaceErr := s.replaceLocked(autoTuneScope, next, now); replaceErr != nil {
+		return false, len(rules), replaceErr
+	}
+	return true, leftOut, err
+}
+
 var errUnknownRule = errors.New("no such rule")
 
 // unexpired returns a copy of set without its expired rules.
@@ -108,11 +151,13 @@ func (s *ruleStore) list(scope string, now time.Time) []*apiv1.RuleSet {
 	return out
 }
 
-func (s *ruleStore) replaceLocked(scope string, rules map[string]*apiv1.Rule, now time.Time) error {
+// unionLocked parses rules, as the new set of scope, and those of all other
+// scopes except without, and returns their encoded size.
+func (s *ruleStore) unionLocked(scope, without string, rules map[string]*apiv1.Rule, now time.Time) (map[string]*scrubrules.Rule, int, error) {
 	parsed := map[string]*scrubrules.Rule{}
 	size := 0
 	for sc, set := range s.scopes {
-		if sc == scope {
+		if sc == scope || (without != "" && sc == without) {
 			continue
 		}
 		for id, r := range set {
@@ -125,18 +170,48 @@ func (s *ruleStore) replaceLocked(scope string, rules map[string]*apiv1.Rule, no
 	for id, r := range rules {
 		p, err := scrubrules.Parse(r, now)
 		if err != nil {
-			return err
+			return nil, 0, err
 		}
 		parsed[id] = p
 		size += proto.Size(r)
 	}
+	return parsed, size, nil
+}
+
+func checkFit(parsed map[string]*scrubrules.Rule, size int) error {
 	if err := scrubrules.CheckCapacity(parsed); err != nil {
 		return fmt.Errorf("rule set does not fit alongside the other scopes: %w", err)
 	}
 	if size > maxRuleSetBytes {
 		return fmt.Errorf("rule set does not fit alongside the other scopes: %d bytes encoded, at most %d", size, maxRuleSetBytes)
 	}
+	return nil
+}
 
+func (s *ruleStore) replaceLocked(scope string, rules map[string]*apiv1.Rule, now time.Time) error {
+	parsed, size, err := s.unionLocked(scope, "", rules, now)
+	if err != nil {
+		return err
+	}
+	evicted := false
+	if err := checkFit(parsed, size); err != nil {
+		// The analyzer's own rules must not keep anyone else's out.
+		if _, ok := s.scopes[autoTuneScope]; !ok || scope == autoTuneScope {
+			return err
+		}
+		if parsed, size, err = s.unionLocked(scope, autoTuneScope, rules, now); err != nil {
+			return err
+		}
+		if err := checkFit(parsed, size); err != nil {
+			return err
+		}
+		evicted = true
+	}
+
+	if evicted {
+		delete(s.scopes, autoTuneScope)
+		metrics.RulesDesired.DeleteLabelValues(autoTuneScope)
+	}
 	if len(rules) == 0 {
 		delete(s.scopes, scope)
 		metrics.RulesDesired.DeleteLabelValues(scope)
@@ -150,7 +225,9 @@ func (s *ruleStore) replaceLocked(scope string, rules map[string]*apiv1.Rule, no
 // desired returns the rules every scrub collector should hold now. Expired
 // rules are dropped from the store, since a collector rejects a delta that
 // contains one. When the analyzer is not enforcing (-dry-run or the kill
-// switch), only PASS and COUNT rules are sent: they never restrict traffic.
+// switch), only PASS and COUNT rules are sent, which never restrict traffic, and
+// TUNE rules: they change what is recorded, and collectors that are told to relax
+// only do not let them turn on SYN cookies.
 func (s *ruleStore) desired(now time.Time, enforcing bool) map[string]*apiv1.Rule {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -167,7 +244,8 @@ func (s *ruleStore) desired(now time.Time, enforcing bool) map[string]*apiv1.Rul
 				continue
 			}
 			switch r.GetAction() {
-			case apiv1.RuleAction_RULE_ACTION_PASS, apiv1.RuleAction_RULE_ACTION_COUNT_UNESTABLISHED:
+			case apiv1.RuleAction_RULE_ACTION_PASS, apiv1.RuleAction_RULE_ACTION_COUNT_UNESTABLISHED,
+				apiv1.RuleAction_RULE_ACTION_TUNE:
 				out[id] = r
 			default:
 				if enforcing {
@@ -184,6 +262,8 @@ func (s *ruleStore) desired(now time.Time, enforcing bool) map[string]*apiv1.Rul
 	}
 	return out
 }
+
+func isTune(r *apiv1.Rule) bool { return r.GetAction() == apiv1.RuleAction_RULE_ACTION_TUNE }
 
 // PushRules replaces one scope's rules and sends the resulting changes to
 // every scrub collector.
@@ -297,10 +377,16 @@ func wireRules(scope string, rules []*apiv1.Rule, now time.Time) (map[string]*ap
 	if scope == "" || strings.Contains(scope, ruleScopeSep) {
 		return nil, status.Errorf(codes.InvalidArgument, "scope must be non-empty and must not contain %q", ruleScopeSep)
 	}
+	if scope == autoTuneScope {
+		return nil, status.Errorf(codes.InvalidArgument, "scope %q holds the rules of -auto-tune", scope)
+	}
 	wire := make(map[string]*apiv1.Rule, len(rules))
 	for _, r := range rules {
 		if err := checkRule(r, now); err != nil {
 			return nil, status.Error(codes.InvalidArgument, err.Error())
+		}
+		if r.GetAction() == apiv1.RuleAction_RULE_ACTION_TUNE && r.GetPriority() == math.MaxUint32 {
+			return nil, status.Errorf(codes.InvalidArgument, "rule %q: priority %d of TUNE rules is reserved for -auto-tune", r.GetId(), uint32(math.MaxUint32))
 		}
 		w := proto.Clone(r).(*apiv1.Rule)
 		w.Id = scope + ruleScopeSep + r.GetId()
@@ -450,6 +536,9 @@ func (a *Analyzer) runRuleSyncs(cs *collectorStream) {
 			cmd.Rules.Upsert, cmd.Settings = nil, nil
 			connections = false
 		}
+		if !cs.tunes.Load() {
+			cmd.Rules.Upsert = slices.DeleteFunc(cmd.Rules.Upsert, isTune)
+		}
 		err := a.sendLocked(cs, cmd)
 		if err == nil {
 			metrics.RuleDeltasSent.Inc()
@@ -506,7 +595,9 @@ func (a *Analyzer) runRuleResync() {
 // handleRoleSignal records a collector's announced role. It is never scored:
 // it says what the collector is, not what it saw.
 func (a *Analyzer) handleRoleSignal(collectorID string, cs *collectorStream, sig *apiv1.Signal) {
+	cs.node = cutText(sig.GetMetadata()["node"])
 	role := sig.GetMetadata()["role"]
+	cs.tunes.Store(sig.GetMetadata()[scrubrules.FeatureTune] == "true")
 	cs.connections.Store(sig.GetMetadata()["connections"] == "true")
 	prev := cs.setRole(role)
 	logrus.WithFields(logrus.Fields{

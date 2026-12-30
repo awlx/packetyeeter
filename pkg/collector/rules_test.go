@@ -27,6 +27,7 @@ type fakeRuleMaps struct {
 	puts    []uint16
 	resets  []uint16
 	tries   [2]map[netip.Prefix][]uint16
+	tunes   [2]map[netip.Prefix]ebpf.RuleTuning
 	swaps   [2][]map[netip.Prefix][]uint16
 	putErr  error
 	swapErr [2]error
@@ -53,7 +54,7 @@ func (f *fakeRuleMaps) ResetRuleBucket(slot uint16) error {
 	return nil
 }
 
-func (f *fakeRuleMaps) SwapRules(v6 bool, entries map[netip.Prefix][]uint16) error {
+func (f *fakeRuleMaps) SwapRules(v6 bool, in map[netip.Prefix]ebpf.RuleEntry) error {
 	fam := 0
 	if v6 {
 		fam = 1
@@ -68,7 +69,11 @@ func (f *fakeRuleMaps) SwapRules(v6 bool, entries map[netip.Prefix][]uint16) err
 		f.swapErr[fam] = nil
 		return err
 	}
-	f.tries[fam] = entries
+	entries, tunes := map[netip.Prefix][]uint16{}, map[netip.Prefix]ebpf.RuleTuning{}
+	for p, e := range in {
+		entries[p], tunes[p] = e.Slots, e.Tune
+	}
+	f.tries[fam], f.tunes[fam] = entries, tunes
 	f.swaps[fam] = append(f.swaps[fam], entries)
 	return nil
 }

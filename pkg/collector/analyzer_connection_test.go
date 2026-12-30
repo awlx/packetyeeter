@@ -143,12 +143,12 @@ func TestApplyRulesMarksSynced(t *testing.T) {
 	dup := &apiv1.RuleSetDelta{Replace: true, Upsert: []*apiv1.Rule{
 		testRule("a", "192.0.2.0/24", 1), testRule("a", "198.51.100.0/24", 2),
 	}}
-	c.applyRules(dup)
+	c.applyRules(dup, false)
 	if up, _ := c.analyzerReady.status(); up {
 		t.Fatal("rejected rule set marked the stream synced")
 	}
 
-	c.applyRules(&apiv1.RuleSetDelta{Replace: true})
+	c.applyRules(&apiv1.RuleSetDelta{Replace: true}, false)
 	if up, _ := c.analyzerReady.status(); !up {
 		t.Fatal("empty replacement rule set did not mark the stream synced")
 	}

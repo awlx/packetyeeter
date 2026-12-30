@@ -15,7 +15,13 @@ import (
 
 	apiv1 "PacketYeeter/api/proto/v1"
 	"PacketYeeter/pkg/collector/ebpf"
+
+	"google.golang.org/protobuf/proto"
 )
+
+// FeatureTune is the metadata key of the role signal with which a collector
+// says that it understands TUNE rules.
+const FeatureTune = "tune_rules"
 
 // NeedsConnections reports whether only collectors that track connections can
 // apply the rule.
@@ -33,8 +39,13 @@ type Rule struct {
 	Priority uint32
 	Dst      netip.Prefix
 	Expires  time.Time
-	Body     ebpf.ScrubRule
+	Body     ebpf.ScrubRule  // unset for a TUNE rule
+	Tune     ebpf.RuleTuning // TUNE rules only
 }
+
+// IsTune reports whether r only sets options for its destination. Such rules
+// are not among those a packet is matched against.
+func (r *Rule) IsTune() bool { return r.Body.Action == 0 }
 
 // CheckCapacity reports whether rules fit the XDP matcher's limits.
 func CheckCapacity(rules map[string]*Rule) error {
@@ -80,8 +91,18 @@ func Flatten(rules []*Rule) (map[netip.Prefix][]*Rule, error) {
 		slices.SortFunc(covering, func(a, b *Rule) int {
 			return cmp.Or(cmp.Compare(a.Priority, b.Priority), cmp.Compare(a.ID, b.ID))
 		})
-		if len(covering) > ebpf.RulesPerDst {
-			return nil, fmt.Errorf("destination %s would be covered by %d rules, at most %d", p, len(covering), ebpf.RulesPerDst)
+		matched := 0
+		for _, r := range covering {
+			if !r.IsTune() {
+				matched++
+			}
+		}
+		if matched > ebpf.RulesPerDst {
+			return nil, fmt.Errorf("destination %s would be covered by %d rules, at most %d", p, matched, ebpf.RulesPerDst)
+		}
+		// Not a kernel limit, but it bounds the work here.
+		if n := len(covering) - matched; n > ebpf.RulesPerDst {
+			return nil, fmt.Errorf("destination %s would be covered by %d TUNE rules, at most %d", p, n, ebpf.RulesPerDst)
 		}
 		out[p] = covering
 	}
@@ -110,6 +131,16 @@ func Parse(pr *apiv1.Rule, now time.Time) (*Rule, error) {
 	r.Expires = pr.GetExpiresAt().AsTime()
 	if !now.Before(r.Expires) {
 		return fail("already expired at %s", r.Expires.Format(time.RFC3339))
+	}
+
+	if pr.GetAction() == apiv1.RuleAction_RULE_ACTION_TUNE {
+		if r.Tune, err = parseTuning(pr); err != nil {
+			return fail("%v", err)
+		}
+		return r, nil
+	}
+	if pr.GetTuning() != nil {
+		return fail("tuning is only valid with RULE_ACTION_TUNE")
 	}
 
 	b := &r.Body
@@ -211,6 +242,62 @@ func Parse(pr *apiv1.Rule, now time.Time) (*Rule, error) {
 	}
 	encodeSources(b, srcs, v4)
 	return r, nil
+}
+
+func parseTuning(pr *apiv1.Rule) (ebpf.RuleTuning, error) {
+	out := ebpf.RuleTuning{OnlyReduce: pr.GetTuning().GetOnlyReduce()}
+	// A condition that is ignored would change more traffic than asked for.
+	rest := proto.Clone(pr).(*apiv1.Rule)
+	rest.Id, rest.DstPrefix, rest.Action, rest.ExpiresAt, rest.Priority, rest.Tuning = "", "", 0, nil, 0, nil
+	if proto.Size(rest) != 0 {
+		return out, errors.New("RULE_ACTION_TUNE takes no conditions or rate besides dst_prefix")
+	}
+	t := pr.GetTuning()
+	if t == nil || t.HandshakeMinSyns == nil && t.FingerprintSample == nil && t.FingerprintDropSample == nil &&
+		t.SynCookieMode == nil && len(t.ProtoReflect().GetUnknown()) == 0 {
+		return out, errors.New("RULE_ACTION_TUNE needs at least one option in tuning")
+	}
+	if len(t.ProtoReflect().GetUnknown()) > 0 {
+		return out, errors.New("tuning has an option this version does not know")
+	}
+	if t.HandshakeMinSyns != nil {
+		if err := ebpf.ValidateHandshakeMinSYNs(t.GetHandshakeMinSyns()); err != nil {
+			return out, fmt.Errorf("handshake_min_syns: %w", err)
+		}
+		out.HandshakeMinSYNs = proto.Uint32(t.GetHandshakeMinSyns())
+	}
+	for _, f := range []struct {
+		name string
+		in   *uint32
+		out  *uint32
+	}{
+		{"fingerprint_sample", t.FingerprintSample, &out.FingerprintSample},
+		{"fingerprint_drop_sample", t.FingerprintDropSample, &out.FingerprintDropSample},
+	} {
+		if f.in == nil {
+			continue
+		}
+		if *f.in == 0 {
+			return out, fmt.Errorf("%s must be above 0; 1 counts every packet", f.name)
+		}
+		if err := ebpf.ValidateSample(*f.in); err != nil {
+			return out, fmt.Errorf("%s: %w", f.name, err)
+		}
+		*f.out = *f.in
+	}
+	if t.SynCookieMode != nil {
+		switch t.GetSynCookieMode() {
+		case apiv1.SynCookieMode_SYN_COOKIE_MODE_OFF:
+			out.SynCookies = ebpf.SynCookiesOff
+		case apiv1.SynCookieMode_SYN_COOKIE_MODE_AUTO:
+			out.SynCookies = ebpf.SynCookiesAuto
+		case apiv1.SynCookieMode_SYN_COOKIE_MODE_ON:
+			out.SynCookies = ebpf.SynCookiesOn
+		default:
+			return out, fmt.Errorf("syn_cookie_mode %v is not valid", t.GetSynCookieMode())
+		}
+	}
+	return out, nil
 }
 
 // encodeSources sorts IPv4 sources and records their span and whether they

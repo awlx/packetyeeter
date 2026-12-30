@@ -62,6 +62,9 @@ func (p *ruleStatePersister) save(store *ruleStore) error {
 
 	doc := persistedRules{Version: 1, Saved: time.Now().UTC(), Scopes: map[string]map[string]json.RawMessage{}}
 	for scope, set := range store.snapshot() {
+		if scope == autoTuneScope {
+			continue // decided again after a restart
+		}
 		enc := make(map[string]json.RawMessage, len(set))
 		for id, r := range set {
 			b, err := protojson.Marshal(r)
@@ -175,7 +178,7 @@ func (p *ruleStatePersister) load(store *ruleStore, now time.Time) (restored int
 	sort.Strings(scopes)
 	for _, scope := range scopes {
 		log := logrus.WithField("scope", scope)
-		if scope == "" || strings.Contains(scope, ruleScopeSep) {
+		if scope == "" || scope == autoTuneScope || strings.Contains(scope, ruleScopeSep) {
 			log.Error("Skipping persisted rules with an invalid scope")
 			continue
 		}
