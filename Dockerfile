@@ -16,9 +16,10 @@ RUN go mod download
 
 COPY . .
 
+# bpf-stack-test: this image's clang may need more stack than the one CI tests with.
 RUN rm -f pkg/collector/ebpf/c/protector.bpf.o \
     && make install-buf \
-    && make proto bpf analyzer collector
+    && make proto bpf bpf-stack-test analyzer collector
 
 # analyzer: userspace-only "brain" image, no eBPF/root capabilities needed.
 FROM debian:trixie-slim AS analyzer
