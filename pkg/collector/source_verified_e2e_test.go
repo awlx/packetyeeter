@@ -179,6 +179,18 @@ func TestScrubSourceVerified(t *testing.T) {
 				t.Fatal(err)
 			}
 			wantReport(t, poll(), apiv1.SignalType_SIGNAL_UDP_FLOOD, f.client, false)
+
+			// Unless a TUNE rule challenges for some destination.
+			e := newRuleEngine(m)
+			challenge := func(mode apiv1.SynCookieMode) *apiv1.Rule {
+				return testRule("t", hostPrefix(f.dst.AsSlice()), 0, tuneRule(&apiv1.RuleTuning{SynCookieMode: mode.Enum()}))
+			}
+			applyRules(t, e, challenge(apiv1.SynCookieMode_SYN_COOKIE_MODE_ON))
+			got = poll()
+			wantReport(t, got, apiv1.SignalType_SIGNAL_UDP_FLOOD, f.client, true)
+			wantReport(t, got, apiv1.SignalType_SIGNAL_UDP_FLOOD, f.attacker, false)
+			applyRules(t, e, challenge(apiv1.SynCookieMode_SYN_COOKIE_MODE_OFF))
+			wantReport(t, poll(), apiv1.SignalType_SIGNAL_UDP_FLOOD, f.client, false)
 		})
 	}
 }

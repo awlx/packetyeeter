@@ -19,6 +19,9 @@ const (
 	// the threshold.
 	SynCookiesAuto SynCookieMode = "auto"
 	SynCookiesOn   SynCookieMode = "on"
+	// SynCookiesNode is for RuleTuning only: the node's own mode, whatever rules
+	// of a later priority say.
+	SynCookiesNode SynCookieMode = "node"
 )
 
 func ParseSynCookieMode(s string) (SynCookieMode, error) {
@@ -130,6 +133,10 @@ func (m *Maps) SetSynCookies(cfg SynCookieConfig) error {
 	if m.ConfigMap == nil {
 		return errors.New("config_map not loaded")
 	}
+	return m.putSynCookies(cfg, configKeySCSynPPS, configKeySCTTL, configKeySCStyle, configKeySCMaxPPS, configKeySCMode)
+}
+
+func (m *Maps) putSynCookies(cfg SynCookieConfig, keys ...uint32) error {
 	cpus, err := ebpf.PossibleCPU()
 	if err != nil {
 		return fmt.Errorf("count CPUs: %w", err)
@@ -138,7 +145,7 @@ func (m *Maps) SetSynCookies(cfg SynCookieConfig) error {
 	if err != nil {
 		return err
 	}
-	for _, key := range []uint32{configKeySCSynPPS, configKeySCTTL, configKeySCStyle, configKeySCMaxPPS, configKeySCMode} {
+	for _, key := range keys {
 		if err := m.ConfigMap.Put(key, values[key]); err != nil {
 			return fmt.Errorf("write config_map[%d]: %w", key, err)
 		}
@@ -146,13 +153,18 @@ func (m *Maps) SetSynCookies(cfg SynCookieConfig) error {
 	return nil
 }
 
-// DisableSynCookies stops challenges at runtime. SetSynCookies starts them
-// again if the program was loaded with SYN cookies enabled.
-func (m *Maps) DisableSynCookies() error {
+// DisableSynCookies stops challenges at runtime, except for destinations where
+// a TUNE rule asks for them, to which the rest of cfg applies. SetSynCookies
+// starts them again if the program was loaded with SYN cookies enabled.
+func (m *Maps) DisableSynCookies(cfg SynCookieConfig) error {
 	if m.ConfigMap == nil {
 		return errors.New("config_map not loaded")
 	}
-	return m.ConfigMap.Put(configKeySCMode, uint32(0))
+	if err := m.ConfigMap.Put(configKeySCMode, uint32(0)); err != nil {
+		return err
+	}
+	cfg.Mode = SynCookiesOn // only for its checks; the mode is not written
+	return m.putSynCookies(cfg, configKeySCSynPPS, configKeySCTTL, configKeySCStyle, configKeySCMaxPPS)
 }
 
 // SynCookieStats is syncookie_stats summed over CPUs, [family][event].
@@ -192,17 +204,20 @@ func (m *Maps) ReadSynCookieStats() (SynCookieStats, error) {
 // the traffic that began at sinceNS (CLOCK_MONOTONIC) was seen. A 4-byte ip is
 // looked up among the IPv4 sources and a 16-byte one among the IPv6 sources,
 // IPv4-mapped or not: the kernel keeps them apart. It uses the mode and TTL
-// xdp_scrub runs with, so it is false while challenges are off.
+// xdp_scrub runs with, so it is false while challenges are off and no TUNE rule
+// for the address family turns them on for a destination.
 func (m *Maps) SourceVerified(ip net.IP, sinceNS uint64) (bool, error) {
 	if m.SynCookieVerifiedV4 == nil || m.SynCookieVerifiedV6 == nil || m.ConfigMap == nil {
 		return false, nil
 	}
 	var verifiedNS uint64
 	var err error
+	fam := 0
 	switch len(ip) {
 	case net.IPv4len:
 		err = m.SynCookieVerifiedV4.Lookup([4]byte(ip), &verifiedNS)
 	case net.IPv6len:
+		fam = 1
 		err = m.SynCookieVerifiedV6.Lookup([16]byte(ip), &verifiedNS)
 	default:
 		return false, fmt.Errorf("invalid IP address of %d bytes", len(ip))
@@ -220,7 +235,8 @@ func (m *Maps) SourceVerified(ip net.IP, sinceNS uint64) (bool, error) {
 	if err := m.ConfigMap.Lookup(configKeySCTTL, &ttl); err != nil {
 		return false, fmt.Errorf("read SYN cookie TTL: %w", err)
 	}
-	return mode != 0 && verificationCovers(verifiedNS, sinceNS, ttl), nil
+	challenging := mode != 0 || m.rulesChallenge[fam].Load()
+	return challenging && verificationCovers(verifiedNS, sinceNS, ttl), nil
 }
 
 // verificationCovers reports whether a verification at verifiedNS, valid for

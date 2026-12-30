@@ -66,6 +66,11 @@ GEOIP_ASN_PATH=/var/lib/GeoIP/GeoLite2-ASN.mmdb
 # nodes are sent the rules and settings.
 # EXTRA_ARGS=... -enable-rule-api -control-client-names controller.example.net -scrub-client-names scrub-1.example.net,scrub-2.example.net
 #
+# Adjust the scrub collectors by itself while an address is flooded. Off by
+# default; "log" only logs what it would do, "record" and "full" act and need
+# -scrub-client-names. See docs/operations.md, "Automatic TUNE rules".
+# EXTRA_ARGS=... -auto-tune log -auto-tune-syn-pps 100000 -auto-tune-drop-pps 100000
+#
 # Keep rules and filter settings across analyzer restarts (otherwise a restart
 # clears them on the scrub collectors until a client sends them again). The unit can
 # write /var/lib/packetyeeter.

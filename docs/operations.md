@@ -647,6 +647,10 @@ the signal); all others are *unproven*.
 | `auto` | only sources that answered while a destination they contacted was being challenged |
 | `on` | sources that opened a TCP connection through the node |
 
+A [`TUNE` rule](#options-per-destination) that turns challenges on for one
+destination counts too: while it is installed, sources that answered there are
+proven, also on a node whose `syn_cookie_mode` setting is `OFF`.
+
 Each poll reports up to 1000 proven and 1000 unproven sources per kind of
 evidence and address family, so made-up sources cannot crowd out proven ones.
 
@@ -926,8 +930,9 @@ and the analyzer starts without rules. Failures are logged and counted in
 rule API itself: keep the directory writable by the analyzer only.
 
 While the analyzer is not enforcing (`-dry-run`, or the runtime kill switch),
-only `PASS` and `COUNT_UNESTABLISHED` rules are sent, and pulling the kill switch withdraws the `DROP`
-and `RATE_LIMIT` rules collectors already hold.
+only `PASS`, `COUNT_UNESTABLISHED` and `TUNE` rules are sent, and pulling the
+kill switch withdraws the other rules collectors already hold. A `TUNE` rule
+then cannot make a collector challenge more SYNs than it does by itself.
 
 The gRPC listener is unauthenticated unless mTLS (`-tls-client-ca`) is
 configured. With `-insecure-rule-api`, anyone who can then reach `-listen-addr`
@@ -951,6 +956,9 @@ value`), fragment state and up to 8 source prefixes, and then:
 - `DROP_UNESTABLISHED` and `COUNT_UNESTABLISHED` drop, or only count, TCP
   packets of no known connection (see
   [connection tracking](#connection-tracking)).
+
+A fourth action, `TUNE`, decides nothing about a packet; see
+[Options per destination](#options-per-destination).
 
 Rules run before the per-source checks; the first matching rule by `priority`
 (lower first, ties by `id`) decides, whatever the prefix lengths. `-dry-run`
@@ -999,12 +1007,136 @@ Frames of the Ethernet minimum size may be padded, so there the declared length
 counts.
 
 Limits: 4096 rules per address family, 8 port ranges per direction, 8 source
-prefixes, and 32 rules covering any one destination. A delta that breaks a
+prefixes, and 32 rules covering any one destination, plus 32 `TUNE` rules. A delta that breaks a
 limit, or contains any invalid rule, is rejected whole and logged; the
 previous rules stay active. The analyzer also refuses an IPv4-mapped
 `dst_prefix` (`::ffff:192.0.2.0/120`), which would match nothing. `expires_at` is required; expired rules are removed
 within a second. Rules live in memory only: after a collector restart they are
 back once the analyzer resends them.
+
+### Options per destination
+
+A `TUNE` rule changes options of the scrub collectors for the traffic to one
+`dst_prefix`, for example only while that prefix is attacked. The collector's
+flags stay the defaults for everything else, and apply again once the rule is
+removed or reaches its `expires_at`, which is required as for every rule.
+
+| `tuning` field | Overrides | Use against |
+|---|---|---|
+| `handshake_min_syns` | `-scrub-handshake-min-syns` | SYN floods from random sources |
+| `fingerprint_drop_sample` | `-fingerprint-drop-sample` | floods that a rule drops |
+| `fingerprint_sample` | `-fingerprint-sample` | floods that are forwarded |
+| `syn_cookie_mode` | `-scrub-syn-cookies`, or the `syn_cookie_mode` setting | spoofed SYN floods |
+
+The first three are explained under [Sampling](#sampling), including what
+they cost: the analyzer sees less of the attack on that prefix, and blocks slow
+attackers later or not at all. `handshake_min_syns: 0` and a sample of `1`
+record everything, also where the flags do not. Set both samples to `1` if the
+collector runs with `-fingerprint-drop-sample`.
+
+For a SYN flood on one address, with a `DROP` rule for its SYNs without TCP
+options, which common clients do not send:
+
+```json
+{
+  "scope": "attack-4711",
+  "rules": [
+    {
+      "id": "lighter-recording",
+      "dstPrefix": "192.0.2.10/32",
+      "action": "RULE_ACTION_TUNE",
+      "tuning": {
+        "handshakeMinSyns": 24,
+        "fingerprintDropSample": 16,
+        "synCookieMode": "SYN_COOKIE_MODE_ON"
+      },
+      "expiresAt": "2026-12-28T18:00:00Z"
+    },
+    {
+      "id": "small-syns",
+      "dstPrefix": "192.0.2.10/32",
+      "protocols": [6],
+      "pktLen": {"from": 40, "to": 40},
+      "tcpFlagsMask": 18,
+      "tcpFlagsValue": 2,
+      "action": "RULE_ACTION_DROP",
+      "expiresAt": "2026-12-28T18:00:00Z"
+    }
+  ]
+}
+```
+
+Push it with `yeetctl rules push`, and end it early with
+`yeetctl rules remove -scope attack-4711 lighter-recording`.
+
+- A `TUNE` rule takes `dst_prefix`, `priority` and `expires_at`, and no other
+  condition. At least one field of `tuning` must be set.
+- If several cover a destination, each option comes from the first rule by
+  `priority` (then `id`) that sets it, whatever the prefix lengths.
+- On a node that runs with `-scrub-handshake-min-syns`, a few open handshakes
+  per source count as incomplete when a rule with `handshake_min_syns: 0` ends.
+  Avoid small values other than 0 there during a flood: all destinations share
+  the table that remembers busy sources.
+- `syn_cookie_mode` changes only which destinations are challenged. Sources that
+  answer there can then be
+  [blocked](#blocks-need-proof-of-the-source-address), for all destinations. Style,
+  threshold, cap and lifetime stay those of the node. A collector started with
+  `-scrub-syn-cookies off` cannot challenge, and `AUTO` needs a threshold
+  (`syn_cookie_syn_pps`) above 0. Otherwise the collector applies the rest of the
+  rule and reports the problem in `yeetctl settings get`. Start it with `auto` and
+  set the `syn_cookie_mode` setting to `OFF` to challenge only where rules ask.
+- Collectors older than this release would reject the whole rule set, so the
+  analyzer does not send them `TUNE` rules. `yeetctl settings get` marks them.
+  An older analyzer refuses `TUNE` rules.
+- A controller, an operator with `yeetctl`, or the analyzer itself can push
+  `TUNE` rules. The analyzer does so only with `-auto-tune`, below.
+
+#### Automatic `TUNE` rules
+
+With `-auto-tune` the analyzer watches how much traffic the scrub collectors see
+for each destination, and handles a flood without a controller. It is off by
+default.
+
+| `-auto-tune` | Effect while a destination is flooded |
+|---|---|
+| `off` | nothing |
+| `log` | logs the rule it would push |
+| `record` | pushes `handshake_min_syns: 24` for a SYN flood, `fingerprint_drop_sample: 16` for a flood that is mostly dropped already |
+| `full` | as `record`, and `syn_cookie_mode: ON` for a SYN flood |
+
+A SYN flood is `-auto-tune-syn-pps` SYNs per second to one address, a dropped
+flood `-auto-tune-drop-pps` dropped packets per second, both `100000` by default
+and summed over all scrub collectors. `0` ignores that kind. Start with `log` for
+a few days: a busy address that reaches a threshold in normal use needs a higher
+one. The analyzer checks every 10 seconds, on totals over the last
+`-fingerprint-interval` of the collectors.
+
+- Each rule covers one address and expires after 5 minutes. It is renewed while the
+  rate stays above half the threshold.
+- `record` and `full` require `-scrub-client-names`: other clients could otherwise
+  report a flood that does not exist, to have less recorded for an address. They
+  do not need `-enable-rule-api`; without it, the analyzer's log shows what a
+  collector could not apply.
+- Rules pushed by you or a controller win for every option they set (the last
+  `priority`, 4294967295, is reserved and refused in `TUNE` rules), and always get
+  their room: automatic rules that do not fit next to them are left out until there
+  is room again. The scope `analyzer-auto` is reserved and shows in
+  `yeetctl rules list`.
+- With `-dry-run` or the kill switch, the analyzer only logs, and withdraws the
+  automatic rules it had pushed.
+- They never make a node record more: where its own flags are higher, those apply
+  (`only_reduce` in the rule, which your rules can set too).
+- `full` makes the scrub nodes answer SYNs, with the limits described under
+  [SYN cookies](#syn-cookies) and only on nodes that did not start with
+  `-scrub-syn-cookies off`.
+- At most 64 addresses are tuned at once. A flood twice as large as the smallest of
+  them takes its place, and a log line says when others are left out. A flood spread
+  over a whole prefix, with little per address, is not detected; push a rule for
+  the prefix instead.
+- It needs collectors of this release with `-fingerprint-interval` above 0 and
+  different host names. While a
+  flood fills the fingerprint map, the totals are estimates.
+- `packetyeeter_auto_tune_destinations` shows how many destinations are tuned.
 
 ### Connection tracking
 
@@ -1268,25 +1400,51 @@ only when `-listen-addr` is reachable from trusted networks alone.
 ### Sampling
 
 Under a flood from random sources, most of the time `xdp_scrub` spends goes
-into recording packets it will never see a second one of. Two flags, both off
-by default (`1`), record only a sample and scale the reports up. Values are
-powers of two up to 1024. Neither changes what the node itself drops.
+into recording packets it will never see a second one of. These flags, all
+off by default, record only a part of them. All but `-scrub-handshake-sample`
+can also be set for one destination at runtime, see
+[Options per destination](#options-per-destination). None changes what the node itself
+drops, but all of them give the analyzer less to detect attackers with.
 
-- `-scrub-handshake-sample N` tracks one in N TCP handshakes, picked by a keyed
-  hash of addresses and ports, so a SYN and its ACK always agree. The reported
-  counts are multiplied by N once a source has at least 4 sampled handshakes
-  expiring in one `-poll-interval` (default `1s`); fewer are reported as they
-  are, so that one lost ACK does not read as N. Sources leaving fewer than
-  about 4N handshakes open per second are therefore under-reported. The
-  analyzer's default `-ddos-min-incomplete 400` (per 10 s) means 40 per second,
-  which N = 8 still sees; a higher N is cheaper but misses the slower sources
-  above that threshold.
-- `-fingerprint-sample N` counts one in N packets, picked at random. Buckets of
-  a few packets disappear or show up as N; totals and busy buckets stay close
-  (about 1% off at 10,000 sampled packets).
+- `-scrub-handshake-min-syns N` (up to 1000, default `0` = off) treats sources
+  that send at most N SYNs per second as quiet and tracks only one in 16 of
+  their handshakes. The reports for them are not scaled up. A source that
+  answered a SYN cookie and leaves that few handshakes open therefore loses
+  reputation up to 16 times slower and is blocked later or not at all, and
+  per-ASN totals and campaign detection see less of an attack from many such
+  sources. In return a SYN flood from random sources took 40 to 60% less program
+  time in tests. Start with 24 if you need that. Above N a source is tracked in
+  full for as long as it stays above; only the first N SYNs of a burst are
+  mostly missed. Sources count in the fixed table of the [rate
+  limiter](#scrub-mode), with 1M slots, so sources that share a slot are tracked
+  sooner, and a flood of more than about 20M SYNs per second is tracked almost
+  completely again. Keep N below a tenth of the analyzer's
+  `-ddos-min-incomplete` (400 per 10 s by default, so 40), or attackers just
+  above that threshold go unreported.
+- `-fingerprint-drop-sample N` (default `1` = off) counts one in N dropped
+  packets in the fingerprints, picked at random, and scales the counts up.
+  Forwarded packets are still all counted. When `-fingerprint-sample` is higher,
+  it applies to dropped packets too. Try 16 against floods that rules drop.
+- `-scrub-handshake-sample N` (default `1` = off) tracks one in N TCP
+  handshakes, picked by a keyed hash of addresses and ports, so a SYN and its
+  ACK always agree. The reported counts are multiplied by N once a source has at
+  least 4 sampled handshakes expiring in one `-poll-interval` (default `1s`);
+  fewer are reported as they are, so that one lost ACK does not read as N.
+  Sources leaving fewer than about 4N handshakes open per second are therefore
+  under-reported. The analyzer's default `-ddos-min-incomplete 400` (per 10 s)
+  means 40 per second, which N = 8 still sees; a higher N is cheaper but misses
+  the slower sources above that threshold. Combined with
+  `-scrub-handshake-min-syns`, that limit still means SYNs sent, not SYNs
+  sampled.
+- `-fingerprint-sample N` (default `1` = off) counts one in N packets, picked at
+  random.
 
-Start with `-dry-run` and 8, and compare the incomplete-handshake signals and
-fingerprints with an unsampled node before raising it.
+Sampling rates are powers of two up to 1024. In sampled fingerprints, buckets of
+a few packets disappear or show up as N; totals and busy buckets stay close
+(about 1% off at 10,000 sampled packets).
+
+Start with `-dry-run` and the values above, and compare the incomplete-handshake
+signals and fingerprints with an unsampled node before raising them.
 
 ### Route cache
 
@@ -1333,12 +1491,15 @@ second map, reads and clears the first, and sends the busiest
 destinations to the analyzer as `SIGNAL_SCRUB_FINGERPRINT`, one signal per
 bucket with packets, bytes and the interval length. Fingerprints only enter a
 free slot of the signal queue, never displacing detection signals, and are
-skipped while the analyzer is disconnected. `-fingerprint-interval 0` turns
+skipped while the analyzer is disconnected. Before them it sends the packets,
+drops and SYNs of each of those destinations in total
+(`SIGNAL_SCRUB_DESTINATION`), which [`-auto-tune`](#automatic-tune-rules) uses.
+`-fingerprint-interval 0` turns
 fingerprinting off, including the per-packet work in XDP. Both flags only
 apply in scrub mode.
 
 Cost: one hash lookup per packet (an insert for a new bucket), less with
-`-fingerprint-sample`. The two maps
+[sampling](#sampling). The two maps
 hold 65,536 buckets each and preallocate their per-CPU counters, about 2 MiB
 per CPU in total (nothing with `-fingerprint-interval 0`).
 
@@ -1390,7 +1551,9 @@ verified sources.
   the server would reset anyway. Use `reset` only where `oos` challenges get
   lost.
 
-`-scrub-syn-cookies` selects which destinations are challenged:
+`-scrub-syn-cookies` selects which destinations are challenged. A `TUNE` rule can
+choose differently for one prefix, see
+[Options per destination](#options-per-destination).
 
 - `on`: all of them.
 - `auto`: a destination receiving more than `-scrub-syn-cookie-syn-pps`

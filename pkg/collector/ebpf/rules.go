@@ -1,6 +1,7 @@
 package ebpf
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"math"
@@ -45,6 +46,17 @@ const (
 	RuleFragNone = 2
 )
 
+// configKeyScrubRules is the config_map index of the word that says where the
+// live rules are (CONFIG_KEY_SCRUB_RULES in protector.bpf.c).
+const configKeyScrubRules uint32 = 14
+
+// Bits of that word by family (IPv4, IPv6); mirrors of SCRUB_RULES_*.
+var (
+	rulesNoHosts    = [2]uint32{1 << 0, 1 << 1}
+	rulesNoPrefixes = [2]uint32{1 << 2, 1 << 3}
+	rulesSet        = [2]uint32{1 << 4, 1 << 5} // which of the two sets is live
+)
+
 type RuleRange struct {
 	From, To uint16
 }
@@ -80,11 +92,109 @@ type ScrubRule struct {
 	SrcHi         uint32
 }
 
+// RuleEntry is what SwapRules installs for one destination prefix.
+type RuleEntry struct {
+	Slots []uint16 // in evaluation order
+	Tune  RuleTuning
+}
+
+// RuleTuning is what TUNE rules set for a destination. The zero value leaves
+// the collector's own options in force.
+type RuleTuning struct {
+	HandshakeMinSYNs      *uint32
+	FingerprintSample     uint32 // one in N; 0: not set
+	FingerprintDropSample uint32
+	SynCookies            SynCookieMode // "": not set
+	// OnlyReduce is about the values of this one rule. Reduce applies it before
+	// rules are merged, so Merge does not carry it over: it must not limit what
+	// other rules set.
+	OnlyReduce bool
+}
+
+// Reduce raises the values that t sets to those of the collector's flags, if t
+// asks for it, so that it never makes a collector record more.
+func (t RuleTuning) Reduce(handshakeMinSYNs, sample, dropSample uint32) RuleTuning {
+	if !t.OnlyReduce {
+		return t
+	}
+	if n := t.HandshakeMinSYNs; n != nil && *n < handshakeMinSYNs {
+		t.HandshakeMinSYNs = &handshakeMinSYNs
+	}
+	if t.FingerprintSample != 0 {
+		t.FingerprintSample = max(t.FingerprintSample, sample)
+	}
+	if t.FingerprintDropSample != 0 {
+		t.FingerprintDropSample = max(t.FingerprintDropSample, dropSample)
+	}
+	return t
+}
+
+// Merge fills what t leaves unset from o.
+func (t RuleTuning) Merge(o RuleTuning) RuleTuning {
+	if t.HandshakeMinSYNs == nil {
+		t.HandshakeMinSYNs = o.HandshakeMinSYNs
+	}
+	t.FingerprintSample = cmp.Or(t.FingerprintSample, o.FingerprintSample)
+	t.FingerprintDropSample = cmp.Or(t.FingerprintDropSample, o.FingerprintDropSample)
+	t.SynCookies = cmp.Or(t.SynCookies, o.SynCookies)
+	return t
+}
+
+// ruleTune mirrors struct rule_tune.
+type ruleTune struct {
+	HandshakeGate     uint16
+	FingerprintSample uint8
+	SynCookieMode     uint8
+}
+
+// tuneDefaults are the options the program was loaded with, which decide what
+// a partly set RuleTuning means.
+type tuneDefaults struct {
+	handshakeSample       uint32
+	fingerprintSample     uint32
+	fingerprintDropSample uint32
+}
+
+func (d tuneDefaults) encode(t RuleTuning) (ruleTune, error) {
+	var out ruleTune
+	if n := t.HandshakeMinSYNs; n != nil {
+		if err := ValidateHandshakeMinSYNs(*n); err != nil {
+			return ruleTune{}, fmt.Errorf("handshake_min_syns: %w", err)
+		}
+		limit, _ := handshakeGate(*n, d.handshakeSample, 0)
+		out.HandshakeGate = uint16(limit + 1)
+	}
+	if t.FingerprintSample != 0 || t.FingerprintDropSample != 0 {
+		forwarded := max(cmp.Or(t.FingerprintSample, d.fingerprintSample), 1)
+		// As with the flags, the higher rate applies to dropped packets.
+		dropped := max(cmp.Or(t.FingerprintDropSample, d.fingerprintDropSample), forwarded)
+		for _, n := range []uint32{forwarded, dropped} {
+			if err := ValidateSample(n); err != nil {
+				return ruleTune{}, fmt.Errorf("fingerprint sampling: %w", err)
+			}
+		}
+		out.FingerprintSample = uint8(bits.Len32(forwarded) | bits.Len32(dropped)<<4)
+	}
+	switch t.SynCookies {
+	case "", SynCookiesNode:
+	case SynCookiesOff:
+		out.SynCookieMode = 1
+	case SynCookiesAuto:
+		out.SynCookieMode = uint8(scModeAuto + 1)
+	case SynCookiesOn:
+		out.SynCookieMode = uint8(scModeOn + 1)
+	default:
+		return ruleTune{}, fmt.Errorf("invalid SYN cookie mode %q", t.SynCookies)
+	}
+	return out, nil
+}
+
 // ruleList mirrors struct rule_list.
 type ruleList struct {
-	Count   uint32
-	HasPass uint16
-	Conns   uint16 // 1: one of the rules is an UNESTABLISHED one
+	Count   uint16
+	HasPass uint8
+	Conns   uint8 // 1: one of the rules is an UNESTABLISHED one
+	Tune    ruleTune
 	Slots   [RulesPerDst]uint16
 	Summary [RulesPerDst]ruleSummary
 }
@@ -169,35 +279,55 @@ func (m *Maps) ResetRuleBucket(slot uint16) error {
 	return m.RuleBuckets.Put(uint32(slot), ruleBucket{})
 }
 
-// SwapRuleTrie builds a new destination trie and installs it with a single
-// outer-map update, so XDP sees either the old or the new rule set for the
-// family, never a mix. The slots' bodies must have been written with
-// PutRuleBody. Not safe for concurrent use with it.
-func (m *Maps) SwapRuleTrie(v6 bool, entries map[netip.Prefix][]uint16) error {
-	outer, spec := m.RulesV4, m.RulesTrieSpecV4
+// SwapRules replaces the rules of one family. It fills the set of tables XDP
+// is not using (single addresses in a hash table, wider prefixes in a trie) and
+// makes it the live one with a single write to config_map, so a packet sees
+// either the old or the new rules, never a mix. The slots' bodies must have
+// been written with PutRuleBody. Not safe for concurrent use with it.
+func (m *Maps) SwapRules(v6 bool, entries map[netip.Prefix]RuleEntry) error {
+	prefixes, prefixSpec := m.RulesV4, m.RulesTrieSpecV4
+	hosts, hostSpec := m.RuleHostsV4, m.RuleHostSpecV4
+	fam, bit := 0, emptyRulesV4
 	if v6 {
-		outer, spec = m.RulesV6, m.RulesTrieSpecV6
+		prefixes, prefixSpec = m.RulesV6, m.RulesTrieSpecV6
+		hosts, hostSpec = m.RuleHostsV6, m.RuleHostSpecV6
+		fam, bit = 1, emptyRulesV6
 	}
-	if outer == nil || spec == nil {
+	if prefixes == nil || prefixSpec == nil || hosts == nil || hostSpec == nil || m.ConfigMap == nil {
 		return errors.New("rules maps not loaded")
 	}
-	trie, err := ebpf.NewMap(spec)
+	trie, err := ebpf.NewMap(prefixSpec)
 	if err != nil {
 		return fmt.Errorf("create rule trie: %w", err)
 	}
 	defer trie.Close()
-
-	fam, bit := 0, emptyRulesV4
-	if v6 {
-		fam, bit = 1, emptyRulesV6
+	nHosts := 0
+	for prefix := range entries {
+		if prefix.IsSingleIP() {
+			nHosts++
+		}
 	}
+	// Sized to fit, so that a few rules touch little memory.
+	hostSpec = hostSpec.Copy()
+	hostSpec.MaxEntries = uint32(max(nHosts, 1))
+	table, err := ebpf.NewMap(hostSpec)
+	if err != nil {
+		return fmt.Errorf("create rule host table: %w", err)
+	}
+	defer table.Close()
 
-	for prefix, slots := range entries {
+	challenge := false
+	for prefix, entry := range entries {
+		slots := entry.Slots
 		if len(slots) > RulesPerDst {
 			return fmt.Errorf("%s: %d rules, at most %d", prefix, len(slots), RulesPerDst)
 		}
 		var list ruleList
-		list.Count = uint32(len(slots))
+		list.Count = uint16(len(slots))
+		if list.Tune, err = m.tuneDefaults.encode(entry.Tune); err != nil {
+			return fmt.Errorf("%s: %w", prefix, err)
+		}
+		challenge = challenge || list.Tune.SynCookieMode > 1
 		copy(list.Slots[:], slots)
 		for i, slot := range slots {
 			list.Summary[i] = m.ruleSummaries[slot]
@@ -208,17 +338,44 @@ func (m *Maps) SwapRuleTrie(v6 bool, entries map[netip.Prefix][]uint16) error {
 				list.Conns = 1
 			}
 		}
-		if err := trie.Put(lpmKey(prefix), list); err != nil {
-			return fmt.Errorf("add %s to rule trie: %w", prefix, err)
+		if prefix.IsSingleIP() {
+			err = table.Put(prefix.Addr().AsSlice(), list)
+		} else {
+			err = trie.Put(lpmKey(prefix), list)
+		}
+		if err != nil {
+			return fmt.Errorf("add %s to rule tables: %w", prefix, err)
 		}
 	}
-	// Whether the flag for an empty trie is set again is left to
-	// MarkEmptyTables: looking up an empty trie is only slower.
+	// Whether the flag for no rules at all is set again is left to
+	// MarkEmptyTables: looking up empty tables is only slower.
 	return m.insertInto(bit, func() error {
-		if err := outer.Put(uint32(0), trie); err != nil {
+		// The idle set went out of use with the previous swap. Creating the
+		// tables above took far longer than a packet that still read it.
+		flags := m.rulesWord ^ rulesSet[fam]
+		idle := uint32(0)
+		if flags&rulesSet[fam] != 0 {
+			idle = 1
+		}
+		if err := hosts.Put(idle, table); err != nil {
+			return fmt.Errorf("install rule host table: %w", err)
+		}
+		if err := prefixes.Put(idle, trie); err != nil {
 			return fmt.Errorf("install rule trie: %w", err)
 		}
+		flags &^= rulesNoHosts[fam] | rulesNoPrefixes[fam]
+		if nHosts == 0 {
+			flags |= rulesNoHosts[fam]
+		}
+		if nHosts == len(entries) {
+			flags |= rulesNoPrefixes[fam]
+		}
+		if err := m.ConfigMap.Put(configKeyScrubRules, flags); err != nil {
+			return fmt.Errorf("switch to the new rules: %w", err)
+		}
+		m.rulesWord = flags
 		m.rulesInstalled[fam] = len(entries) > 0
+		m.rulesChallenge[fam].Store(challenge)
 		return nil
 	})
 }

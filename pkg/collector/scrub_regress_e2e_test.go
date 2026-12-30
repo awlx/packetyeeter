@@ -67,8 +67,15 @@ func (e regressEnv) load(t *testing.T, cookies bool) *pyebpf.Loader {
 		Mode: pyebpf.ModeScrub, Interface: e.outside, InsideIface: e.inside,
 		Fingerprints: true, SynCookies: cookies,
 	}
+	// By name, because the base commit may not have the fields.
+	if os.Getenv("YEET_REGRESS_SAMPLING") != "" {
+		for name, v := range map[string]any{"HandshakeMinSYNs": uint32(24), "HandshakeMaxAge": 4 * time.Second, "FingerprintDropSample": uint32(16)} {
+			if f := reflect.ValueOf(&cfg).Elem().FieldByName(name); f.IsValid() {
+				f.Set(reflect.ValueOf(v))
+			}
+		}
+	}
 	if os.Getenv("YEET_REGRESS_ROUTE_CACHE") != "" {
-		// By name, because the base commit may not have the field.
 		f := reflect.ValueOf(&cfg).Elem().FieldByName("RouteCache")
 		if !f.IsValid() {
 			t.Fatal("this build has no route cache")
@@ -424,6 +431,12 @@ func speedCases() []speedCase {
 		{name: "rule-drop-flood", cpus: 1, srcMask: flood, pkt: udp, seed: func(t *testing.T, m *pyebpf.Maps) {
 			block("12.0.0.1")(t, m)
 			speedRules(t, m, func(uint32, *apiv1.Rule) {}, 1)
+		}},
+		{name: "4096-host-rules", cpus: 1, srcMask: pool, dstMask: 0xfff, pkt: udp, seed: func(t *testing.T, m *pyebpf.Maps) {
+			speedRules(t, m, func(i uint32, r *apiv1.Rule) {
+				r.DstPrefix = fmt.Sprintf("198.18.%d.%d/32", i>>8, i&255)
+				r.DstPorts = []*apiv1.PortRange{{From: 9, To: 9}}
+			}, 4096)
 		}},
 		{name: "blocked-32-rules", cpus: 1, pkt: udp, seed: func(t *testing.T, m *pyebpf.Maps) {
 			block("11.0.0.5")(t, m)

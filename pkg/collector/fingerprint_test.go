@@ -2,6 +2,7 @@ package collector
 
 import (
 	"errors"
+	"fmt"
 	"net"
 	"testing"
 	"time"
@@ -22,7 +23,10 @@ type fakeFPStore struct {
 	// drainFail makes the next drain return only the first entry and an
 	// error, keeping the rest in the map.
 	drainFail bool
+	missed    uint64
 }
+
+func (s *fakeFPStore) FingerprintOverflow() (uint64, error) { return s.missed, nil }
 
 func (s *fakeFPStore) SetFingerprintGeneration(gen uint32) error {
 	if s.setErr != nil {
@@ -225,6 +229,147 @@ func TestFingerprintSignal(t *testing.T) {
 	}
 	if s := fingerprintSignal("x", fp, 100*time.Millisecond, now, 0); s.Fingerprint.IntervalSeconds != 1 {
 		t.Errorf("sub-second interval reported as %d s, want 1", s.Fingerprint.IntervalSeconds)
+	}
+}
+
+func TestDestinationTotals(t *testing.T) {
+	fps := []ebpf.Fingerprint{fpFor("192.0.2.1", 1, 10), fpFor("192.0.2.1", 2, 20), fpFor("192.0.2.1", 3, 30), fpFor("2001:db8::1", 4, 100)}
+	fps[1].Key.Dropped = 1
+	fps[1].Syns = 20
+	fps[2].Syns = 25 // shares its bucket with other packets
+
+	got := destinationTotals(fps, 0, 1400*time.Millisecond, 10)
+	if len(got) != 2 || !net.IP(got[0].DstIp).Equal(net.ParseIP("2001:db8::1")) || got[0].Packets != 100 || got[0].SynPackets != 0 {
+		t.Fatalf("totals = %v, want the IPv6 destination first", got)
+	}
+	if d := got[1]; d.Packets != 60 || d.DroppedPackets != 20 || d.SynPackets != 45 || d.IntervalMs != 1400 || len(d.DstIp) != 4 {
+		t.Errorf("totals = %v", d)
+	}
+	if got := destinationTotals(fps, 0, time.Second, 1); len(got) != 1 {
+		t.Errorf("limit 1 kept %d destinations", len(got))
+	}
+}
+
+// Packets without a bucket go to the destinations that fill the map.
+func TestDestinationTotalsSplitsOverflow(t *testing.T) {
+	var fps []ebpf.Fingerprint
+	for i := range 995 {
+		fp := fpFor("192.0.2.1", uint16(i), 1)
+		fp.Syns = 1
+		fps = append(fps, fp)
+	}
+	for i := range 5 {
+		fps = append(fps, fpFor("192.0.2.2", uint16(i), uint64(1000+i)))
+	}
+	got := destinationTotals(fps, 100000, 10*time.Second, 10)
+	if len(got) != 2 || got[0].Packets != 100495 || got[0].SynPackets != 100495 || got[0].DroppedPackets != 0 {
+		t.Errorf("flooded destination = %v, want 995 plus 99.5%% of the overflow", got)
+	}
+	if got[1].Packets != 5510 {
+		t.Errorf("busy destination with few buckets = %v, want its own and 0.5%% of the overflow", got[1])
+	}
+}
+
+// A flood over many addresses fills the map too; each gets its part.
+func TestDestinationTotalsManyTargets(t *testing.T) {
+	var fps []ebpf.Fingerprint
+	for i := range 2000 {
+		fps = append(fps, fpFor(fmt.Sprintf("192.0.2.%d", i%200), uint16(i), 1))
+	}
+	for _, d := range destinationTotals(fps, 200000, 10*time.Second, 256) {
+		if d.Packets != 1010 {
+			t.Fatalf("%v, want 10 plus a 200th of the overflow", d)
+		}
+	}
+}
+
+// A flood whose drops are sampled opens fewer buckets per packet, which must not
+// push its share of the overflow to other destinations.
+func TestDestinationTotalsWeighsSampledBuckets(t *testing.T) {
+	var fps []ebpf.Fingerprint
+	for i := range 100 {
+		flood := fpFor("192.0.2.1", uint16(i), 16)
+		flood.Key.Dropped, flood.Sample = 1, 16
+		fps = append(fps, flood, fpFor("192.0.2.2", uint16(i), uint64(1+i%2)))
+	}
+	got := destinationTotals(fps, 17000, 10*time.Second, 10)
+	if len(got) != 2 || got[0].Packets != 1600+16000 || got[0].DroppedPackets != 17600 || got[1].Packets != 150+1000 {
+		t.Errorf("totals = %v, want the overflow split 16 to 1", got)
+	}
+}
+
+// The weight of a bucket is its recorded sampling rate, whatever its count looks
+// like: even counts need not be sampled, and sampled ones can be multiples of more
+// than the rate.
+func TestDestinationTotalsDoesNotGuessSampling(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		sample         uint32
+		packets        uint64
+		busy, busyMiss uint64 // packets of the other destination, unsampled, and its share
+	}{
+		{"unsampled even counts", 1, 1024, 3, 50000},
+		{"both even", 1, 2, 4096, 50000},
+		{"sampled, multiples of more than the rate", 4, 64, 3, 20000},
+		{"sampled, multiples of the highest rate", 16, 1024, 1, 5882},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var fps []ebpf.Fingerprint
+			for i := range 10 {
+				a, b := fpFor("192.0.2.1", uint16(i), tc.packets), fpFor("192.0.2.2", uint16(i), tc.busy)
+				a.Sample, b.Sample = tc.sample, 1
+				a.Syns = a.Packets
+				fps = append(fps, a, b)
+			}
+			for _, d := range destinationTotals(fps, 100000, 10*time.Second, 10) {
+				want, syns := 10*tc.busy+tc.busyMiss, uint64(0)
+				if d.DstIp[3] == 1 {
+					want = 10*tc.packets + 100000 - tc.busyMiss
+					syns = want
+				}
+				// Shares are rounded down.
+				if d.Packets+1 < want || d.Packets > want || d.SynPackets+1 < syns || d.SynPackets > syns {
+					t.Errorf("%v: %d packets, %d SYNs; want %d and %d", net.IP(d.DstIp), d.Packets, d.SynPackets, want, syns)
+				}
+			}
+		})
+	}
+}
+
+// Rates that cover more than their interval must not look like a flood.
+func TestFlushSkipsTotalsAfterFailure(t *testing.T) {
+	store := &fakeFPStore{}
+	c := &Collector{signalQueue: make(chan *apiv1.Signal, 100), Logger: logrus.New(), Config: Config{FingerprintTop: 32}}
+	c.fingerprints = newFingerprinter(store)
+	c.fingerprints.sleep = func(time.Duration) {}
+	c.connected.Store(true)
+	if err := c.fingerprints.start(); err != nil {
+		t.Fatal(err)
+	}
+	for i, want := range []bool{true, false, false, true} {
+		store.packet(fpFor("192.0.2.1", 1, 1))
+		store.packet(fpFor("192.0.2.1", 2, 1))
+		store.drainFail = i == 1
+		c.flushFingerprints()
+		totals := 0
+		for len(c.signalQueue) > 0 {
+			if sig := <-c.signalQueue; sig.Type == apiv1.SignalType_SIGNAL_SCRUB_DESTINATION {
+				totals++
+			}
+		}
+		if (totals == 1) != want {
+			t.Errorf("flush %d: %d totals, want them sent: %v", i, totals, want)
+		}
+	}
+}
+
+func TestFingerprinterOverflowIsPerInterval(t *testing.T) {
+	store := &fakeFPStore{missed: 5}
+	f := newFingerprinter(store)
+	for _, want := range []uint64{5, 0} {
+		if got, err := f.overflow(); err != nil || got != want {
+			t.Errorf("overflow = %d, %v; want %d", got, err, want)
+		}
 	}
 }
 

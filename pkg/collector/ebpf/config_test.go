@@ -1,6 +1,9 @@
 package ebpf
 
-import "testing"
+import (
+	"testing"
+	"time"
+)
 
 func TestSetMonitorModeNilConfigMapNoop(t *testing.T) {
 	m := &Maps{}
@@ -54,5 +57,27 @@ func TestSetUDPFragModeNilConfigMapNoop(t *testing.T) {
 	}
 	if err := m.SetUDPFragMode(99); err == nil {
 		t.Fatal("expected invalid mode error even with nil map")
+	}
+}
+
+func TestHandshakeGate(t *testing.T) {
+	const s = time.Second
+	for _, tc := range []struct {
+		minSYNs, sample uint32
+		maxAge          time.Duration
+		limit, windows  uint32
+	}{
+		{0, 1, 4 * s, 0, 0},
+		{8, 0, 4 * s, 8, 20},
+		{8, 1, 4 * s, 8, 20},
+		// The gate counts sampled SYNs only.
+		{8, 4, 4 * s, 2, 20},
+		{8, 1024, 4 * s, 1, 20},
+		{8, 1, time.Hour, 8, 3369},
+		{8, 1, 1000 * time.Hour, 8, 0x7FFF},
+	} {
+		if limit, windows := handshakeGate(tc.minSYNs, tc.sample, tc.maxAge); limit != tc.limit || windows != tc.windows {
+			t.Errorf("handshakeGate(%d, %d, %s) = %d, %d, want %d, %d", tc.minSYNs, tc.sample, tc.maxAge, limit, windows, tc.limit, tc.windows)
+		}
 	}
 }

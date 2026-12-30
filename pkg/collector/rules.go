@@ -21,7 +21,7 @@ import (
 type ruleMaps interface {
 	PutRuleBody(slot uint16, rule *ebpf.ScrubRule) error
 	ResetRuleBucket(slot uint16) error
-	SwapRuleTrie(v6 bool, entries map[netip.Prefix][]uint16) error
+	SwapRules(v6 bool, entries map[netip.Prefix]ebpf.RuleEntry) error
 }
 
 // slotGrace is how long a replaced rule body stays reserved. XDP readers of
@@ -74,6 +74,11 @@ type ruleApplyResult struct {
 // Apply validates the whole delta before changing anything; one bad rule
 // rejects all of it.
 func (e *ruleEngine) Apply(delta *apiv1.RuleSetDelta, now time.Time) (ruleApplyResult, error) {
+	return e.apply(delta, now, func(*scrubrules.Rule) {})
+}
+
+// apply is Apply with a last say for adjust on every valid rule in the delta.
+func (e *ruleEngine) apply(delta *apiv1.RuleSetDelta, now time.Time, adjust func(*scrubrules.Rule)) (ruleApplyResult, error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 
@@ -103,6 +108,7 @@ func (e *ruleEngine) Apply(delta *apiv1.RuleSetDelta, now time.Time) (ruleApplyR
 			return ruleApplyResult{}, fmt.Errorf("rule %q appears twice in one delta", r.ID)
 		}
 		seen[r.ID] = true
+		adjust(r)
 		next[r.ID] = r
 	}
 	if delta.GetReplace() {
@@ -173,6 +179,9 @@ func (e *ruleEngine) install(next map[string]*scrubrules.Rule, now time.Time) er
 	var fresh []uint16
 	rollback := func() { e.free = append(e.free, fresh...) }
 	for id, r := range next {
+		if r.IsTune() {
+			continue
+		}
 		if cur, ok := e.installed[id]; ok && cur.body == r.Body {
 			slots[id] = cur.slot
 			continue
@@ -197,17 +206,17 @@ func (e *ruleEngine) install(next map[string]*scrubrules.Rule, now time.Time) er
 
 	// Each family's trie is swapped in one map update; a packet is only ever
 	// matched against one family.
-	if err := e.maps.SwapRuleTrie(false, slotEntries(entries4, slots)); err != nil {
+	if err := e.maps.SwapRules(false, slotEntries(entries4, slots)); err != nil {
 		rollback()
 		return err
 	}
-	if err := e.maps.SwapRuleTrie(true, slotEntries(entries6, slots)); err != nil {
+	if err := e.maps.SwapRules(true, slotEntries(entries6, slots)); err != nil {
 		// Put the previous IPv4 rules back. If that fails too, the next
 		// successful install rebuilds both tries from scratch.
 		old4, _ := scrubrules.SplitFamilies(e.rules)
 		prev, ferr := scrubrules.Flatten(old4)
 		if ferr == nil {
-			ferr = e.maps.SwapRuleTrie(false, slotEntries(prev, e.installedSlots()))
+			ferr = e.maps.SwapRules(false, slotEntries(prev, e.installedSlots()))
 		}
 		if ferr != nil {
 			// The live IPv4 trie may still point at the fresh slots, so they
@@ -235,6 +244,9 @@ func (e *ruleEngine) installedSlots() map[string]uint16 {
 func (e *ruleEngine) commit(next map[string]*scrubrules.Rule, slots map[string]uint16, now time.Time) {
 	installed := make(map[string]installedRule, len(next))
 	for id, r := range next {
+		if r.IsTune() {
+			continue
+		}
 		installed[id] = installedRule{slot: slots[id], body: r.Body}
 	}
 	for id, cur := range e.installed {
@@ -261,14 +273,18 @@ func (e *ruleEngine) releaseRetired(now time.Time) {
 	e.retired = kept
 }
 
-func slotEntries(entries map[netip.Prefix][]*scrubrules.Rule, slots map[string]uint16) map[netip.Prefix][]uint16 {
-	out := make(map[netip.Prefix][]uint16, len(entries))
+func slotEntries(entries map[netip.Prefix][]*scrubrules.Rule, slots map[string]uint16) map[netip.Prefix]ebpf.RuleEntry {
+	out := make(map[netip.Prefix]ebpf.RuleEntry, len(entries))
 	for p, rules := range entries {
-		s := make([]uint16, len(rules))
-		for i, r := range rules {
-			s[i] = slots[r.ID]
+		var entry ebpf.RuleEntry
+		for _, r := range rules {
+			if r.IsTune() {
+				entry.Tune = entry.Tune.Merge(r.Tune)
+			} else {
+				entry.Slots = append(entry.Slots, slots[r.ID])
+			}
 		}
-		out[p] = s
+		out[p] = entry
 	}
 	return out
 }
@@ -281,12 +297,22 @@ func (c *Collector) applyRuleCommand(cmd *apiv1.Command) {
 		return
 	}
 	c.applySettings(cmd.GetSettings())
-	c.applyRules(cmd.GetRules())
+	c.applyRules(cmd.GetRules(), cmd.GetSettings().GetRelaxOnly())
 	c.sendScrubStatus()
 }
 
-func (c *Collector) applyRules(delta *apiv1.RuleSetDelta) {
-	res, err := c.rules.Apply(delta, time.Now())
+// applyRules installs the rules after the settings, which decide whether a TUNE
+// rule may change the SYN cookie mode.
+func (c *Collector) applyRules(delta *apiv1.RuleSetDelta, relaxOnly bool) {
+	var problems []string
+	res, err := c.rules.apply(delta, time.Now(), func(r *scrubrules.Rule) {
+		mode, err := c.settings.tunedSynCookies(r.Tune.SynCookies, relaxOnly)
+		if err != nil {
+			problems = append(problems, fmt.Sprintf("rule %s: syn_cookie_mode has no effect: %v", r.ID, err))
+		}
+		r.Tune.SynCookies = mode
+		r.Tune = r.Tune.Reduce(c.Config.ScrubHandshakeMinSYNs, c.Config.FingerprintSample, c.Config.FingerprintDropSample)
+	})
 	c.lastRuleError = ""
 	if err != nil {
 		c.lastRuleError = err.Error()
@@ -296,6 +322,7 @@ func (c *Collector) applyRules(delta *apiv1.RuleSetDelta) {
 		}).Warn("Rejected rule delta; previous rules stay active")
 		return
 	}
+	c.tuneProblems = problems
 	if c.analyzerReady != nil {
 		c.analyzerReady.markSynced()
 	}

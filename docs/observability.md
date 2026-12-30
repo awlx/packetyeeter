@@ -198,6 +198,13 @@ Analyzer-side, for the rule API:
 
 - `packetyeeter_rules_desired{scope}` (gauge): rules currently pushed by each
   scope (expired rules drop out).
+- `packetyeeter_auto_tune_destinations{reason}` (gauge): destinations over an
+  [`-auto-tune`](operations.md#automatic-tune-rules) threshold, by `syn_flood` or
+  `dropped_flood`; one can count as both. Also set in `log` mode and without
+  enforcement, when no rules are pushed.
+- `packetyeeter_auto_tune_pushes_total{result}` (counter): changes to the automatic
+  rules that were `sent`, and checks (every 10 seconds) in which some were `rejected`
+  because they do not fit next to the pushed rules.
 - `packetyeeter_rule_state_errors_total{op}` (counter): failures saving
   (`op="save"`) or restoring (`op="load"`) persisted rules or scrub filter
   settings with `-rule-state-dir`. A save failure means the current ones will
@@ -446,7 +453,8 @@ time:
   in the last `-fingerprint-interval`, before the caps.
 - `packetyeeter_scrub_fingerprint_overflow_total` (counter): packets not
   fingerprinted because the map was full (a new bucket that did not fit), or,
-  rarely, because the insert lost a bucket-lock race. A full map or a
+  rarely, because the insert lost a bucket-lock race or a bucket reached 2^32
+  packets on one CPU within an interval. A full map or a
   timed-out bucket lock stops new buckets on that CPU until the next interval;
   existing buckets keep counting. A rising rate is expected under spoofed-source floods; the sent top buckets
   then reflect the earliest traffic of each interval.

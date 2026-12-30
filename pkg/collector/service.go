@@ -21,6 +21,7 @@ import (
 	"PacketYeeter/pkg/grpctls"
 	"PacketYeeter/pkg/metrics"
 	"PacketYeeter/pkg/nic"
+	"PacketYeeter/pkg/scrubrules"
 
 	"github.com/cilium/ebpf/perf"
 	"github.com/prometheus/client_golang/prometheus"
@@ -114,6 +115,13 @@ type Config struct {
 	// fingerprints; reports are scaled back up. Powers of two; 0 or 1 is all.
 	ScrubHandshakeSample uint32
 	FingerprintSample    uint32
+	// FingerprintDropSample is FingerprintSample for dropped packets; the
+	// higher of the two applies to them.
+	FingerprintDropSample uint32
+	// ScrubHandshakeMinSYNs is up to how many SYNs per second a source counts
+	// as quiet. Only one in 16 handshakes of quiet sources is tracked, and not
+	// scaled up. 0 tracks all.
+	ScrubHandshakeMinSYNs uint32
 	// ScrubRouteCache lets xdp_scrub reuse a destination's route for up to
 	// 67 ms instead of looking it up for every packet.
 	ScrubRouteCache bool
@@ -208,7 +216,10 @@ type Collector struct {
 	settings *settingsEngine // scrub mode only
 	// lastRuleError is why the last rule set was rejected, empty once one
 	// applied. Only the command goroutine touches it.
-	lastRuleError   string
+	lastRuleError string
+	// tuneProblems are the TUNE options of the installed rules that this node
+	// could not follow; same goroutine.
+	tuneProblems    []string
 	fingerprints    *fingerprinter // scrub mode with -fingerprint-interval only
 	collectorID     string
 	readinessChecks []readinessCheck
@@ -335,6 +346,10 @@ func (c *Collector) Start(ctx context.Context) error {
 
 		HandshakeSample:   c.Config.ScrubHandshakeSample,
 		FingerprintSample: c.Config.FingerprintSample,
+
+		FingerprintDropSample: c.Config.FingerprintDropSample,
+		HandshakeMinSYNs:      c.Config.ScrubHandshakeMinSYNs,
+		HandshakeMaxAge:       c.handshakeTimeout() + c.Config.PollInterval,
 
 		RouteCache: c.Config.ScrubRouteCache,
 	})
@@ -720,7 +735,7 @@ func (c *Collector) roleSignal() *apiv1.Signal {
 	if c.Config.Mode == ebpf.ModeScrub {
 		role = "scrub"
 	}
-	metadata := map[string]string{"role": role, "node": nodeName()}
+	metadata := map[string]string{"role": role, "node": nodeName(), scrubrules.FeatureTune: "true"}
 	if c.Config.ScrubConnections > 0 {
 		metadata["connections"] = "true"
 	}

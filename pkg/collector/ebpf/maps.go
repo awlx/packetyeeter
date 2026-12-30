@@ -3,6 +3,7 @@ package ebpf
 import (
 	"net"
 	"sync"
+	"sync/atomic"
 
 	"github.com/cilium/ebpf"
 )
@@ -35,8 +36,10 @@ type Maps struct {
 	ScrubRules          *ebpf.Map // Rule bodies by slot
 	RuleBuckets         *ebpf.Map // Per-slot rate-limit windows
 	RuleMatchCounts     *ebpf.Map // Per-CPU rule matches by action
-	RulesV4             *ebpf.Map // Map-in-map holding the current IPv4 rule trie
+	RulesV4             *ebpf.Map // Map-in-map: two IPv4 rule tries, one live
 	RulesV6             *ebpf.Map
+	RuleHostsV4         *ebpf.Map // The same for rules on single addresses
+	RuleHostsV6         *ebpf.Map
 	FingerprintsA       *ebpf.Map // Scrub fingerprints, filled while the generation is odd
 	FingerprintsB       *ebpf.Map // ... and while it is even
 	FPOverflow          *ebpf.Map // Per-CPU packets not fingerprinted (map full)
@@ -46,12 +49,18 @@ type Maps struct {
 	ScrubConnStats      *ebpf.Map     // Per-CPU connection tracking events by family
 	RulesTrieSpecV4     *ebpf.MapSpec // Template for replacement tries
 	RulesTrieSpecV6     *ebpf.MapSpec
+	RuleHostSpecV4      *ebpf.MapSpec
+	RuleHostSpecV6      *ebpf.MapSpec
 	AllowedNets         []*net.IPNet // Userspace check
 	DryRun              bool
 
 	emptyMu        sync.Mutex // held across every insert into a table with an empty bit
 	emptyTables    uint32     // bits last written to config_map
-	rulesInstalled [2]bool    // IPv4, IPv6: the live trie has entries
+	rulesWord      uint32     // word last written at configKeyScrubRules
+	rulesInstalled [2]bool    // IPv4, IPv6: there are live rules
+	tuneDefaults   tuneDefaults
+	// IPv4, IPv6: a live TUNE rule challenges SYNs, whatever the node does.
+	rulesChallenge [2]atomic.Bool
 
 	ruleSummaries [RuleSlots]ruleSummary // of the bodies in ScrubRules
 }

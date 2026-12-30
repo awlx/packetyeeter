@@ -12,6 +12,7 @@ import (
 	"net"
 	"os"
 	"slices"
+	"time"
 
 	"PacketYeeter/pkg/nic"
 
@@ -44,6 +45,17 @@ type LoaderConfig struct {
 	// this many packets in the fingerprints. Powers of two; 0 and 1 are all.
 	HandshakeSample   uint32
 	FingerprintSample uint32
+	// The same for the fingerprints of dropped packets; the higher of the two
+	// applies to them.
+	FingerprintDropSample uint32
+
+	// Scrub mode only: of sources sending at most this many SYNs per second,
+	// only one in 16 handshakes is tracked; 0 tracks all.
+	HandshakeMinSYNs uint32
+	// How long a handshake may stay in the map before the collector removes
+	// it. Must not be set too low when HandshakeMinSYNs is used: ACKs do not
+	// look for handshakes older than this.
+	HandshakeMaxAge time.Duration
 
 	RouteCache bool // scrub mode only
 }
@@ -217,6 +229,11 @@ func (l *Loader) Load() error {
 	}
 
 	l.maps = &Maps{
+		tuneDefaults: tuneDefaults{
+			handshakeSample:       l.cfg.HandshakeSample,
+			fingerprintSample:     l.cfg.FingerprintSample,
+			fingerprintDropSample: l.cfg.FingerprintDropSample,
+		},
 		BlockedIPs:          l.coll.Maps["blocked_ips"],
 		BlockedIPsV6:        l.coll.Maps["blocked_ips_v6"],
 		PendingHandshakes:   l.coll.Maps[handshakes],
@@ -246,6 +263,8 @@ func (l *Loader) Load() error {
 		RuleMatchCounts:     l.coll.Maps["rule_matches"],
 		RulesV4:             l.coll.Maps["rules_v4"],
 		RulesV6:             l.coll.Maps["rules_v6"],
+		RuleHostsV4:         l.coll.Maps["rule_hosts_v4"],
+		RuleHostsV6:         l.coll.Maps["rule_hosts_v6"],
 		FingerprintsA:       l.coll.Maps["fingerprints_a"],
 		FingerprintsB:       l.coll.Maps["fingerprints_b"],
 		FPOverflow:          l.coll.Maps["fingerprint_overflow"],
@@ -255,6 +274,8 @@ func (l *Loader) Load() error {
 		ScrubConnStats:      l.coll.Maps["scrub_conn_stats"],
 		RulesTrieSpecV4:     innerSpec(spec, "rules_v4"),
 		RulesTrieSpecV6:     innerSpec(spec, "rules_v6"),
+		RuleHostSpecV4:      innerSpec(spec, "rule_hosts_v4"),
+		RuleHostSpecV6:      innerSpec(spec, "rule_hosts_v6"),
 	}
 
 	return nil
@@ -284,6 +305,11 @@ func (l *Loader) configureScrubSpec(spec *ebpf.CollectionSpec) error {
 	if err != nil {
 		return fmt.Errorf("fingerprint sampling: %w", err)
 	}
+	fpDropMask, err := sampleMask(max(l.cfg.FingerprintDropSample, l.cfg.FingerprintSample))
+	if err != nil {
+		return fmt.Errorf("sampling fingerprints of drops: %w", err)
+	}
+	hsGate, hsGateWindows := handshakeGate(l.cfg.HandshakeMinSYNs, l.cfg.HandshakeSample, l.cfg.HandshakeMaxAge)
 	var routeCache uint32
 	if l.cfg.RouteCache {
 		routeCache = 1
@@ -295,10 +321,13 @@ func (l *Loader) configureScrubSpec(spec *ebpf.CollectionSpec) error {
 		return fmt.Errorf("scrub hash keys: %w", err)
 	}
 	for name, value := range map[string]any{
-		"scrub_hs_sample_mask": hsMask,
-		"scrub_hash_keys":      keys,
-		"scrub_fp_sample_mask": fpMask,
-		"scrub_route_cache":    routeCache,
+		"scrub_hs_sample_mask":      hsMask,
+		"scrub_hs_gate":             hsGate,
+		"scrub_hs_gate_windows":     hsGateWindows,
+		"scrub_hash_keys":           keys,
+		"scrub_fp_sample_mask":      fpMask,
+		"scrub_fp_drop_sample_mask": fpDropMask,
+		"scrub_route_cache":         routeCache,
 	} {
 		v, ok := spec.Variables[name]
 		if !ok {

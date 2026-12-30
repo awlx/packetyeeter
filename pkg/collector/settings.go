@@ -28,7 +28,7 @@ type settingsMaps interface {
 	SetBadFlagsCheck(enabled bool) error
 	SetScrubSlowPathPPS(total uint32) error
 	SetSynCookies(cfg ebpf.SynCookieConfig) error
-	DisableSynCookies() error
+	DisableSynCookies(cfg ebpf.SynCookieConfig) error
 	AddPolicyRule(rule ebpf.PolicyRule) error
 	RemovePolicyRule(ipNet *net.IPNet) error
 }
@@ -172,7 +172,7 @@ func (e *settingsEngine) applySynCookies(want *apiv1.ScrubSettings) error {
 	}
 	if want.GetSynCookieMode() == apiv1.SynCookieMode_SYN_COOKIE_MODE_OFF {
 		if e.synCookies {
-			if err := e.maps.DisableSynCookies(); err != nil {
+			if err := e.maps.DisableSynCookies(synCookieConfigFrom(want)); err != nil {
 				return err
 			}
 		}
@@ -457,6 +457,33 @@ func (c *Collector) disallowNet(n *net.IPNet) error {
 	return nil
 }
 
+// tunedSynCookies returns the SYN cookie mode to install for a TUNE rule that
+// asks for mode: SynCookiesNode if this node cannot or must not follow it. With relaxOnly, a rule may only
+// challenge less than the node does.
+func (e *settingsEngine) tunedSynCookies(mode ebpf.SynCookieMode, relaxOnly bool) (ebpf.SynCookieMode, error) {
+	var want apiv1.SynCookieMode // off < auto < on
+	switch mode {
+	case ebpf.SynCookiesAuto:
+		want = apiv1.SynCookieMode_SYN_COOKIE_MODE_AUTO
+	case ebpf.SynCookiesOn:
+		want = apiv1.SynCookieMode_SYN_COOKIE_MODE_ON
+	default:
+		return mode, nil
+	}
+	if !e.synCookies {
+		return ebpf.SynCookiesNode, errors.New("the collector was started with -scrub-syn-cookies off")
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if relaxOnly && want > e.effective.GetSynCookieMode() {
+		return ebpf.SynCookiesNode, nil
+	}
+	if mode == ebpf.SynCookiesAuto && e.effective.GetSynCookieSynPps() == 0 {
+		return ebpf.SynCookiesNode, errors.New("AUTO needs syn_cookie_syn_pps above 0")
+	}
+	return mode, nil
+}
+
 func (c *Collector) applySettings(u *apiv1.ScrubSettingsUpdate) {
 	changed, errs := c.settings.Apply(u)
 	if len(errs) > 0 {
@@ -471,10 +498,16 @@ func (c *Collector) applySettings(u *apiv1.ScrubSettingsUpdate) {
 	}
 }
 
+// maxReportedErrors is how many setting errors the analyzer accepts in a
+// report (maxScrubStatusErrors).
+const maxReportedErrors = 32
+
 // sendScrubStatus tells the analyzer what this node runs with, so the API can
 // show it. An older analyzer ignores the signal: it carries no IP.
 func (c *Collector) sendScrubStatus() {
 	effective, errs := c.settings.snapshot()
+	errs = append(errs, c.tuneProblems...)
+	errs = errs[:min(len(errs), maxReportedErrors)]
 	v4, v6 := c.rules.Counts()
 	c.sendSignal(&apiv1.Signal{
 		Id:        "scrub-status",
