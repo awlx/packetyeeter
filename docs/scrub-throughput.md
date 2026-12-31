@@ -283,7 +283,35 @@ The same test with `-scrub-connection-count-sample`, in a later run:
 Runs on this VM scatter by up to 30%, so 16 and 64 are hardly apart. Packets that
 are not judged also skip the fingerprint, which is part of the saving.
 `make scrub-regress` measures the same flood (`ack-flood-*`); its second table
-uses a sampling rate of 16. Not measured yet: a hardware NIC.
+uses a sampling rate of 16.
+
+On a hardware NIC, measured on 2026-12-31: Ryzen 7 3800X with 8 cores and SMT off,
+ConnectX-5 with native XDP, kernel 6.12.123, half IPv4 and half IPv6, 70% random
+ACKs and 30% clean UDP of mixed sizes. Flags: `-scrub-connections 262144
+-fingerprint-sample 64 -scrub-route-cache -scrub-syn-cookies auto`. The time is
+that of the program alone, one sample of 3 s; the rest are three readings of 10 s
+for each round. At 10.9 Mpps:
+
+| Rule | Rounds | ns per packet | Cores busy | Missed by the card in 10 s | Clean packets lost |
+| --- | --- | --- | --- | --- | --- |
+| none, forwarded | 1 | 338 | 55 to 65% | 0 | 0.017% |
+| `COUNT_UNESTABLISHED` | 2 | 562, 564 | 93 to 98% | 118,000 to 237,000 | 0.22% |
+| the same, `-scrub-connection-count-sample 16` | 2 | 385, 387 | 63 to 74% | 0 to 1,503 | 0.014%, 0.021% |
+| `DROP_UNESTABLISHED`, dropped | 1 | 459 | 68 to 75% | 0 | 0.019% |
+
+The sampled count of `unestablished` packets was within 0.1% of the ACKs sent.
+At 16.3 Mpps all cores were full in every case, one round each:
+
+| Rule | ns per packet | Handled, Mpps | Clean packets lost |
+| --- | --- | --- | --- |
+| none, forwarded | 342 | 16.0 | 6.0% |
+| `COUNT_UNESTABLISHED` | 573 | 11.1 | 31.3% |
+| the same, `-scrub-connection-count-sample 16` | 385 | 14.9 | 8.9% |
+| `DROP_UNESTABLISHED`, dropped | 484 | 13.8 | 15.2% |
+
+So counting is the main cost here too. With sampling the node still loses packets
+at that rate, as it does without any rule. The flood had no real connections in
+it, so how many of them lose a packet with sampling was not measured.
 
 Connections that are open when the rule comes, during a flood of 450,000
 random ACKs per second to the same address and port

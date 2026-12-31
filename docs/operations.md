@@ -1271,8 +1271,8 @@ collector logs the size as `seen_packets`.
 
 Cost: with the flag on, about 0.17 µs more per packet of a known connection,
 and only for destinations with such a rule; dropping a flood packet costs less
-than forwarding it. Measured on kernel 6.12 with veth pairs, not yet on a
-hardware NIC. Its e2e tests also pass on 5.15 and, without SYN cookies, on 6.1.
+than forwarding it over veth pairs, but more on a
+[hardware NIC](scrub-throughput.md#connection-tracking). Measured on kernel 6.12. Its e2e tests also pass on 5.15 and, without SYN cookies, on 6.1.
 
 Rollout: push `COUNT_UNESTABLISHED`, compare its
 [counter](#rule-counters),
@@ -1307,7 +1307,9 @@ How long to count:
 Where the rules only count, the collector then judges one in 16 packets, picked at
 random, and scales the counts up. In the same test, with fingerprints on, the time
 per packet of a counted flood fell from about 600 to 340 ns, less than dropping
-it took. Rates are powers of two up to 1024; above 64 little is left to save.
+it took. On a 25G card, a flood that kept 8 cores 93 to 98% busy while counted
+kept them 63 to 74% busy with 16. Rates are powers of two up to 1024; above 64
+little is left to save.
 With sampling:
 
 - What happens to a packet does not change, and nothing is sampled for a
