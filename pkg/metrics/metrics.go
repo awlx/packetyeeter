@@ -437,8 +437,32 @@ var (
 		"TCP packets checked for a connection by an UNESTABLISHED rule: known (of a remembered connection), "+
 			"admitted (second packet, the connection is remembered now), unestablished (of no known connection; dropped or only counted, as the rule says)",
 		[]string{"family", "event"}, nil)
+	ScrubHWUpDesc = prometheus.NewDesc("packetyeeter_scrub_hw_up",
+		"1 while -scrub-hw-predrop can use the network card, else 0 (XDP drops everything)",
+		nil, nil)
+	ScrubHWPacketsDesc = prometheus.NewDesc("packetyeeter_scrub_hw_packets_total",
+		"Packets dropped in the network card, by family; also part of packetyeeter_scrub_packets_total{verdict=\"drop\"} and packetyeeter_scrub_rule_matches_total{action=\"drop\"}",
+		[]string{"family"}, nil)
+	ScrubHWBytesDesc = prometheus.NewDesc("packetyeeter_scrub_hw_bytes_total",
+		"Bytes of the packets dropped in the network card, by family; also part of packetyeeter_scrub_bytes_total{verdict=\"drop\"}",
+		[]string{"family"}, nil)
+	ScrubHWRulesDesc = prometheus.NewDesc("packetyeeter_scrub_hw_rules",
+		"DROP rules that the network card drops for",
+		nil, nil)
+	ScrubHWFiltersDesc = prometheus.NewDesc("packetyeeter_scrub_hw_filters",
+		"Filters in the network card; one rule can need several",
+		nil, nil)
+	ScrubHWStuckDesc = prometheus.NewDesc("packetyeeter_scrub_hw_stuck_filters",
+		"Filters that should be gone from the network card but could not be removed; they still drop",
+		nil, nil)
+	ScrubHWSkippedDesc = prometheus.NewDesc("packetyeeter_scrub_hw_skipped_rules",
+		"DROP rules that stay in XDP although they drop at least -scrub-hw-predrop-min-pps, by reason: condition (not exactly expressible, or only with too many filters), overlap (shares packets with a rule evaluated before it), local (covers the node's own addresses), capacity (no room) or refused (by the card, or lost by it)",
+		[]string{"reason"}, nil)
+	ScrubHWErrorsDesc = prometheus.NewDesc("packetyeeter_scrub_hw_errors_total",
+		"Failed operations on the network card, by operation (open, install, remove, read)",
+		[]string{"op"}, nil)
 	ScrubFingerprintOverflowDesc = prometheus.NewDesc("packetyeeter_scrub_fingerprint_overflow_total",
-		"Packets not fingerprinted because the active fingerprint map was full",
+		"Packets not fingerprinted because the fingerprint maps were full",
 		nil, nil)
 	// Registered only by scrub collectors, so not promauto.
 	ScrubFingerprintBuckets = prometheus.NewGauge(prometheus.GaugeOpts{

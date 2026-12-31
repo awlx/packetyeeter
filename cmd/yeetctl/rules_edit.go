@@ -81,6 +81,7 @@ type counterTotals struct {
 	collectors, dryRun    int
 	matched, matchedBytes uint64
 	dropped, droppedBytes uint64
+	hardware              uint64
 }
 
 // sumCounters adds up the collectors' counters by scope and rule id.
@@ -98,6 +99,7 @@ func sumCounters(reports []*apiv1.ScrubRuleCounters) map[[2]string]counterTotals
 			t.matchedBytes += r.GetMatchedBytes()
 			t.dropped += r.GetDroppedPackets()
 			t.droppedBytes += r.GetDroppedBytes()
+			t.hardware += r.GetHardwarePackets()
 			out[k] = t
 		}
 	}
@@ -112,6 +114,9 @@ func describeCounters(t counterTotals) string {
 		t.matched, t.matchedBytes, t.dropped, t.droppedBytes, t.collectors)
 	if t.dryRun > 0 {
 		s += fmt.Sprintf("; %d of them in -dry-run, which drops nothing", t.dryRun)
+	}
+	if t.hardware > 0 {
+		s += fmt.Sprintf("; the network card dropped %d of the packets", t.hardware)
 	}
 	return s
 }

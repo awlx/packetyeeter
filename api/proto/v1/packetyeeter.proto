@@ -688,8 +688,11 @@ message ScrubDestination {
   bytes dst_ip = 1;
   uint64 packets = 2;
   uint64 dropped_packets = 3;   // included in packets
-  uint64 syn_packets = 4;       // TCP SYNs without ACK, dropped or not
+  uint64 syn_packets = 4;       // TCP SYNs without ACK, dropped or not; none of hardware_packets
   uint32 interval_ms = 5;
+  // Dropped by the network card (-scrub-hw-predrop), included in packets and
+  // dropped_packets. Only counted for rules on this single address.
+  uint64 hardware_packets = 6;
 }
 
 // ScrubRuleCounters is what the rules of one scrub collector matched and
@@ -723,6 +726,9 @@ message RuleCounters {
   uint64 matched_bytes = 5;   // IP total length, as in Rule.pkt_len
   uint64 dropped_packets = 6; // dropped by this rule, included in matched_packets
   uint64 dropped_bytes = 7;
+  // Dropped by the network card (-scrub-hw-predrop), included in the counts
+  // above. Up to a second of them is missing after the rule leaves the card.
+  uint64 hardware_packets = 8;
 }
 
 message WatchRequest {

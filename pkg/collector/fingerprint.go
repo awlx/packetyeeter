@@ -5,6 +5,7 @@ import (
 	"cmp"
 	"errors"
 	"fmt"
+	"net/netip"
 	"slices"
 	"time"
 
@@ -233,8 +234,8 @@ func fingerprintSignal(collectorID string, fp ebpf.Fingerprint, interval time.Du
 // its own, and most of its packets are then only counted in missed. They are
 // split by the number of buckets, not of packets, since only traffic that keeps
 // opening new buckets misses any. A bucket of traffic sampled at one in N stands
-// for N of them. With exact totals, what
-// is missed belongs to destinations that no map had room for, so the caller passes 0.
+// for N of them. With exact totals, what is missed belongs to destinations that no
+// map had room for, so the caller passes 0.
 func destinationTotals(fps []ebpf.Fingerprint, missed uint64, interval time.Duration, limit int) []*apiv1.ScrubDestination {
 	type total struct {
 		*apiv1.ScrubDestination
@@ -296,6 +297,11 @@ func (c *Collector) runFingerprints() {
 
 func (c *Collector) flushFingerprints() {
 	fps, elapsed, err := c.fingerprints.flip()
+	// Taken even if nothing is sent, or the next interval would get them too.
+	var hw map[netip.Addr]uint64
+	if c.hw != nil {
+		hw = c.hw.TakeDestinations()
+	}
 	if err != nil {
 		// A partial drain still yields what it read; the rest is reported
 		// with a later interval.
@@ -321,7 +327,8 @@ func (c *Collector) flushFingerprints() {
 	metrics.ScrubFingerprintBuckets.Set(float64(len(fps)))
 	var totals []*apiv1.ScrubDestination
 	if !wrongRates {
-		totals = destinationTotals(fps, missed, elapsed, fingerprintMaxDestinations)
+		totals = destinationTotals(fps, missed, elapsed, len(fps))
+		totals = addHardwareDrops(totals, hw, elapsed, fingerprintMaxDestinations)
 	}
 	kept, cut := selectTopFingerprints(fps, c.Config.FingerprintTop, fingerprintMaxDestinations)
 	metrics.ScrubFingerprintCapped.WithLabelValues("bucket").Add(float64(cut.buckets))

@@ -37,7 +37,9 @@ model's prediction for its driver.
   model was pessimistic.
 - **NICs to test first:** NVIDIA ConnectX-6 Dx/ConnectX-7 (`mlx5_core`) and
   Intel E810 (`ice`). They are the only families with every XDP feature
-  scrub mode can use, plus hardware drop filters.
+  scrub mode can use, plus hardware drop filters (used by
+  [`-scrub-hw-predrop`](#design-nic-hardware-pre-drop-of-flowspec-like-rules) on
+  `mlx5_core` only).
 - **To avoid:**
   - generic (skb) XDP;
   - mlx4 or nfp as the inside port;
@@ -81,7 +83,7 @@ Other notes:
 
 - **Hardware XDP offload** (`xdpoffload`) exists only in `nfp`, which is in
   maintenance. Do not plan on it. NIC hardware filtering is done with tc flower
-  or ethtool ntuple instead (see [hardware pre-drop](#design-nic-hardware-pre-drop-of-flowspec-like-rules)).
+  instead (see [hardware pre-drop](#design-nic-hardware-pre-drop-of-flowspec-like-rules)).
 - **Single-buffer MTU.** Without multi-buffer support, native XDP refuses
   MTUs above about one page minus headroom:
 
@@ -376,11 +378,12 @@ In order of impact:
 1. **NVIDIA ConnectX-6 Dx or ConnectX-7 (`mlx5_core`), 25/100 GbE.**
    - The most measured XDP driver, with every feature (redirect target, multi-buffer, AF_XDP
      zero-copy, all RX metadata kfuncs).
-   - tc flower hardware drop in NIC mode, and 1024 ethtool ntuple rules.
+   - tc flower hardware drop with counts per filter, which `-scrub-hw-predrop` needs.
    - The first hardware entry for [scrub-throughput.md](scrub-throughput.md).
 2. **Intel E810 (`ice`), 25/100 GbE.** Full XDP feature set and Flow Director
    with up to 16k ntuple drop filters, but no published XDP rates. Measuring it
-   closes the model's biggest gap.
+   closes the model's biggest gap. Its filters report no drop counts, so
+   `-scrub-hw-predrop` does not support it.
 3. **Intel X710/XXV710 (`i40e`), 10/25 GbE** for small sites: mature XDP, but
    no RX metadata and older silicon.
 4. **Broadcom (`bnxt_en`)** only if already deployed: XDP works, but there are
@@ -460,103 +463,122 @@ It warns about:
 
 ## Design: NIC hardware pre-drop of FlowSpec-like rules
 
-Not implemented; this is a proposal for review.
+Built as `-scrub-hw-predrop`, off by default. How to run it is in
+[operations.md](operations.md#drops-in-the-network-card); this section says why it
+works the way it does.
 
-### Idea
+Many small packets fill the cores before they fill the port, and no XDP program
+can change that: receiving the packet is most of the work. A filter in the card
+drops before the packet costs PCIe bandwidth, a descriptor or CPU time.
 
-The rules pushed with `COMMAND_SET_RULES` are FlowSpec-like. Those with action
-`DROP` that use only fields NIC classifiers support could also be installed
-as hardware filters, which drop before the packet costs PCIe bandwidth, a
-descriptor or any CPU. The supported fields are:
+The card must not drop a packet that `xdp_scrub` would have let through. The other
+way round is harmless, because XDP keeps every rule. What the card may read
+differently therefore stays in XDP, apart from [broken packets](#broken-packets).
 
-- destination and source prefix;
-- protocol;
-- single ports, or port ranges that expand to a few entries;
-- TCP flags on some NICs.
+### Which mechanism, which cards
 
-Two mechanisms exist:
+Filters are tc flower filters with `skip_sw`, and only on `mlx5_core`. A driver
+qualifies only if it reports how many packets each filter dropped: without that,
+the end of an attack and a working filter look the same. Read from the Linux 7.0
+driver sources:
 
-**tc flower with `skip_sw`:**
+| Mechanism | Drops in the card | Counts per filter |
+| --- | --- | --- |
+| tc flower on `mlx5_core` | yes | yes, refreshed once a second |
+| tc flower on `ice` (E810) | yes | **no** (no `FLOW_CLS_STATS`) |
+| tc flower on `bnxt_en`, `sfc` | depends on firmware or card generation | yes, not tested |
+| tc flower on `i40e` | cloud filters only | no |
+| ethtool ntuple, any driver | yes | **no** (the interface has no field for them) |
 
-```
-tc filter add dev <outside> ingress protocol ip flower skip_sw \
-  dst_ip 192.0.2.10/32 ip_proto udp dst_port 123 action drop
-```
+### Which rules
 
-- Offloaded drop exists in `mlx5` (NIC mode and switchdev), `ice`, `bnxt_en`
-  (when firmware flow offload is present) and `sfc` (driver sources).
-- Requires `ethtool -K <outside> hw-tc-offload on`.
+A rule can go into the card if all of this holds:
 
-**ethtool ntuple, action -1 (discard):**
+- Its action is `DROP`.
+- The card can match it exactly. Not in the card are rules with `pkt_len`, IPv6
+  rules with `fragment`, and IPv6 rules for protocols other than TCP, UDP and
+  ICMPv6. A card may read the number of an extension header where XDP reads the
+  protocol behind it.
+- It needs at most 64 filters. `mlx5` matches no port ranges, so a range is split
+  into blocks that a mask can express, for example 1024-65535 into 6. Several
+  protocols, sources and ranges multiply.
+- No rule that is evaluated before it can match the same packet. The card knows no
+  order, and the earlier rule may let the packet pass or has to count it.
+- Its destination contains no address of the node and no multicast or link-local
+  address, which XDP exempts from rules.
 
-```
-ethtool -N <outside> flow-type udp4 dst-ip 192.0.2.10 dst-port 123 action -1
-```
+Filters with ports or TCP flags never match fragments, and no filter matches frames
+with a VLAN tag. XDP drops those.
 
-| Driver | Ntuple drop rule capacity |
+The card gets at most 1024 filters, and at most 64 a second, since rule changes wait
+meanwhile. By default every rule that fits goes in at once, by `priority`, so that the
+card drops from the start of a flood. With `-scrub-hw-predrop-min-pps`, a rule only
+moves in once it drops that much, busiest first, and moves back after a minute below
+half of that. Until then, XDP records who sends the packets, which the card cannot.
+
+#### Broken packets
+
+XDP and the card may disagree about packets whose headers do not add up. The card can
+then drop some that XDP lets through, always to a destination that a `DROP` rule in the
+card covers:
+
+- IPv6 packets whose headers XDP cannot follow (more than 8 extension headers, two
+  Fragment headers, a chain that is cut off, or a first fragment that ends within its
+  TCP or UDP header). XDP drops them, except from sources with a `monitor` policy.
+- Unfragmented packets that end within their TCP or UDP header. XDP finds no ports or
+  flags in them and forwards them. No receiver accepts them.
+- IPv6 packets with an authentication header (AH) in front of TCP or UDP, if a card
+  looks behind it. XDP does not. This has to be checked on real cards.
+
+### Rule changes
+
+A rule change removes filters that no longer fit **before** XDP gets the new rules,
+so a new `PASS` rule is never overruled by the card. If the change then fails, XDP
+drops for these rules. If XDP's previous rules cannot be restored either, no rule
+goes into the card until a change succeeds. Filters are only added once a second,
+after XDP has the rule.
+
+All filters share one priority (1) and one chain (0): cards that cannot chain flow
+tables accept no other. A priority holds filters of one protocol, so IPv4 and IPv6
+filters are all of protocol `all`, with the EtherType as a match. Each filter
+carries a cookie, and the collector only ever removes filters with it. If priority 1
+is used by someone else, the feature stays off.
+
+### Counting
+
+The card's counts are read once a second and added to the counts that XDP keeps,
+so that everything built on them goes on working. The part that the card dropped is
+also reported on its own; see
+[operations.md](operations.md#drops-in-the-network-card).
+
+- Counts are up to a second old, and what a filter drops in its last second is
+  lost.
+- The card counts frames. For counts of IP bytes, 14 bytes of Ethernet header per
+  packet are taken off.
+- A rule's counts go on when it moves between the card and XDP.
+
+### Failures
+
+| What happens | Result |
 | --- | --- |
-| `mlx5` | 1024 |
-| `ice` | up to 16k (firmware-dependent guaranteed pool) |
-| `i40e` | firmware-reported |
-| `ixgbe` | 2046 |
-| `bnxt_en` | supported; capacity not documented |
+| Card, driver or `hw-tc-offload` missing, or the card does not count | noticed at start and every 30 seconds while the card is idle, with a filter that matches nothing; XDP drops, tried again every 30 seconds |
+| The card refuses a rule, or has no room | XDP drops; tried again after 30 seconds |
+| Device reset, filters gone or no longer counted | noticed at the next read; the rule can move in again after 30 seconds |
+| Counters unreadable three times in a row | all rules leave the card for 30 seconds |
+| Filter cannot be removed | it goes on dropping; logged, `packetyeeter_scrub_hw_stuck_filters` is above 0, tried again every second |
+| Card or driver hangs | a rule change that takes a filter out waits for it, and so does a stop; other changes only wait while the collector moves filters or opens the card again |
+| Collector stops | filters are removed first |
+| Collector is killed, or a stop takes over 5 seconds | **filters stay and go on dropping**, unlike XDP; the next start removes them before anything else, in every mode and with or without the flag |
 
-### Proposed shape
+### What was tested
 
-1. **Off by default.** A collector flag `-scrub-hw-predrop`, scrub mode
-   only, and only for rules with action `DROP`. Never for `RATE_LIMIT`
-   (hardware rate limits are not comparable) or `PASS`.
-2. **Software stays authoritative.** Every hardware rule is also installed in
-   `xdp_scrub` as today. Hardware is an accelerator only: if a hardware
-   install fails or the table is full, the rule still applies in XDP.
-3. **Translate only exact equivalents.** A rule whose match cannot be
-   expressed exactly stays software-only. This covers source or destination
-   port ranges that would expand to more than a few entries, packet length,
-   fragment flags, and TCP flag masks the NIC does not support. No widening
-   and no approximation, ever: a wider hardware match drops legitimate
-   traffic.
-4. **Bounded and owned.**
-   - A configurable cap, below the NIC's documented capacity.
-   - Rules tagged by priority/chain (tc) or location range (ntuple), so the
-     collector only touches its own entries.
-   - Removal on rule expiry, on `COMMAND_SET_RULES` removal, on collector
-     stop and on startup (stale entries from a crash).
-5. **Observable.** Hardware rule counters (`tc -s filter show`; ntuple has
-   none on most drivers) are exported next to
-   `packetyeeter_scrub_rule_matches_total`. Hardware-dropped packets never
-   reach XDP, so the XDP counters and fingerprints stop seeing them. The
-   controller must read both, or it will think an attack ended
-   ([attack end is the controller's call](operations.md#decision-stream-for-controllers)).
-6. **Dry-run and monitor mode** install no hardware drops.
-
-### Safety analysis
-
-- **False positives.** The risk is the same as the software rule, provided
-  translation is exact. The new risk is NIC-specific match semantics:
-  - masks: ixgbe expects inverted masks;
-  - flow types: a `udp4` ntuple rule does not match IP fragments without
-    ports, while the software rule might.
-
-  Mitigation: a per-driver translation test against the software matcher on
-  generated packets, using `BPF_PROG_TEST_RUN` on one side and a NIC loopback
-  test on the other.
-- **Losing visibility.** Fingerprints and per-source rate state no longer see
-  dropped traffic. This is acceptable for confirmed attack signatures, and is
-  why the feature is DROP-only and opt-in.
-- **Firmware and driver bugs.** Offload behaviour varies by firmware version.
-  Side effects to watch:
-  - turning `ntuple` off flushes every rule;
-  - changing a flow type's input set requires removing all its rules;
-  - Intel aRFS/ATR share the Flow Director.
-
-  Gate per driver, and refuse to enable when `hw-tc-offload`/`ntuple` cannot
-  be set without changing other offloads.
-- **Stale rules after a crash.** A killed collector leaves hardware drops in
-  place, unlike XDP, which detaches with the process. The startup cleanup and
-  a documented `tc filter del dev <outside> ingress pref <n>` recovery cover
-  this. It is the strongest argument for keeping the feature opt-in.
-- **Capacity exhaustion during an attack.** Fall back to software for the
-  overflow, smallest-prefix-first or by priority, and count it.
+- The translation against a model of XDP's matching, with random rules and packets
+  (`go test ./pkg/collector/hwdrop`).
+- The filters in a Linux 7.0 kernel, matching in software on a veth pair, and with
+  the real `mlx5_core` driver on an emulated ConnectX card
+  (`make e2e-hwdrop-test`). The emulated card matches and counts, but it says
+  nothing about speed, table sizes or what real firmware does.
+- **Not on a real card yet**, so the rate at which a card drops is not known here.
 
 ## Sources
 

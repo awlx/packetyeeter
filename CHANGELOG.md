@@ -1,5 +1,20 @@
 # PacketYeeter Changelog
 
+## 2026-12-31 - Drop simple rules in the network card
+
+- New collector flag `-scrub-hw-predrop`, off by default: `DROP` rules are also
+  installed as filters in the network card, so their packets cost no CPU time. Only
+  `mlx5_core` cards with `hw-tc-offload` on, only rules that the card can match
+  exactly, and XDP keeps every rule. `-scrub-hw-predrop-min-pps` limits it to rules
+  that drop at least that many packets/s. Not tested on a real card yet.
+- The existing drop counters include what the card drops. New
+  `packetyeeter_scrub_hw_*` metrics show it on its own, and `ScrubDestination` and
+  `RuleCounters` have a new field `hardware_packets`. Fingerprints do not see these
+  packets.
+- If the collector is killed, the filters stay in the card and go on dropping until
+  the next start, or until they are removed by hand.
+- See [docs/operations.md](docs/operations.md#drops-in-the-network-card).
+
 ## 2026-12-31 - Exact scrub totals in floods from random sources
 
 - New `-fingerprint-exact-totals`, off by default. Once a flood has filled the
