@@ -143,8 +143,10 @@ compare_speeds() { # LABEL BASE_FILE NEW_FILE
       printf "%-24s %9s %9s %8s\n", "ns/packet (net)", "base", "new", "change"
       for (i = 1; i <= n; i++) {
         c = order[i]
-        if (c == "control") continue
-        b = best["base", c] - best["base", "control"]; v = best["new", c] - best["new", "control"]
+        if (c ~ /^control/) continue
+        # The generator does more work for some scenarios, which then have their own control.
+        ctl = ("control-" c) in seen ? "control-" c : "control"
+        b = best["base", c] - best["base", ctl]; v = best["new", c] - best["new", ctl]
         bad = v > b * (1 + pct / 100) + slack
         printf "%-24s %9.0f %9.0f %+7.0f%%%s\n", c, b, v, (v / b - 1) * 100, bad ? "  SLOWER" : ""
         failed += bad; cases++

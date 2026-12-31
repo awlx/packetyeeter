@@ -418,6 +418,7 @@ type speedCase struct {
 	warm             int // packets before measuring, to fill LRU maps
 	control          bool
 	connections      uint32 // tracked, and the packets get random ports and sequence numbers
+	cookies          bool   // challenge every SYN of pkt
 	seed             func(t *testing.T, m *pyebpf.Maps)
 }
 
@@ -482,6 +483,8 @@ func speedCases() []speedCase {
 		{name: "udp-flood-64-dsts", cpus: 4, srcMask: flood, dstMask: 0x3f, pkt: udp, warm: 3500000},
 		{name: "udp-flood-64-dsts-ports", cpus: 4, srcMask: flood, dstMask: 0x3f, portMask: 0xffff, pkt: udp, warm: 3500000},
 		{name: "syn-flood", cpus: 4, srcMask: flood, pkt: tcp(tcpSYN), warm: 800000},
+		{name: "control-syn-flood-cookies", cpus: 4, srcMask: flood, pkt: tcp(tcpSYN), control: true, cookies: true},
+		{name: "syn-flood-cookies", cpus: 4, srcMask: flood, pkt: tcp(tcpSYN), warm: 800000, cookies: true, seed: verifySources},
 		{name: "32-rules-miss-port", cpus: 1, srcMask: pool, pkt: udp, seed: func(t *testing.T, m *pyebpf.Maps) { speedRules(t, m, missPort, 32) }},
 		{name: "32-rules-miss-source", cpus: 1, pkt: udp, seed: func(t *testing.T, m *pyebpf.Maps) { speedRules(t, m, missSource, 32) }},
 		{name: "rule-drop-flood", cpus: 1, srcMask: flood, pkt: udp, seed: func(t *testing.T, m *pyebpf.Maps) {
@@ -504,13 +507,39 @@ func speedCases() []speedCase {
 	}
 }
 
+// verifySources fills the table of verified sources with clients that are not
+// part of the flood. It writes the table only, so their bits in syncookie_seen
+// (2.4% of all) stay clear.
+func verifySources(t *testing.T, m *pyebpf.Maps) {
+	t.Helper()
+	var ts unix.Timespec
+	if err := unix.ClockGettime(unix.CLOCK_MONOTONIC, &ts); err != nil {
+		t.Fatal(err)
+	}
+	keys, times := make([][4]byte, 100000), make([]uint64, 100000)
+	for i := range keys {
+		binary.BigEndian.PutUint32(keys[i][:], 12<<24|uint32(i))
+		times[i] = uint64(ts.Nano())
+	}
+	if _, err := m.SynCookieVerifiedV4.BatchUpdate(keys, times, nil); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestScrubRegressSpeed(t *testing.T) {
 	env := regressSetup(t, "YEET_REGRESS_SPEED")
 	const packets, rounds = 400000, 5
 	for _, c := range speedCases() {
 		t.Run(c.name, func(t *testing.T) {
-			l := env.load(t, false, c.connections)
+			l := env.load(t, c.cookies, c.connections)
 			m := l.GetMaps()
+			synLen := uint32(0)
+			if c.cookies {
+				synLen = uint32(len(c.pkt))
+				if err := m.SetSynCookies(pyebpf.SynCookieConfig{Mode: pyebpf.SynCookiesOn, Style: pyebpf.SynCookieStyleOOS, SynPPS: 1, TTL: time.Hour}); err != nil {
+					t.Fatal(err)
+				}
+			}
 			if err := newRuleEngineReset(m); err != nil {
 				t.Fatal(err)
 			}
@@ -527,7 +556,7 @@ func TestScrubRegressSpeed(t *testing.T) {
 			if c.control {
 				noCall = 1
 			}
-			for name, v := range map[string]uint32{"src_base": 11 << 24, "src_mask": c.srcMask, "dst_base": 0xc6120000, "dst_mask": c.dstMask, "port_mask": c.portMask, "no_call": noCall, "random_tcp": randomTCP} {
+			for name, v := range map[string]uint32{"src_base": 11 << 24, "src_mask": c.srcMask, "dst_base": 0xc6120000, "dst_mask": c.dstMask, "port_mask": c.portMask, "no_call": noCall, "random_tcp": randomTCP, "syn_len": synLen} {
 				if err := spec.Variables[name].Set(v); err != nil {
 					t.Fatal(err)
 				}
@@ -547,6 +576,16 @@ func TestScrubRegressSpeed(t *testing.T) {
 			best := math.Inf(1)
 			for range rounds {
 				best = min(best, run(packets/cpus))
+			}
+			if c.cookies && !c.control {
+				st, err := m.ReadSynCookieStats()
+				if err != nil {
+					t.Fatal(err)
+				}
+				want := uint64((max(c.warm/cpus, packets/4) + rounds*(packets/cpus)) * cpus)
+				if got := st[0][slices.Index(pyebpf.SynCookieEventNames, "challenge")]; got < want {
+					t.Fatalf("%d of %d SYNs challenged", got, want)
+				}
 			}
 			fmt.Fprintf(env.out, "%s %.1f\n", c.name, best)
 			t.Logf("%.1f ns/packet on %d CPU(s)", best, cpus)

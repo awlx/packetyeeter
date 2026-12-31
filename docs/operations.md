@@ -1757,8 +1757,15 @@ the cap count as `suppressed` instead of `dry_run`.
 
 Cost: SYNs and answer candidates take a few map lookups; a challenge rewrites
 the received frame in place. The verified-source maps preallocate 262,144
-entries per family (about 42 MiB together), plus 128 KiB per possible CPU for
-the auto-mode rates. With `-scrub-syn-cookies off` the verifier removes the
+entries per family (about 42 MiB together), plus 1 MiB for a summary of them and
+128 KiB per possible CPU for the auto-mode rates. The summary tells for most
+unverified sources that they are not in the maps, which saves a slow lookup per
+SYN of a flood from random sources. It works for up to a few hundred thousand
+sources verified per TTL, IPv4 and IPv6 together. Beyond that, for example when
+one host answers from very many addresses of its IPv6 /64, a SYN costs about as
+much as without the summary, but who is challenged stays the same. If the TTL is
+raised at runtime, sources whose old TTL had already run out may be challenged
+once more. With `-scrub-syn-cookies off` the verifier removes the
 code and the maps shrink to one entry.
 
 Rollout: run `-dry-run -scrub-syn-cookies auto` first. Nothing is answered or

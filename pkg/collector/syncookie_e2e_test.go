@@ -9,9 +9,14 @@ package collector
 import (
 	"bytes"
 	"encoding/binary"
+	"errors"
+	"fmt"
+	"math/bits"
+	"math/rand"
 	"net"
 	"net/netip"
 	"runtime"
+	"sync"
 	"testing"
 	"time"
 
@@ -430,6 +435,137 @@ func TestScrubSynCookieAllowlistAndTTL(t *testing.T) {
 	time.Sleep(1100 * time.Millisecond)
 	if _, _, flags := runTX(t, prog, syn); flags != tcpSYN|tcpACK {
 		t.Fatal("source not challenged again after the TTL")
+	}
+}
+
+// seenBits counts the bits in the words of prog's syncookie_seen that were last
+// set in second since (CLOCK_MONOTONIC) or later.
+func seenBits(t *testing.T, prog *cebpf.Program, since uint64) int {
+	t.Helper()
+	info, err := prog.Info()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ids, _ := info.MapIDs()
+	for _, id := range ids {
+		m, err := cebpf.NewMapFromID(id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer m.Close()
+		if mi, err := m.Info(); err != nil {
+			t.Fatal(err)
+		} else if mi.Name != "syncookie_seen" {
+			continue
+		}
+		keys, words := make([]uint32, m.MaxEntries()), make([]uint64, m.MaxEntries())
+		if _, err := m.BatchLookup(new(cebpf.MapBatchCursor), keys, words, nil); err != nil && !errors.Is(err, cebpf.ErrKeyNotExist) {
+			t.Fatal(err)
+		}
+		n := 0
+		for _, w := range words {
+			if w>>32 >= since {
+				n += bits.OnesCount32(uint32(w))
+			}
+		}
+		return n
+	}
+	t.Fatal("program has no syncookie_seen map")
+	return 0
+}
+
+// Every source that answers must pass afterwards, however many share a word of
+// syncookie_seen.
+func TestScrubSynCookieManySources(t *testing.T) {
+	for _, f := range scFamilies {
+		t.Run(f.name, func(t *testing.T) {
+			cfg := ebpf.SynCookieConfig{Mode: ebpf.SynCookiesOn, TTL: time.Hour}
+			m, prog := loadSynCookieScrub(t, cfg)
+			// Random, because the hash spreads regular addresses so evenly that
+			// they share no words.
+			hosts := rand.New(rand.NewSource(1)).Perm(1 << 20)
+			syn := func(i int) tcpSeg {
+				b := f.client.AsSlice()
+				binary.BigEndian.PutUint32(b[len(b)-4:], 11<<24|uint32(hosts[i]))
+				src, _ := netip.AddrFromSlice(b)
+				h := uint32(i) * 0x9E3779B1
+				return tcpSeg{src: src, dst: f.dst, sport: uint16(h>>16) | 1024, dport: 443, seq: ^h, flags: tcpSYN, options: synOptions}
+			}
+			// The verdict of prog, and the reply.
+			do := func(s tcpSeg) (uint32, []byte, error) {
+				frame := s.frame()
+				opts := &cebpf.RunOptions{Data: frame, DataOut: make([]byte, len(frame))}
+				ret, err := prog.Run(opts)
+				return ret, opts.DataOut, err
+			}
+			verify := func(from, to int) {
+				t.Helper()
+				const workers = 4
+				errs := make([]error, workers)
+				var wg sync.WaitGroup
+				for w := range workers {
+					wg.Go(func() {
+						for i := from + w; i < to; i += workers {
+							s := syn(i)
+							ret, out, err := do(s)
+							if err != nil || ret != xdpTX {
+								errs[w] = fmt.Errorf("SYN %d: verdict %d, %v, want XDP_TX", i, ret, err)
+								return
+							}
+							ack := binary.BigEndian.Uint32(out[len(out)-12:])
+							rst := tcpSeg{src: s.src, dst: s.dst, sport: s.sport, dport: s.dport, seq: ack, flags: tcpRST}
+							if ret, _, err := do(rst); err != nil || ret != xdpDrop {
+								errs[w] = fmt.Errorf("answer %d: verdict %d, %v, want XDP_DROP", i, ret, err)
+								return
+							}
+						}
+					})
+				}
+				wg.Wait()
+				if err := errors.Join(errs...); err != nil {
+					t.Fatal(err)
+				}
+			}
+			wantPassed := func(from, to int) {
+				t.Helper()
+				for i := from; i < to; i++ {
+					if ret, _, err := do(syn(i)); err != nil || ret == xdpDrop || ret == xdpTX {
+						t.Fatalf("SYN from verified source %d: verdict %d, %v, want it forwarded", i, ret, err)
+					}
+				}
+			}
+			const n = 20000
+			for i := n; i < n+500; i++ { // checks the reply's checksums
+				runTX(t, prog, syn(i))
+			}
+			verify(0, n)
+			wantPassed(0, n)
+
+			if got := seenBits(t, prog, 0); got < n*9/10 || got > n {
+				t.Fatalf("%d bits set for %d sources", got, n)
+			}
+
+			// Words set longer ago than the TTL start over: of the 400 set
+			// next, about 60 also have an old bit.
+			cfg.TTL = time.Second
+			if err := m.SetSynCookies(cfg); err != nil {
+				t.Fatal(err)
+			}
+			time.Sleep(2100 * time.Millisecond)
+			var now unix.Timespec
+			if err := unix.ClockGettime(unix.CLOCK_MONOTONIC, &now); err != nil {
+				t.Fatal(err)
+			}
+			verify(n-200, n+200)
+			if got := seenBits(t, prog, uint64(now.Sec)); got > 400 {
+				t.Fatalf("%d bits set for 400 sources, so old ones were kept", got)
+			}
+			cfg.TTL = time.Hour
+			if err := m.SetSynCookies(cfg); err != nil {
+				t.Fatal(err)
+			}
+			wantPassed(n-200, n+200)
+		})
 	}
 }
 
