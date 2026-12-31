@@ -27,8 +27,10 @@ type LoaderConfig struct {
 	FingerprintSample uint32
 
 	FingerprintDropSample uint32
-	HandshakeMinSYNs      uint32
-	HandshakeMaxAge       time.Duration
+	// See loader.go.
+	FingerprintExactTotals bool
+	HandshakeMinSYNs       uint32
+	HandshakeMaxAge        time.Duration
 
 	RouteCache bool
 }

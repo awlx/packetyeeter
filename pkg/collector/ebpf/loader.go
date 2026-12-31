@@ -48,6 +48,9 @@ type LoaderConfig struct {
 	// The same for the fingerprints of dropped packets; the higher of the two
 	// applies to them.
 	FingerprintDropSample uint32
+	// Count packets that find the fingerprint map full with less detail,
+	// instead of only as overflow.
+	FingerprintExactTotals bool // scrub mode only
 
 	// Scrub mode only: of sources sending at most this many SYNs per second,
 	// only one in 16 handshakes is tracked; 0 tracks all.
@@ -169,14 +172,18 @@ func (l *Loader) Load() error {
 		}
 	}
 
-	// The fingerprint maps preallocate per-CPU values (3 MiB per CPU for
-	// all); shrink them when nothing reads them.
+	// The fingerprint maps preallocate per-CPU values (2 MiB per CPU for the
+	// first two, 1 MiB for the others); shrink those that are not used.
+	var unusedFPs []string
 	if l.cfg.Mode != ModeScrub || !l.cfg.Fingerprints {
-		for _, name := range []string{"fingerprints_a", "fingerprints_b", "fingerprints_nosrc_a", "fingerprints_nosrc_b",
-			"fingerprints_dst_a", "fingerprints_dst_b"} {
-			if m, ok := spec.Maps[name]; ok {
-				m.MaxEntries = 1
-			}
+		unusedFPs = append(unusedFPs, "fingerprints_a", "fingerprints_b")
+	}
+	if len(unusedFPs) > 0 || !l.cfg.FingerprintExactTotals {
+		unusedFPs = append(unusedFPs, "fingerprints_nosrc_a", "fingerprints_nosrc_b", "fingerprints_dst_a", "fingerprints_dst_b")
+	}
+	for _, name := range unusedFPs {
+		if m, ok := spec.Maps[name]; ok {
+			m.MaxEntries = 1
 		}
 	}
 
@@ -321,6 +328,10 @@ func (l *Loader) configureScrubSpec(spec *ebpf.CollectionSpec) error {
 	} else if m, ok := spec.Maps["route_cache"]; ok {
 		m.MaxEntries = 1
 	}
+	var exactTotals uint32
+	if l.cfg.FingerprintExactTotals {
+		exactTotals = 1
+	}
 	var keys [scrubHashKeys]uint64
 	if err := binary.Read(rand.Reader, binary.NativeEndian, &keys); err != nil {
 		return fmt.Errorf("scrub hash keys: %w", err)
@@ -332,6 +343,7 @@ func (l *Loader) configureScrubSpec(spec *ebpf.CollectionSpec) error {
 		"scrub_hash_keys":           keys,
 		"scrub_fp_sample_mask":      fpMask,
 		"scrub_fp_drop_sample_mask": fpDropMask,
+		"scrub_fp_exact_totals":     exactTotals,
 		"scrub_route_cache":         routeCache,
 	} {
 		v, ok := spec.Variables[name]

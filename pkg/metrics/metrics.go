@@ -438,7 +438,7 @@ var (
 			"admitted (second packet, the connection is remembered now), unestablished (of no known connection; dropped or only counted, as the rule says)",
 		[]string{"family", "event"}, nil)
 	ScrubFingerprintOverflowDesc = prometheus.NewDesc("packetyeeter_scrub_fingerprint_overflow_total",
-		"Packets in no fingerprint and no destination total, usually because all active fingerprint maps were full",
+		"Packets not fingerprinted because the active fingerprint map was full",
 		nil, nil)
 	// Registered only by scrub collectors, so not promauto.
 	ScrubFingerprintBuckets = prometheus.NewGauge(prometheus.GaugeOpts{

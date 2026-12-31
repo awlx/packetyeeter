@@ -50,7 +50,8 @@ func (k FingerprintKey) SrcNetIP() net.IP {
 }
 
 // FingerprintDetail says which parts of a FingerprintKey are set. A packet is
-// counted in one bucket, the most detailed one there was room for.
+// counted in one bucket, the most detailed one there was room for. All but
+// FingerprintFull need LoaderConfig.FingerprintExactTotals.
 type FingerprintDetail uint8
 
 const (
@@ -66,7 +67,7 @@ type Fingerprint struct {
 	Packets uint64
 	Bytes   uint64
 	Syns    uint64 // TCP SYNs without ACK, included in Packets
-	Sample  uint32 // one in N packets was counted, and the counts scaled up by N; for tests
+	Sample  uint32 // one in N packets was counted, and the counts scaled up by N
 }
 
 // fpCounter mirrors struct fp_counter.
@@ -242,8 +243,8 @@ func sumFingerprints(keys []FingerprintKey, perCPU []fpCounter, cpus int) []Fing
 	return out
 }
 
-// FingerprintOverflow returns the packets not fingerprinted because all active
-// maps or their buckets were full (or an insert failed), summed over CPUs.
+// FingerprintOverflow returns the packets not fingerprinted because the
+// active maps or their buckets were full (or an insert failed), summed over CPUs.
 func (m *Maps) FingerprintOverflow() (uint64, error) {
 	if m.FPOverflow == nil {
 		return 0, errors.New("fingerprint_overflow map not loaded")

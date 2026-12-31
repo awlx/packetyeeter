@@ -2844,7 +2844,7 @@ struct fp_key {
 
 // syns are the TCP SYNs without ACK among the packets. Not part of the key, so
 // that they do not take buckets of their own. sample is the rate (one in N) that
-// packets was scaled up by last; only tests read it. Kept to 16 bytes: at 24, a flood that a rule
+// packets was scaled up by last. Kept to 16 bytes: at 24, a flood that a rule
 // drops costs about 5% more, since some counters span two cache lines. packets
 // cannot wrap, see fp_add, and is never below syns; 2^32 packets of at most 65535
 // bytes fit in 48 bits.
@@ -2869,8 +2869,8 @@ struct {
     __type(value, struct fp_counter);
 } fingerprints_b SEC(".maps");
 
-// What finds no room above goes into smaller maps with less detail, so that a
-// flood from random senders costs detail, not packets: first without the source
+// With -fingerprint-exact-totals, what finds no room above goes into smaller maps
+// with less detail, so that a flood from random senders costs detail, not packets: first without the source
 // network, then, as random ports fill that map too, only per destination and
 // verdict.
 #define FP_REST_SIZE 16384
@@ -2950,6 +2950,10 @@ static __always_inline int fp_bump(void *map, struct fp_key *k, struct fp_overfl
     return fp_insert(map, k, o, level, len, gen, packets, syns);
 }
 
+// Set by the loader. While 0, packets without a bucket only count as overflow, and
+// the verifier prunes the rest.
+volatile const __u32 scrub_fp_exact_totals = 0;
+
 // Counts the packets once, with as much detail as there is room for. packets and
 // len are already scaled up by the sampling rate, so packets is that rate.
 static __always_inline void fp_count(void *full, void *nosrc, void *dst, struct fp_key *k, __u64 len, __u32 gen,
@@ -2963,6 +2967,10 @@ static __always_inline void fp_count(void *full, void *nosrc, void *dst, struct 
         return;
     if (!c && fp_insert(full, k, o, 0, len, gen, packets, syns))
         return;
+    if (!scrub_fp_exact_totals) {
+        o->packets += packets;
+        return;
+    }
     k->src_net[0] = 0;
     k->src_net[1] = 0;
     if (fp_bump(nosrc, k, o, 1, len, gen, packets, syns))

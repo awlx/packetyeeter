@@ -653,8 +653,9 @@ message ScrubFingerprint {
   uint32 size_bucket = 5;       // IP total length: 0 <128, 1 <256, 2 <512, 3 <1024, 4 >=1024
   uint32 ttl_bucket = 6;        // TTL / 32 (0-7)
   // Source /24 or /48 network address. Empty for packets counted for all sources
-  // together: those of no known connection (see unestablished), and those of new
-  // senders once a flood has filled the fingerprint map.
+  // together: those of no known connection (see unestablished), and with
+  // -fingerprint-exact-totals those of new senders once a flood has filled the
+  // fingerprint map.
   bytes src_net = 7;
   bool dropped = 8;
   uint64 packets = 9;
@@ -667,9 +668,10 @@ message ScrubFingerprint {
 }
 
 // ScrubDestination is what a scrub collector saw for one destination over one
-// interval, all buckets together. They include packets that no ScrubFingerprint
-// reports, as in a flood from random sources and ports. With sampling they are
-// scaled up. They can be too low in a flood over thousands of destinations.
+// interval, all buckets together. During a flood that fills the fingerprint map
+// the numbers are estimates, unless the collector runs with
+// -fingerprint-exact-totals; they then include packets that no ScrubFingerprint
+// reports.
 message ScrubDestination {
   bytes dst_ip = 1;
   uint64 packets = 2;

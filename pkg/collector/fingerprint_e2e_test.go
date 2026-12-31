@@ -209,18 +209,68 @@ func TestScrubFingerprintSyn(t *testing.T) {
 			t.Errorf("bucket %+v: %d packets, %d SYNs; want 4 and 2", fp.Key, fp.Packets, fp.Syns)
 		}
 	}
-	for _, d := range destinationTotals(fps, time.Second, 10) {
+	for _, d := range destinationTotals(fps, 0, time.Second, 10) {
 		if d.Packets != 4 || d.SynPackets != 2 {
 			t.Errorf("totals = %v, want 2 SYNs of 4 packets", d)
 		}
 	}
 }
 
-// Random /24s fill the map; what does not fit is counted without its source, and
-// the next generation must start fresh.
+// Random /24s fill the map; the overflow counter must account for every
+// packet that did not fit, and the next generation must start fresh.
 func TestScrubFingerprintMapFull(t *testing.T) {
 	l, prog := loadScrubForTest(t, true)
 	maps := l.GetMaps()
+	f := newFingerprinter(maps)
+	if err := f.start(); err != nil {
+		t.Fatal(err)
+	}
+	pkt := fpPacket{dst: net.ParseIP("192.0.2.10"), proto: 17, ttl: 64, sport: 1, dport: 53, payload: 32}
+	const extra = 5000
+	total := ebpf.FingerprintMapSize + extra
+	// Distinct /24s: 10.0.0.0/8 has 65536 of them, so use two /8s.
+	for i := range total {
+		pkt.src = net.IPv4(byte(10+i>>16), byte(i>>8), byte(i), byte(rand.IntN(256)))
+		runPacket(t, prog, pkt.frame())
+	}
+	over, err := maps.FingerprintOverflow()
+	if err != nil {
+		t.Fatal(err)
+	}
+	fps, _, err := f.flip()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var counted uint64
+	for _, fp := range fps {
+		counted += fp.Packets
+	}
+	t.Logf("%d buckets, %d packets counted, %d overflowed", len(fps), counted, over)
+	if over < extra || counted+over != uint64(total) {
+		t.Errorf("counted %d + overflow %d, want %d with overflow >= %d", counted, over, total, extra)
+	}
+	if len(fps) > ebpf.FingerprintMapSize {
+		t.Errorf("%d buckets exceed the map size", len(fps))
+	}
+
+	// The drained map takes new buckets again once it is active.
+	if _, _, err := f.flip(); err != nil {
+		t.Fatal(err)
+	}
+	pkt.src = net.ParseIP("198.51.100.1")
+	runPacket(t, prog, pkt.frame())
+	fps, _, err = f.flip()
+	if err != nil || len(fps) != 1 {
+		t.Errorf("after drain: %d buckets, err %v; want 1", len(fps), err)
+	}
+	if after, _ := maps.FingerprintOverflow(); after != over {
+		t.Errorf("overflow rose from %d to %d with a drained map", over, after)
+	}
+}
+
+// The same with exact totals: what does not fit is counted without its source.
+func TestScrubFingerprintExactMapFull(t *testing.T) {
+	prog, maps := loadScrub(t, ebpf.LoaderConfig{Fingerprints: true, FingerprintExactTotals: true})
 	f := newFingerprinter(maps)
 	if err := f.start(); err != nil {
 		t.Fatal(err)
@@ -284,7 +334,7 @@ func TestScrubFingerprintRandomFlood(t *testing.T) {
 }
 
 func testRandomFlood(t *testing.T, dropSample uint32, intervals int) {
-	prog, maps := loadScrub(t, ebpf.LoaderConfig{Fingerprints: true, FingerprintDropSample: dropSample})
+	prog, maps := loadScrub(t, ebpf.LoaderConfig{Fingerprints: true, FingerprintExactTotals: true, FingerprintDropSample: dropSample})
 	if err := maps.ConfigMap.Put(uint32(2), uint32(math.MaxUint32)); err != nil { // no UDP rate limit
 		t.Fatal(err)
 	}
@@ -376,7 +426,7 @@ func testRandomFlood(t *testing.T, dropSample uint32, intervals int) {
 				t.Errorf("no buckets of detail %d: the flood does not fill the maps", detail)
 			}
 		}
-		totals := destinationTotals(fps, elapsed, 256)
+		totals := destinationTotals(fps, 0, elapsed, 256)
 		if len(totals) != dsts+2 {
 			t.Errorf("%d destinations, want %d", len(totals), dsts+2)
 		}
@@ -429,8 +479,7 @@ func TestScrubFingerprintUnestablishedMapFull(t *testing.T) {
 // Once a flood spread over many addresses fills every map, the packets of further
 // destinations are lost and counted as such.
 func TestScrubFingerprintAllMapsFull(t *testing.T) {
-	l, prog := loadScrubForTest(t, true)
-	maps := l.GetMaps()
+	prog, maps := loadScrub(t, ebpf.LoaderConfig{Fingerprints: true, FingerprintExactTotals: true})
 	f := newFingerprinter(maps)
 	if err := f.start(); err != nil {
 		t.Fatal(err)
@@ -458,11 +507,57 @@ func TestScrubFingerprintAllMapsFull(t *testing.T) {
 	}
 }
 
-// A bucket that reaches 2^32 packets on one CPU keeps its count, and the rest are
-// counted without their source.
+// A bucket that reaches 2^32 packets on one CPU keeps its count, and the rest go
+// to the overflow counter.
 func TestScrubFingerprintBucketFull(t *testing.T) {
 	l, prog := loadScrubForTest(t, true)
 	maps := l.GetMaps()
+	f := newFingerprinter(maps)
+	if err := f.start(); err != nil {
+		t.Fatal(err)
+	}
+	pkt := fpPacket{src: net.ParseIP("198.51.100.1"), dst: net.ParseIP("192.0.2.10"), proto: 17, ttl: 64, sport: 1, dport: 53, payload: 32}
+	runPacket(t, prog, pkt.frame())
+
+	type counter struct { // struct fp_counter
+		Packets, Syns uint32
+		BytesSample   uint64
+	}
+	var key ebpf.FingerprintKey
+	var perCPU []counter
+	if it := maps.FingerprintsA.Iterate(); !it.Next(&key, &perCPU) {
+		t.Fatalf("no bucket: %v", it.Err())
+	}
+	for i := range perCPU {
+		perCPU[i] = counter{Packets: math.MaxUint32 - 2, BytesSample: 1<<48 | 1000}
+	}
+	if err := maps.FingerprintsA.Put(key, perCPU); err != nil {
+		t.Fatal(err)
+	}
+	for range 5 {
+		runPacket(t, prog, pkt.frame())
+	}
+	over, err := maps.FingerprintOverflow()
+	if err != nil {
+		t.Fatal(err)
+	}
+	fps, _, err := f.flip()
+	if err != nil || len(fps) != 1 {
+		t.Fatalf("%d buckets, err %v; want 1", len(fps), err)
+	}
+	seeded := uint64(len(perCPU)) * (math.MaxUint32 - 2)
+	if got := fps[0].Packets + over; got != seeded+5 {
+		t.Errorf("%d packets in the bucket and %d in the overflow counter, want %d in all", fps[0].Packets, over, seeded+5)
+	}
+	// Runs may land on different CPUs, each with room for two.
+	if fps[0].Packets == seeded || len(perCPU) == 1 && over != 3 {
+		t.Errorf("%d packets added to the bucket, %d to the overflow counter", fps[0].Packets-seeded, over)
+	}
+}
+
+// With exact totals, the rest are counted without their source.
+func TestScrubFingerprintExactBucketFull(t *testing.T) {
+	prog, maps := loadScrub(t, ebpf.LoaderConfig{Fingerprints: true, FingerprintExactTotals: true})
 	f := newFingerprinter(maps)
 	if err := f.start(); err != nil {
 		t.Fatal(err)
@@ -500,17 +595,25 @@ func TestScrubFingerprintBucketFull(t *testing.T) {
 	}
 }
 
-// Disabled fingerprints shrink the maps, and XDP never touches them.
+// Maps that are not used are shrunk, and XDP never touches them.
 func TestScrubFingerprintsOffShrinksMaps(t *testing.T) {
-	l, _ := loadScrubForTest(t, false)
-	m := l.GetMaps()
-	for _, fm := range []*cebpf.Map{m.FingerprintsA, m.FingerprintsB, m.FingerprintsNoSrcA, m.FingerprintsNoSrcB, m.FingerprintsDstA, m.FingerprintsDstB} {
-		info, err := fm.Info()
-		if err != nil {
-			t.Fatal(err)
-		}
-		if info.MaxEntries != 1 {
-			t.Errorf("%s max_entries = %d, want 1", info.Name, info.MaxEntries)
+	const full, rest = ebpf.FingerprintMapSize, ebpf.FingerprintRestSize
+	for _, tc := range []struct {
+		on, exact  bool
+		full, rest uint32
+	}{{false, false, 1, 1}, {false, true, 1, 1}, {true, false, full, 1}, {true, true, full, rest}} {
+		_, m := loadScrub(t, ebpf.LoaderConfig{Fingerprints: tc.on, FingerprintExactTotals: tc.exact})
+		for fm, want := range map[*cebpf.Map]uint32{
+			m.FingerprintsA: tc.full, m.FingerprintsB: tc.full,
+			m.FingerprintsNoSrcA: tc.rest, m.FingerprintsNoSrcB: tc.rest, m.FingerprintsDstA: tc.rest, m.FingerprintsDstB: tc.rest,
+		} {
+			info, err := fm.Info()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if info.MaxEntries != want {
+				t.Errorf("%+v: %s max_entries = %d, want %d", tc, info.Name, info.MaxEntries, want)
+			}
 		}
 	}
 }

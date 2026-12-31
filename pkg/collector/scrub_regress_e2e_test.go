@@ -75,6 +75,11 @@ func (e regressEnv) load(t *testing.T, cookies bool) *pyebpf.Loader {
 			}
 		}
 	}
+	if os.Getenv("YEET_REGRESS_EXACT_TOTALS") != "" {
+		if f := reflect.ValueOf(&cfg).Elem().FieldByName("FingerprintExactTotals"); f.IsValid() {
+			f.SetBool(true)
+		}
+	}
 	if os.Getenv("YEET_REGRESS_ROUTE_CACHE") != "" {
 		f := reflect.ValueOf(&cfg).Elem().FieldByName("RouteCache")
 		if !f.IsValid() {

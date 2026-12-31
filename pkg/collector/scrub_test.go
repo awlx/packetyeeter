@@ -96,6 +96,8 @@ func TestValidateModeConfig(t *testing.T) {
 		"host with sampling defaults": {func(c *Config) { host(c); c.ScrubHandshakeMinSYNs, c.FingerprintDropSample = 0, 1 }, true, 0},
 		"host with own gate":          {func(c *Config) { host(c); c.ScrubHandshakeMinSYNs, c.FingerprintDropSample = 20, 32 }, true, 2},
 		"route cache":                 {func(c *Config) { c.ScrubRouteCache = true }, true, 0},
+		"exact totals":                {func(c *Config) { c.FingerprintExactTotals = true }, true, 0},
+		"host with exact totals":      {func(c *Config) { host(c); c.FingerprintExactTotals = true }, true, 1},
 		"host with route cache":       {func(c *Config) { host(c); c.ScrubRouteCache = true }, true, 1},
 	} {
 		cfg := scrub

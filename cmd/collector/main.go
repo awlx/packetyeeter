@@ -43,6 +43,7 @@ func main() {
 		fpSample        = flag.Uint("fingerprint-sample", 1, "Scrub mode: count one in this many packets in the fingerprints and scale the counts up; a power of two up to 1024 (1 = all)")
 		fpDropSample    = flag.Uint("fingerprint-drop-sample", 1, "Scrub mode: like -fingerprint-sample, for dropped packets; the higher of the two applies to them (1 = as -fingerprint-sample)")
 		handshakeMin    = flag.Uint("scrub-handshake-min-syns", 0, "Scrub mode: track only one in 16 handshakes of sources that send at most this many SYNs per second, up to 1000; much cheaper under SYN floods, but hides slow attackers (0 = track all)")
+		fpExactTotals   = flag.Bool("fingerprint-exact-totals", false, "Scrub mode: once a flood fills the fingerprint map, count further packets with less detail instead of estimating the totals per destination; floods from random sources and ports cost more, and analyzers must be upgraded first")
 		routeCache      = flag.Bool("scrub-route-cache", false, "Scrub mode: reuse a destination's route and neighbour for up to 67 ms instead of looking them up for every packet; not for nodes with source-based routing or several stateful next hops")
 		analyzerAddr    = flag.String("analyzer-addr", "127.0.0.1:9090", "Analyzer gRPC address")
 		analyzerTLSCA   = flag.String("analyzer-tls-ca", "", "PEM CA bundle that verifies the analyzer's certificate; enables TLS. Re-read on change")
@@ -158,6 +159,8 @@ func main() {
 		FingerprintDropSample: uint32(min(*fpDropSample, math.MaxUint32)),
 		ScrubHandshakeMinSYNs: uint32(min(*handshakeMin, math.MaxUint32)),
 		ScrubRouteCache:       *routeCache,
+
+		FingerprintExactTotals: *fpExactTotals,
 	}
 
 	coll, err := collector.New(cfg, logger)

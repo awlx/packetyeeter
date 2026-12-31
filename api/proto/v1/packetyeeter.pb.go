@@ -3869,8 +3869,9 @@ type ScrubFingerprint struct {
 	SizeBucket  uint32                 `protobuf:"varint,5,opt,name=size_bucket,json=sizeBucket,proto3" json:"size_bucket,omitempty"` // IP total length: 0 <128, 1 <256, 2 <512, 3 <1024, 4 >=1024
 	TtlBucket   uint32                 `protobuf:"varint,6,opt,name=ttl_bucket,json=ttlBucket,proto3" json:"ttl_bucket,omitempty"`    // TTL / 32 (0-7)
 	// Source /24 or /48 network address. Empty for packets counted for all sources
-	// together: those of no known connection (see unestablished), and those of new
-	// senders once a flood has filled the fingerprint map.
+	// together: those of no known connection (see unestablished), and with
+	// -fingerprint-exact-totals those of new senders once a flood has filled the
+	// fingerprint map.
 	SrcNet          []byte `protobuf:"bytes,7,opt,name=src_net,json=srcNet,proto3" json:"src_net,omitempty"`
 	Dropped         bool   `protobuf:"varint,8,opt,name=dropped,proto3" json:"dropped,omitempty"`
 	Packets         uint64 `protobuf:"varint,9,opt,name=packets,proto3" json:"packets,omitempty"`
@@ -3999,9 +4000,10 @@ func (x *ScrubFingerprint) GetUnestablished() bool {
 }
 
 // ScrubDestination is what a scrub collector saw for one destination over one
-// interval, all buckets together. They include packets that no ScrubFingerprint
-// reports, as in a flood from random sources and ports. With sampling they are
-// scaled up. They can be too low in a flood over thousands of destinations.
+// interval, all buckets together. During a flood that fills the fingerprint map
+// the numbers are estimates, unless the collector runs with
+// -fingerprint-exact-totals; they then include packets that no ScrubFingerprint
+// reports.
 type ScrubDestination struct {
 	state          protoimpl.MessageState `protogen:"open.v1"`
 	DstIp          []byte                 `protobuf:"bytes,1,opt,name=dst_ip,json=dstIp,proto3" json:"dst_ip,omitempty"`

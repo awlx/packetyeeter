@@ -251,8 +251,6 @@ Time of `xdp_scrub` per packet, median of 3 runs of 6 s with 3 sender CPUs:
 Without the flag, the version before this feature and this one took 486 and
 485 ns (a), 492 and 506 ns (c0), and 480 and 494 ns (e3). Runs of `e0`, where
 nearly every packet brings a new fingerprint bucket, scatter from 720 to 925 ns.
-This was measured before such packets were
-[counted without their source](operations.md#fingerprints).
 
 Connections that are open when the rule comes, during a flood of 450,000
 random ACKs per second to the same address and port
