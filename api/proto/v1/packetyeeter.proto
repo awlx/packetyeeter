@@ -374,7 +374,9 @@ message PushRulesAck {
 
 message ListRulesRequest {
   string scope = 1; // empty: all scopes
-  bool include_counters = 2; // fill ListRulesResponse.counters
+  // Fill ListRulesResponse.counters: about 100 bytes per rule and collector. With
+  // thousands of rules, raise the client's receive limit (gRPC's default is 4 MiB).
+  bool include_counters = 2;
 }
 
 message ListRulesResponse {
@@ -386,7 +388,7 @@ message ListRulesResponse {
   bool enforcing = 2;
   // With include_counters: the last report of each connected scrub collector,
   // limited to the rules above. A collector is missing until its first report,
-  // or if it is too old to send any.
+  // or if it is too old to send any, or if the analyzer has no room for it.
   repeated ScrubRuleCounters counters = 3;
 }
 
@@ -699,15 +701,18 @@ message ScrubRuleCounters {
   // The collector runs with -dry-run: the dropped counts stay 0.
   bool dry_run = 4;
   // false: rules are all rules the collector holds, except TUNE rules, which
-  // match nothing. true: they are rules it no longer holds, with their last
-  // counts, sent once.
+  // match nothing. true: they are the last counts, sent once, of rules that were
+  // removed or changed. A changed rule is still held under the same id, with a
+  // later since.
   bool removed = 5;
   repeated RuleCounters rules = 6;
 }
 
 // RuleCounters counts since the collector installed the rule. They only grow
-// while since stays the same. A rule that is replaced by one with other
-// conditions, another action or another rate starts again at 0 with a new since.
+// while since stays the same. A rule that is replaced by one with another
+// destination, other conditions, another action or another rate starts again at 0
+// with a new since. So collector, scope, rule_id and since together identify a
+// count.
 message RuleCounters {
   string scope = 1;
   string rule_id = 2; // as pushed, without the scope

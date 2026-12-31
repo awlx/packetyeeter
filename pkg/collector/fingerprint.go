@@ -348,16 +348,13 @@ func (c *Collector) flushFingerprints() {
 }
 
 // offerSignal enqueues without evicting older signals: a burst of telemetry
-// must not push detection signals out of a full queue. It returns whether there
-// was room.
-func (c *Collector) offerSignal(signal *apiv1.Signal) bool {
+// must not push detection signals out of a full queue.
+func (c *Collector) offerSignal(signal *apiv1.Signal) {
 	select {
 	case c.signalQueue <- signal:
 		c.recordSignalQueued()
-		return true
 	default:
 		c.recordSignalDrop()
-		return false
 	}
 }
 

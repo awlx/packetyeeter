@@ -35,6 +35,7 @@ const slotGrace = time.Second
 
 type installedRule struct {
 	slot  uint16
+	dst   netip.Prefix // not in body, which the trie entry of dst refers to
 	body  ebpf.ScrubRule
 	since time.Time // when the slot, and so its counter, was taken
 }
@@ -204,7 +205,7 @@ func (e *ruleEngine) install(next map[string]*scrubrules.Rule, now time.Time) er
 		if r.IsTune() {
 			continue
 		}
-		if cur, ok := e.installed[id]; ok && cur.body == r.Body {
+		if cur, ok := e.installed[id]; ok && cur.dst == r.Dst && cur.body == r.Body {
 			slots[id] = cur.slot
 			continue
 		}
@@ -273,7 +274,7 @@ func (e *ruleEngine) commit(next map[string]*scrubrules.Rule, slots map[string]u
 		if r.IsTune() {
 			continue
 		}
-		ir := installedRule{slot: slots[id], body: r.Body, since: now}
+		ir := installedRule{slot: slots[id], dst: r.Dst, body: r.Body, since: now}
 		if cur, ok := e.installed[id]; ok && cur.slot == ir.slot {
 			ir.since = cur.since
 		}
@@ -434,6 +435,11 @@ func (c *Collector) runRuleExpiry() {
 	}
 }
 
+// ruleReportQueue is how many counter reports wait for the sender. They have a
+// queue of their own because detection signals push the oldest ones out of a full
+// signalQueue, and last counts are read only once.
+const ruleReportQueue = 8
+
 // maxRemovedSignalBytes keeps signals with removed rules, whose ids can be
 // long, far below the analyzer's 4 MiB receive limit. The installed rules fit in
 // one signal: their ids came in one message, under a limit of 3 MiB.
@@ -454,12 +460,13 @@ func (c *Collector) reportRuleCounters() {
 		c.Logger.WithError(err).Warn("Failed to read rule counters")
 	}
 	for len(removed) > 0 {
-		n, size := 0, 0
-		for n < len(removed) && (n == 0 || size < maxRemovedSignalBytes) {
-			size += len(removed[n].id) + 128
-			n++
+		n, size := 1, len(removed[0].id)+128
+		for ; n < len(removed); n++ {
+			if size += len(removed[n].id) + 128; size > maxRemovedSignalBytes {
+				break
+			}
 		}
-		if !c.offerSignal(c.ruleCounterSignal(removed[:n], true)) {
+		if !c.offerRuleReport(c.ruleCounterSignal(removed[:n], true)) {
 			c.rules.keepRemoved(removed)
 			break
 		}
@@ -469,8 +476,17 @@ func (c *Collector) reportRuleCounters() {
 		return // an empty list would say that there are no rules
 	}
 	// An empty list once, to say that the last rules are gone.
-	if (len(active) > 0 || c.ruleCountersSent) && c.offerSignal(c.ruleCounterSignal(active, false)) {
+	if (len(active) > 0 || c.ruleCountersSent) && c.offerRuleReport(c.ruleCounterSignal(active, false)) {
 		c.ruleCountersSent = len(active) > 0
+	}
+}
+
+func (c *Collector) offerRuleReport(sig *apiv1.Signal) bool {
+	select {
+	case c.ruleReports <- sig:
+		return true
+	default:
+		return false
 	}
 }
 

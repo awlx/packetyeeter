@@ -993,13 +993,24 @@ rule set from the analyzer. `yeetctl rules list -counters` shows the last ones,
   none either.
 
 A rule's counters go on when other rules change, or when only its `expires_at` or
-`priority` does. If its conditions, action or rate change, they start again at 0
-with a new `since`, as they do when the collector restarts. A second or more after
-a rule is gone or was changed, its last counts are sent once with `removed` set.
-They are lost if the connection to the analyzer breaks at that moment.
+`priority` does. If its destination, other conditions, action or rate change, they
+start again at 0 with a new `since`, as they do when the collector restarts. A
+second or more after a rule is gone or was changed, its last counts are sent once
+with `removed` set. For a changed rule they arrive after the first report with the
+new `since`, so a controller must tell counts apart by collector, scope, rule id
+and `since`, and not take `removed` to mean that no rule has that id any more.
+Last counts are lost if the connection to the analyzer breaks at that moment, if
+the collector stays disconnected while more than 8192 rules go, or if a
+controller is too slow for its buffer.
 
 Each collector counts for itself. `node` is its host name; `collector_id` changes
 when it reconnects.
+
+`ListRules` with `include_counters` returns about 100 bytes per rule and collector
+on top of the rules. gRPC clients refuse more than 4 MiB unless told otherwise, so
+with thousands of rules raise that limit (`grpc.MaxCallRecvMsgSize` in Go) or ask
+for one `scope`. A collector is missing there while the last counters of all
+collectors together would take more than 64 MiB.
 
 The counters take 512 KiB of kernel memory per possible CPU, allocated at start in
 scrub mode.
@@ -1419,8 +1430,9 @@ Each `Decision` is one of:
 - `rule_counters`: what each rule of a scrub collector matched and dropped since
   `since`, see [Rule counters](#rule-counters). With `removed` false it lists all
   rules the collector holds, and an unsent older report of the same collector is
-  replaced, so a slow controller gets only the latest. With `removed` true it
-  has the last counts of rules that are gone. `collector_id` and `node` are set
+  removed, so a slow controller gets only the latest. With `removed` true it
+  has the last counts of rules that are gone or were changed. Reports with invalid
+  timestamps, more dropped than matched or a rule listed twice are dropped. `collector_id` and `node` are set
   by the analyzer. Reports from collectors that are not sent rules
   (`-scrub-client-names`) are ignored.
 
@@ -1429,7 +1441,7 @@ Buffering and ordering: each subscriber has its own buffer of
 subscriber, so a slow controller cannot slow signal processing or command
 delivery. When a subscriber's buffer is full, its oldest decision is dropped
 and counted in `packetyeeter_watch_dropped_total`; other subscribers are
-unaffected. Each subscriber receives decisions in publish order, and all
+unaffected. New `rule_counters` are dropped too while 64 MiB of them wait. Each subscriber receives decisions in publish order, and all
 subscribers see the same order. There is no replay: a controller sees only
 what is published while it is connected, and on reconnect should rebuild its
 view from new decisions.

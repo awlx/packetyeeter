@@ -31,6 +31,10 @@ const (
 	// larger is a malformed or hostile signal, not a configuration choice.
 	maxFingerprintIntervalSeconds = 3600
 	maxWatchSubscriberNameLen     = 64
+
+	// maxWatchCounterBytes bounds the memory of the rule counters waiting for one
+	// subscriber: a report can be large, and the buffer only counts decisions.
+	maxWatchCounterBytes = 64 << 20
 )
 
 func init() {
@@ -121,18 +125,23 @@ type watchSubscriber struct {
 	head    int
 	n       int
 	dropped uint64
+
+	counterBytes int // size of the rule counters in ring
 }
 
 func (s *watchSubscriber) push(d *apiv1.Decision) {
 	s.mu.Lock()
-	if s.replaceCounters(d) {
+	s.removeOlderCounters(d)
+	size := counterBytes(d)
+	if s.counterBytes+size > maxWatchCounterBytes {
+		s.dropped++
 		s.mu.Unlock()
+		metrics.WatchDroppedTotal.Inc()
 		return
 	}
+	s.counterBytes += size
 	if s.n == len(s.ring) {
-		s.ring[s.head] = nil
-		s.head = (s.head + 1) % len(s.ring)
-		s.n--
+		s.popLocked()
 		s.dropped++
 		metrics.WatchDroppedTotal.Inc()
 	}
@@ -146,31 +155,56 @@ func (s *watchSubscriber) push(d *apiv1.Decision) {
 	}
 }
 
-// replaceCounters puts d in the place of an older, unsent report about the same
-// collector's rules, which it supersedes. Such a report can be large, and a slow
-// subscriber would otherwise collect one per collector and interval.
-func (s *watchSubscriber) replaceCounters(d *apiv1.Decision) bool {
+// removeOlderCounters removes an unsent report about the rules of the same
+// collector, which d supersedes. A slow subscriber would otherwise collect one
+// per collector and interval.
+func (s *watchSubscriber) removeOlderCounters(d *apiv1.Decision) {
 	c := d.GetRuleCounters()
 	if c == nil || c.GetRemoved() {
-		return false
+		return
 	}
+	at := func(i int) **apiv1.Decision { return &s.ring[(s.head+i)%len(s.ring)] }
 	for i := range s.n {
-		at := (s.head + i) % len(s.ring)
-		if old := s.ring[at].GetRuleCounters(); old != nil && !old.GetRemoved() && old.GetCollectorId() == c.GetCollectorId() {
-			s.ring[at] = d
-			return true
+		old := (*at(i)).GetRuleCounters()
+		if old == nil || old.GetRemoved() || old.GetCollectorId() != c.GetCollectorId() {
+			continue
 		}
+		s.counterBytes -= counterBytes(*at(i))
+		for ; i < s.n-1; i++ {
+			*at(i) = *at(i + 1)
+		}
+		*at(s.n - 1) = nil
+		s.n--
+		return
 	}
-	return false
+}
+
+// counterBytes is about how much memory the rule counters in d take, 0 if it has
+// none.
+func counterBytes(d *apiv1.Decision) int {
+	c := d.GetRuleCounters()
+	if c == nil {
+		return 0
+	}
+	size := 256
+	for _, r := range c.GetRules() {
+		size += 256 + len(r.GetScope()) + len(r.GetRuleId())
+	}
+	return size
 }
 
 func (s *watchSubscriber) pop() *apiv1.Decision {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.popLocked()
+}
+
+func (s *watchSubscriber) popLocked() *apiv1.Decision {
 	if s.n == 0 {
 		return nil
 	}
 	d := s.ring[s.head]
+	s.counterBytes -= counterBytes(d)
 	s.ring[s.head] = nil
 	s.head = (s.head + 1) % len(s.ring)
 	s.n--

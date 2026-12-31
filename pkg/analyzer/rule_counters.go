@@ -27,6 +27,7 @@ func (a *Analyzer) handleRuleCounters(collectorID string, cs *collectorStream, s
 	}
 	err := checkRuleCounters(c)
 	if err == nil {
+		discardUnknown(c)
 		// Set by the client, so not to be trusted.
 		c.CollectorId, c.Node = collectorID, cs.node
 		if a.watch != nil {
@@ -37,7 +38,7 @@ func (a *Analyzer) handleRuleCounters(collectorID string, cs *collectorStream, s
 		}
 	}
 	if err != nil && a.statusLog.allow(time.Now()) {
-		logrus.WithError(err).WithField("collector", collectorID).Warn("Dropping rule counters")
+		logrus.WithError(err).WithField("collector", collectorID).Warn("Rule counters of a collector not accepted or not kept")
 	}
 }
 
@@ -45,6 +46,10 @@ func checkRuleCounters(c *apiv1.ScrubRuleCounters) error {
 	if n := len(c.GetRules()); n > maxRuleCounters {
 		return fmt.Errorf("counters of %d rules, at most %d", n, maxRuleCounters)
 	}
+	if err := c.GetCountedAt().CheckValid(); err != nil {
+		return fmt.Errorf("counted_at: %w", err)
+	}
+	seen := make(map[[2]string]bool, len(c.GetRules()))
 	for _, r := range c.GetRules() {
 		if r.GetScope() == "" || strings.Contains(r.GetScope(), ruleScopeSep) || r.GetRuleId() == "" {
 			return errors.New("counters without a rule's scope and id")
@@ -52,17 +57,55 @@ func checkRuleCounters(c *apiv1.ScrubRuleCounters) error {
 		if r.GetDroppedPackets() > r.GetMatchedPackets() || r.GetDroppedBytes() > r.GetMatchedBytes() {
 			return errors.New("counters with more dropped than matched")
 		}
+		if err := r.GetSince().CheckValid(); err != nil {
+			return fmt.Errorf("since: %w", err)
+		}
+		// A rule can be gone twice, with different since.
+		key := [2]string{r.GetScope(), r.GetRuleId()}
+		if seen[key] && !c.GetRemoved() {
+			return errors.New("counters with a rule listed twice")
+		}
+		seen[key] = true
 	}
 	return nil
 }
 
+// discardUnknown removes fields this version does not know. They could make a
+// report of any size, and would be passed on.
+func discardUnknown(c *apiv1.ScrubRuleCounters) {
+	c.ProtoReflect().SetUnknown(nil)
+	c.GetCountedAt().ProtoReflect().SetUnknown(nil)
+	for _, r := range c.GetRules() {
+		r.ProtoReflect().SetUnknown(nil)
+		r.GetSince().ProtoReflect().SetUnknown(nil)
+	}
+}
+
+// storeRuleCounters keeps the counters of rules the analyzer holds, so that a
+// collector cannot fill the memory all of them share with made-up rules.
 func (a *Analyzer) storeRuleCounters(cs *collectorStream, c *apiv1.ScrubRuleCounters) error {
-	b, err := proto.Marshal(c)
+	ids := make([]string, len(c.GetRules()))
+	for i, r := range c.GetRules() {
+		ids[i] = r.GetScope() + ruleScopeSep + r.GetRuleId()
+	}
+	// c is published already, so it must not change any more.
+	kept := &apiv1.ScrubRuleCounters{CollectorId: c.CollectorId, Node: c.Node, CountedAt: c.CountedAt, DryRun: c.DryRun}
+	for i, held := range a.rules.has(ids) {
+		if held {
+			kept.Rules = append(kept.Rules, c.Rules[i])
+		}
+	}
+	b, err := proto.Marshal(kept)
 	if err != nil {
 		return err
 	}
-	return a.storeReport(cs, &scrubStatusReport{encoded: b, at: time.Now()},
+	err = a.storeReport(cs, &scrubStatusReport{encoded: b, at: time.Now()},
 		func(cs *collectorStream) *atomic.Pointer[scrubStatusReport] { return &cs.ruleCounters })
+	if err != nil {
+		cs.ruleCounters.Store(nil) // rather none than old ones
+		return fmt.Errorf("ListRules will not have them: %w", err)
+	}
+	return nil
 }
 
 // listRuleCounters returns the last counters of each connected scrub collector

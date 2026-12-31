@@ -1,6 +1,7 @@
 package collector
 
 import (
+	"context"
 	"errors"
 	"slices"
 	"strings"
@@ -8,6 +9,8 @@ import (
 	"time"
 
 	"github.com/sirupsen/logrus"
+	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/timestamppb"
 
 	apiv1 "PacketYeeter/api/proto/v1"
 	"PacketYeeter/pkg/collector/ebpf"
@@ -78,6 +81,30 @@ func TestRuleCountersFollowTheRule(t *testing.T) {
 	}
 }
 
+// The destination is not part of the rule's body in the kernel, but a rule that
+// moves to another one must not take the old one's counts along.
+func TestRuleCountersRestartForAnotherDestination(t *testing.T) {
+	f := newFakeRuleMaps()
+	e := newRuleEngine(f)
+	mustApply(t, e, upsert(testRule("a", "203.0.113.1/32", 0)), ruleT0)
+	f.counts[slotOf(t, e, "a")] = ebpf.RuleCounter{Packets: 5}
+	for i, dst := range []string{"203.0.113.2/32", "203.0.113.0/24", "2001:db8::1/128"} {
+		at := ruleT0.Add(time.Duration(i+1) * time.Minute)
+		mustApply(t, e, upsert(testRule("a", dst, 0)), at)
+		if _, err := e.Expire(at.Add(slotGrace)); err != nil {
+			t.Fatal(err)
+		}
+		active, removed := countsOf(t, e)
+		if got := active["a"]; got.Packets != 0 || !got.since.Equal(at) {
+			t.Errorf("%s: %+v, want a new counter", dst, got)
+		}
+		if got := removed["a"]; got.Packets != uint64(5+i) {
+			t.Errorf("%s: last count %+v, want %d packets", dst, got, 5+i)
+		}
+		f.counts[slotOf(t, e, "a")] = ebpf.RuleCounter{Packets: uint64(6 + i)}
+	}
+}
+
 func TestRemovedCountsAreBounded(t *testing.T) {
 	e := newRuleEngine(newFakeRuleMaps())
 	e.addRemoved(ruleCount{id: "newest"})
@@ -91,13 +118,13 @@ func TestRemovedCountsAreBounded(t *testing.T) {
 func TestReportRuleCounters(t *testing.T) {
 	f := newFakeRuleMaps()
 	c := &Collector{
-		Logger: logrus.New(), signalQueue: make(chan *apiv1.Signal, 2),
+		Logger: logrus.New(), ruleReports: make(chan *apiv1.Signal, 2),
 		rules: newRuleEngine(f), Config: Config{DryRun: true},
 	}
 	next := func() *apiv1.ScrubRuleCounters {
 		t.Helper()
 		select {
-		case sig := <-c.signalQueue:
+		case sig := <-c.ruleReports:
 			if sig.GetType() != apiv1.SignalType_SIGNAL_SCRUB_RULE_COUNTERS || sig.GetIp() != nil {
 				t.Fatalf("signal %v", sig)
 			}
@@ -138,11 +165,11 @@ func TestReportRuleCounters(t *testing.T) {
 	if _, err := c.rules.Expire(ruleT0.Add(time.Minute)); err != nil {
 		t.Fatal(err)
 	}
-	c.signalQueue <- &apiv1.Signal{}
-	c.signalQueue <- &apiv1.Signal{}
+	c.ruleReports <- &apiv1.Signal{}
+	c.ruleReports <- &apiv1.Signal{}
 	c.reportRuleCounters()
-	<-c.signalQueue
-	<-c.signalQueue
+	<-c.ruleReports
+	<-c.ruleReports
 	c.reportRuleCounters()
 	if got := next(); !got.GetRemoved() || len(got.GetRules()) != 1 || got.GetRules()[0].GetMatchedPackets() != 3 {
 		t.Errorf("last counts = %v", got)
@@ -158,20 +185,81 @@ func TestReportRuleCounters(t *testing.T) {
 
 // Long ids must not make a signal the analyzer cannot receive.
 func TestRemovedCountsAreSplit(t *testing.T) {
-	c := &Collector{Logger: logrus.New(), signalQueue: make(chan *apiv1.Signal, 10), rules: newRuleEngine(newFakeRuleMaps())}
+	c := &Collector{Logger: logrus.New(), ruleReports: make(chan *apiv1.Signal, 10), rules: newRuleEngine(newFakeRuleMaps())}
 	c.connected.Store(true)
 	long := "ctl/" + strings.Repeat("x", 300<<10)
-	c.rules.addRemoved(slices.Repeat([]ruleCount{{id: long}}, 9)...)
+	c.rules.addRemoved(slices.Repeat([]ruleCount{{id: long}}, 8)...)
+	c.rules.addRemoved(ruleCount{id: "ctl/" + strings.Repeat("y", 900<<10)})
 	c.reportRuleCounters()
 	total := 0
-	for len(c.signalQueue) > 0 {
-		n := len((<-c.signalQueue).GetRuleCounters().GetRules())
-		if n > 4 {
-			t.Errorf("%d rules in one signal", n)
+	for len(c.ruleReports) > 0 {
+		sig := <-c.ruleReports
+		if size := proto.Size(sig); size > maxRemovedSignalBytes {
+			t.Errorf("signal of %d bytes", size)
 		}
-		total += n
+		total += len(sig.GetRuleCounters().GetRules())
 	}
 	if total != 9 {
 		t.Errorf("%d rules sent, want 9", total)
 	}
+}
+
+// recordingStream keeps what the collector sends.
+type recordingStream struct {
+	apiv1.AnalyzerService_StreamSignalsClient
+	sent chan *apiv1.Signal
+}
+
+func (s *recordingStream) Send(sig *apiv1.Signal) error {
+	s.sent <- sig
+	return nil
+}
+
+// From a rule set to the analyzer: after the command, then every interval, and
+// also when detection signals overflow their own queue.
+func TestRuleCountersAreSent(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	stream := &recordingStream{sent: make(chan *apiv1.Signal, 100)}
+	c := &Collector{
+		Logger: logrus.New(), rules: newRuleEngine(newFakeRuleMaps()),
+		signalQueue: make(chan *apiv1.Signal, 1), ruleReports: make(chan *apiv1.Signal, ruleReportQueue),
+		signalStream: stream, ctx: ctx, Config: Config{FingerprintInterval: 20 * time.Millisecond},
+	}
+	c.settings = newSettingsEngine(&fakeSettingsMaps{}, c.startupSettings(), false, c.allowNet, c.disallowNet)
+	c.connected.Store(true)
+	defer func() { cancel(); c.wg.Wait() }()
+
+	c.applyRuleCommand(&apiv1.Command{Rules: upsert(testRule("ctl/a", "203.0.113.1/32", 0, func(r *apiv1.Rule) {
+		r.ExpiresAt = timestamppb.New(time.Now().Add(time.Hour))
+	}))})
+	if len(c.ruleReports) != 1 {
+		t.Fatalf("%d reports after a rule set, want 1", len(c.ruleReports))
+	}
+	for range 10 {
+		c.sendSignal(&apiv1.Signal{Type: apiv1.SignalType_SIGNAL_SYN_FLOOD})
+	}
+	next := func(what string) {
+		t.Helper()
+		timeout := time.After(5 * time.Second)
+		for {
+			select {
+			case sig := <-stream.sent:
+				if n := sig.GetRuleCounters(); n != nil {
+					if len(n.GetRules()) != 1 || n.GetRules()[0].GetRuleId() != "a" {
+						t.Fatalf("%s: %v", what, n)
+					}
+					return
+				}
+			case <-timeout:
+				t.Fatalf("%s: no report", what)
+			}
+		}
+	}
+	c.wg.Add(1)
+	go c.signalSender()
+	next("after the rule set")
+	c.wg.Add(1)
+	go c.runRuleExpiry()
+	next("first interval")
+	next("second interval")
 }

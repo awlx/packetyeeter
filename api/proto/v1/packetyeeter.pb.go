@@ -1856,9 +1856,11 @@ func (x *PushRulesAck) GetConnectionCollectors() uint32 {
 }
 
 type ListRulesRequest struct {
-	state           protoimpl.MessageState `protogen:"open.v1"`
-	Scope           string                 `protobuf:"bytes,1,opt,name=scope,proto3" json:"scope,omitempty"`                                             // empty: all scopes
-	IncludeCounters bool                   `protobuf:"varint,2,opt,name=include_counters,json=includeCounters,proto3" json:"include_counters,omitempty"` // fill ListRulesResponse.counters
+	state protoimpl.MessageState `protogen:"open.v1"`
+	Scope string                 `protobuf:"bytes,1,opt,name=scope,proto3" json:"scope,omitempty"` // empty: all scopes
+	// Fill ListRulesResponse.counters: about 100 bytes per rule and collector. With
+	// thousands of rules, raise the client's receive limit (gRPC's default is 4 MiB).
+	IncludeCounters bool `protobuf:"varint,2,opt,name=include_counters,json=includeCounters,proto3" json:"include_counters,omitempty"`
 	unknownFields   protoimpl.UnknownFields
 	sizeCache       protoimpl.SizeCache
 }
@@ -1917,7 +1919,7 @@ type ListRulesResponse struct {
 	Enforcing bool `protobuf:"varint,2,opt,name=enforcing,proto3" json:"enforcing,omitempty"`
 	// With include_counters: the last report of each connected scrub collector,
 	// limited to the rules above. A collector is missing until its first report,
-	// or if it is too old to send any.
+	// or if it is too old to send any, or if the analyzer has no room for it.
 	Counters      []*ScrubRuleCounters `protobuf:"bytes,3,rep,name=counters,proto3" json:"counters,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -4121,8 +4123,9 @@ type ScrubRuleCounters struct {
 	// The collector runs with -dry-run: the dropped counts stay 0.
 	DryRun bool `protobuf:"varint,4,opt,name=dry_run,json=dryRun,proto3" json:"dry_run,omitempty"`
 	// false: rules are all rules the collector holds, except TUNE rules, which
-	// match nothing. true: they are rules it no longer holds, with their last
-	// counts, sent once.
+	// match nothing. true: they are the last counts, sent once, of rules that were
+	// removed or changed. A changed rule is still held under the same id, with a
+	// later since.
 	Removed       bool            `protobuf:"varint,5,opt,name=removed,proto3" json:"removed,omitempty"`
 	Rules         []*RuleCounters `protobuf:"bytes,6,rep,name=rules,proto3" json:"rules,omitempty"`
 	unknownFields protoimpl.UnknownFields
@@ -4202,8 +4205,10 @@ func (x *ScrubRuleCounters) GetRules() []*RuleCounters {
 }
 
 // RuleCounters counts since the collector installed the rule. They only grow
-// while since stays the same. A rule that is replaced by one with other
-// conditions, another action or another rate starts again at 0 with a new since.
+// while since stays the same. A rule that is replaced by one with another
+// destination, other conditions, another action or another rate starts again at 0
+// with a new since. So collector, scope, rule_id and since together identify a
+// count.
 type RuleCounters struct {
 	state  protoimpl.MessageState `protogen:"open.v1"`
 	Scope  string                 `protobuf:"bytes,1,opt,name=scope,proto3" json:"scope,omitempty"`
