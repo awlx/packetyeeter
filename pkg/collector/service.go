@@ -110,6 +110,11 @@ type Config struct {
 	// during which connections that were already open are still learned.
 	ScrubConnectionFloodPPS uint32
 
+	// ScrubConnectionCountSample makes COUNT_UNESTABLISHED rules judge one in
+	// that many packets, unless a DROP_UNESTABLISHED rule is for the same
+	// destination; counts are scaled back up. A power of two; 0 or 1 is all.
+	ScrubConnectionCountSample uint32
+
 	// ScrubHandshakeSample and FingerprintSample make xdp_scrub track one in
 	// that many handshakes and count one in that many packets in the
 	// fingerprints; reports are scaled back up. Powers of two; 0 or 1 is all.
@@ -351,7 +356,8 @@ func (c *Collector) Start(ctx context.Context) error {
 		HandshakeLRU: c.Config.ScrubHandshakeLRU,
 		Connections:  c.Config.ScrubConnections,
 
-		ConnectionFloodPPS: c.Config.ScrubConnectionFloodPPS,
+		ConnectionFloodPPS:    c.Config.ScrubConnectionFloodPPS,
+		ConnectionCountSample: c.Config.ScrubConnectionCountSample,
 
 		HandshakeSample:   c.Config.ScrubHandshakeSample,
 		FingerprintSample: c.Config.FingerprintSample,
@@ -391,6 +397,7 @@ func (c *Collector) Start(ctx context.Context) error {
 			c.Logger.WithFields(logrus.Fields{
 				"connections":  cs.Connections,
 				"seen_packets": cs.SeenPackets(),
+				"count_sample": max(int(c.Config.ScrubConnectionCountSample), 1),
 				"est_memory":   fmt.Sprintf("%.0f MiB", float64(cs.EstimatedBytes())/(1<<20)),
 			}).Info("Tracking connections for destinations with an UNESTABLISHED rule")
 		}

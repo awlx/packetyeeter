@@ -239,8 +239,9 @@ func sumFingerprints(keys []FingerprintKey, perCPU []fpCounter, cpus int) []Fing
 			fp.Packets += uint64(v.Packets)
 			fp.Bytes += v.BytesSample & (1<<48 - 1)
 			fp.Syns += uint64(v.Syns)
-			// CPUs differ only if a rule changed the rate meanwhile, or in
-			// having seen no packet (0).
+			// Each CPU has the rate of its last packet. They differ if a rule
+			// changed it meanwhile, if a counting rule judges only a part of
+			// the packets but every SYN, or in having seen no packet (0).
 			fp.Sample = max(fp.Sample, uint32(v.BytesSample>>48))
 		}
 		if fp.Packets > 0 {

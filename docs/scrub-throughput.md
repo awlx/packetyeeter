@@ -152,14 +152,16 @@ compares `xdp_scrub` in the working tree with a base commit, `origin/main` by
 default, on the kernel it runs on. It needs root, Linux 6.0+, clang, libbpf
 headers and iproute2, and only touches a network namespace of its own.
 
-- `verdicts` sends 240,000 generated packets (valid, malformed, fragmented,
+- `verdicts` sends 280,000 generated packets (valid, malformed, fragmented,
   IPv4 and IPv6, against random rules, blocks, policies and SYN cookies)
   through both builds and fails if any verdict or output frame differs, or any
   of the counters, tracked handshakes and fingerprints. The per-source limits
   are lifted, since they depend on timing; they have their own tests. A change
   that alters verdicts on purpose fails here: check that the listed packets are
   the intended ones and say so in the PR. The new build runs a second time with
-  `-scrub-route-cache`, which must not change anything either.
+  `-scrub-route-cache`, which must not change anything either. ACK floods are
+  counted by `COUNT_UNESTABLISHED` rules, and must not be treated differently with
+  `-scrub-connection-count-sample`.
 - `speed` measures typical and hostile traffic in alternating runs and fails if
   a scenario is slower by more than `MAX_PCT` (30) percent plus `MAX_NS` (25)
   ns per packet. On shared machines smaller differences are noise.
@@ -251,6 +253,37 @@ Time of `xdp_scrub` per packet, median of 3 runs of 6 s with 3 sender CPUs:
 Without the flag, the version before this feature and this one took 486 and
 485 ns (a), 492 and 506 ns (c0), and 480 and 494 ns (e3). Runs of `e0`, where
 nearly every packet brings a new fingerprint bucket, scatter from 720 to 925 ns.
+
+What of `e1` is counting and what forwarding, measured on 2026-12-31 on a 4 vCPU
+cloud VM (Xeon, 2.1 GHz, kernel 6.18), IPv4, ACKs with random sources, source
+ports and sequence numbers on 4 CPUs. The program ran through
+`BPF_PROG_TEST_RUN`: the time includes the route lookup, but not the driver
+that receives and sends the packet, so forwarding costs more on a real card. ns
+per packet, best of 5 runs, without the packet generator:
+
+| Rule | Fingerprints on | Fingerprints off |
+| --- | --- | --- |
+| none, forwarded | 473 | 158 |
+| `COUNT_UNESTABLISHED`, forwarded | 629 | 598 |
+| `DROP_UNESTABLISHED`, dropped | 396 | 364 |
+
+A counting rule adds 440 ns to the 158 ns of a forwarded packet, so most of the
+time goes into counting. With fingerprints on, part of that is hidden: without the
+rule each random source takes a fingerprint bucket of its own, with it they share
+one.
+
+The same test with `-scrub-connection-count-sample`, in a later run:
+
+| Rule, sampling | Fingerprints on | Fingerprints off |
+| --- | --- | --- |
+| `COUNT_UNESTABLISHED`, 1 (all) | 601 | 659 |
+| `COUNT_UNESTABLISHED`, 16 | 344 | 297 |
+| `COUNT_UNESTABLISHED`, 64 | 242 | 291 |
+
+Runs on this VM scatter by up to 30%, so 16 and 64 are hardly apart. Packets that
+are not judged also skip the fingerprint, which is part of the saving.
+`make scrub-regress` measures the same flood (`ack-flood-*`); its second table
+uses a sampling rate of 16. Not measured yet: a hardware NIC.
 
 Connections that are open when the rule comes, during a flood of 450,000
 random ACKs per second to the same address and port

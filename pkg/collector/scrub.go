@@ -162,12 +162,18 @@ func validateModeConfig(cfg Config) (warnings []string, err error) {
 		if cfg.FingerprintExactTotals {
 			warnings = append(warnings, "-fingerprint-exact-totals has no effect in host mode")
 		}
+		if cfg.ScrubConnectionCountSample > 1 {
+			warnings = append(warnings, "-scrub-connection-count-sample has no effect in host mode")
+		}
 		if cfg.ScrubRouteCache {
 			warnings = append(warnings, "-scrub-route-cache has no effect in host mode")
 		}
 		return warnings, nil
 	}
-	return nil, validateScrubConfig(cfg)
+	if cfg.ScrubConnectionCountSample > 1 && cfg.ScrubConnections == 0 {
+		warnings = append(warnings, "-scrub-connection-count-sample has no effect without -scrub-connections")
+	}
+	return warnings, validateScrubConfig(cfg)
 }
 
 func validateScrubConfig(cfg Config) error {
@@ -210,6 +216,9 @@ func validateScrubConfig(cfg Config) error {
 	}
 	if err := ebpf.ValidateSample(cfg.FingerprintDropSample); err != nil {
 		return fmt.Errorf("-fingerprint-drop-sample: %w", err)
+	}
+	if err := ebpf.ValidateSample(cfg.ScrubConnectionCountSample); err != nil {
+		return fmt.Errorf("-scrub-connection-count-sample: %w", err)
 	}
 	if err := ebpf.ValidateHandshakeMinSYNs(cfg.ScrubHandshakeMinSYNs); err != nil {
 		return fmt.Errorf("-scrub-handshake-min-syns: %w", err)

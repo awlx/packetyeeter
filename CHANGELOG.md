@@ -39,6 +39,17 @@
 - Older analyzers ignore the new signal, and older collectors send none. See
   [docs/operations.md](docs/operations.md#rule-counters).
 
+## 2026-12-31 - Cheaper counting of ACK floods in scrub mode
+
+- New collector flag `-scrub-connection-count-sample N`, off by default (`1`):
+  for destinations whose `UNESTABLISHED` rules only count, one in N packets is
+  judged and the counts are scaled up. With 16, the program time per packet of a
+  counted ACK flood fell from about 600 to 340 ns on a cloud VM without a NIC.
+  Connections are learned more slowly, so more of them lose one packet when the
+  rule changes to `DROP_UNESTABLISHED`.
+- The documentation says what counting costs and how long to count before
+  dropping. See [docs/operations.md](docs/operations.md#cost-of-counting).
+
 ## 2026-12-30 - Image builds check the eBPF stack size
 
 - New `make bpf-stack-test` checks that the XDP programs fit the 512 bytes of

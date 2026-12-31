@@ -2140,10 +2140,13 @@ struct rule_tune {
     __u8  sc_mode;          // SYN cookie mode + 1
 };
 
+#define RULE_CONNS_ANY  1 // a listed rule is an UNESTABLISHED one
+#define RULE_CONNS_DROP 2 // one of them drops
+
 struct rule_list {
     __u16 count;            // may be 0: only TUNE rules
     __u8  has_pass;         // a listed rule has RULE_ACTION_PASS
-    __u8  conns;            // a listed rule is an UNESTABLISHED one
+    __u8  conns;            // RULE_CONNS_* bits
     struct rule_tune tune;
     __u16 slots[RULES_PER_DST];
     struct rule_summary summary[RULES_PER_DST];
@@ -2254,7 +2257,9 @@ struct rule_pkt {
     __u16 len;
     __u8  proto;
     __u8  has_ports;
-    __u8  has_tcp;
+    __u8  has_tcp       : 1;
+    __u8  conn_sampled  : 1; // judged for scrub_conn_sample_mask + 1 packets
+    __u8  conn_skipped  : 1; // one of the others: not judged, not fingerprinted
     __u8  tcp_flags;
     __u8  v6;
     // Packed, because the IPv6 path has no stack left to grow into.
@@ -2502,6 +2507,9 @@ static __always_inline int rule_over_rate(__u32 slot, struct scrub_rule *r, __u6
 // so an attacker cannot aim at one bucket.
 volatile const __u32 scrub_seen_mask = 0;
 volatile const __u64 scrub_seen_seed = 0;
+// Set by the loader: 2^n - 1 to judge one in 2^n packets where the rules only
+// count packets of no connection, 0 (the default) for all.
+volatile const __u32 scrub_conn_sample_mask = 0;
 
 #define CONN_UNKNOWN       0
 #define CONN_ESTABLISHED   1 // or a SYN, which is never judged
@@ -2575,11 +2583,16 @@ struct {
     __type(value, __u64);
 } scrub_conn_stats SEC(".maps");
 
-static __always_inline void conn_count(__u32 family, __u32 ev) {
-    __u32 idx = family * CONN_EVENTS + ev;
+static __always_inline __u32 conn_weight(struct rule_pkt *p) {
+    return p->conn_sampled ? scrub_conn_sample_mask + 1 : 1;
+}
+
+static __always_inline void conn_count(struct rule_pkt *p, __u32 ev) {
+    __u32 idx = (p->v6 ? CONN_EVENTS : 0) + ev;
     __u64 *c = bpf_map_lookup_elem(&scrub_conn_stats, &idx);
+    // Each connection is admitted once, so that is not scaled up.
     if (c)
-        (*c)++;
+        *c += ev == CONN_EV_ADMITTED ? 1 : conn_weight(p);
 }
 
 static __always_inline __u64 conn_mix(__u64 h, __u64 v) {
@@ -2641,10 +2654,9 @@ __attribute__((noinline)) int scrub_conn_state(struct rule_pkt *p, __u32 seq, __
     __u32 mask = scrub_seen_mask;
     if (!mask)
         return CONN_ESTABLISHED;
-    __u32 family = p->v6 ? 1 : 0;
     // As for a DROP rule, hiding the TCP header does not help.
     if (p->hidden) {
-        conn_count(family, CONN_EV_UNESTABLISHED);
+        conn_count(p, CONN_EV_UNESTABLISHED);
         return CONN_UNESTABLISHED;
     }
     if (!p->has_tcp)
@@ -2654,7 +2666,7 @@ __attribute__((noinline)) int scrub_conn_state(struct rule_pkt *p, __u32 seq, __
     int syn = conn_opening_syn(flags);
     __u64 now = bpf_ktime_get_ns();
     if (!syn && conn_lookup(p, now, 0)) {
-        conn_count(family, CONN_EV_KNOWN);
+        conn_count(p, CONN_EV_KNOWN);
         return CONN_ESTABLISHED;
     }
 
@@ -2695,7 +2707,7 @@ __attribute__((noinline)) int scrub_conn_state(struct rule_pkt *p, __u32 seq, __
         if (!(flags & CONN_RST) && seen_near(seq >> 20, (__u32)(seen >> 40)) &&
             ((seen & SEEN_SYN) || seen_near(ack_seq >> 20, (__u32)(seen >> 28)))) {
             conn_lookup(p, now, 1);
-            conn_count(family, CONN_EV_ADMITTED);
+            conn_count(p, CONN_EV_ADMITTED);
             return CONN_ESTABLISHED;
         }
     }
@@ -2710,19 +2722,19 @@ __attribute__((noinline)) int scrub_conn_state(struct rule_pkt *p, __u32 seq, __
     }
     if (syn)
         return CONN_ESTABLISHED;
-    conn_count(family, CONN_EV_UNESTABLISHED);
+    conn_count(p, CONN_EV_UNESTABLISHED);
     return CONN_UNESTABLISHED;
 }
 
-static __always_inline void rule_count(__u32 slot, __u32 len, int dropped) {
+static __always_inline void rule_count(__u32 slot, __u32 len, __u32 weight, int dropped) {
     struct rule_counter *c = bpf_map_lookup_elem(&rule_counters, &slot);
     if (!c)
         return;
-    c->packets++;
-    c->bytes += len;
+    c->packets += weight;
+    c->bytes += (__u64)len * weight;
     if (dropped) {
-        c->dropped_packets++;
-        c->dropped_bytes += len;
+        c->dropped_packets += weight;
+        c->dropped_bytes += (__u64)len * weight;
     }
 }
 
@@ -2815,15 +2827,27 @@ __attribute__((noinline)) int scrub_match_rules(struct rule_pkt *p, struct rule_
             continue;
         __u32 action = r->action & (RULE_ACTIONS - 1);
         if (action >= RULE_ACTION_DROP_UNESTABLISHED) {
-            if (p->conn == CONN_UNKNOWN)
+            if (p->conn == CONN_UNKNOWN) {
+                // While no rule drops, a wrong verdict costs nothing, so a part
+                // of the packets is enough. Not for opening SYNs, which make the
+                // next packet of a new connection known. Random, so that every connection gets its turn.
+                if (scrub_conn_sample_mask && !(list->conns & RULE_CONNS_DROP) && !p->learn) {
+                    if (bpf_get_prandom_u32() & scrub_conn_sample_mask) {
+                        p->conn_skipped = 1;
+                        p->conn = CONN_ESTABLISHED;
+                        continue;
+                    }
+                    p->conn_sampled = 1;
+                }
                 return ((slot + 1) << 3) | action;
+            }
             if (p->conn != CONN_UNESTABLISHED)
                 continue;
             p->unestablished = 1;
             // Counting must not change what the rules after it do.
             if (action == RULE_ACTION_COUNT_UNESTABLISHED) {
-                // STE100: #175 sampling can scale this per-rule counter.
-                rule_count(slot, p->len, 0);
+                // STE100: #175 sampling scales this per-rule counter.
+                rule_count(slot, p->len, conn_weight(p), 0);
                 continue;
             }
         }
@@ -2859,7 +2883,7 @@ struct fp_key {
 
 // syns are the TCP SYNs without ACK among the packets. Not part of the key, so
 // that they do not take buckets of their own. sample is the rate (one in N) that
-// packets was scaled up by last. Kept to 16 bytes: at 24, a flood that a rule
+// packets was scaled up by last; opening SYNs can have a lower one. Kept to 16 bytes: at 24, a flood that a rule
 // drops costs about 5% more, since some counters span two cache lines. packets
 // cannot wrap, see fp_add, and is never below syns; 2^32 packets of at most 65535
 // bytes fit in 48 bits.
@@ -3010,15 +3034,22 @@ __attribute__((noinline)) int scrub_fingerprint(struct rule_pkt *p, __u32 droppe
     __u32 gen = *genp;
     if (!gen)
         return 0;
+    // Nobody knows whether a skipped packet belongs to a connection. The sampled
+    // ones count for it.
+    if (p->conn_skipped)
+        return 0;
     // Random rather than every n-th packet, so periodic traffic is not
     // systematically missed or overcounted.
     __u32 mask = dropped ? scrub_fp_drop_sample_mask : scrub_fp_sample_mask;
     __u32 tuned = dropped ? p->fp_sample >> 4 : p->fp_sample & 0xF;
     if (tuned)
         mask = (1U << (tuned - 1)) - 1;
-    if (mask && (bpf_get_prandom_u32() & mask))
+    // Sampled once already; only the rest of a higher rate is left to apply. Both
+    // masks are 2^n - 1.
+    __u32 sampled = p->conn_sampled ? scrub_conn_sample_mask : 0;
+    if ((mask & ~sampled) && (bpf_get_prandom_u32() & mask & ~sampled))
         return 0;
-    __u32 packets = mask + 1;
+    __u32 packets = (mask | sampled) + 1;
 
     struct fp_key k = {};
     __builtin_memcpy(k.dst, p->dst, 16);
@@ -3092,7 +3123,7 @@ static __always_inline int scrub_eval_rules(struct xdp_md *ctx, struct rule_pkt 
         // not check these packets, and a PASS rule skips it.
         if (conn == CONN_COOKIE_RST &&
             (!p->simple || is_monitor || p->allowlisted || (m > 0 && (m & (RULE_ACTIONS - 1)) == RULE_ACTION_PASS))) {
-            conn_count(p->v6 ? 1 : 0, CONN_EV_UNESTABLISHED);
+            conn_count(p, CONN_EV_UNESTABLISHED);
             p->conn = CONN_UNESTABLISHED;
             m = scrub_match_rules(p, list);
         }
@@ -3112,7 +3143,7 @@ static __always_inline int scrub_eval_rules(struct xdp_md *ctx, struct rule_pkt 
         struct scrub_rule *r = bpf_map_lookup_elem(&scrub_rules, &slot);
         drop = r && !p->allowlisted && rule_over_rate(slot, r, now);
     }
-    rule_count(slot, p->len, drop && !is_monitor);
+    rule_count(slot, p->len, 1, drop && !is_monitor);
     if (!drop)
         return action == RULE_ACTION_PASS ? RULE_VERDICT_PASS : RULE_VERDICT_NONE;
     if (p->v6)
