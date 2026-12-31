@@ -1,5 +1,26 @@
 # PacketYeeter Changelog
 
+## 2026-12-31 - Scrub totals stay right in floods from random sources
+
+- Once a flood has filled the fingerprint map, scrub collectors count further
+  packets without their source network, or, if random ports fill that map too,
+  only per destination and verdict. Before, they were not counted. The
+  packet, drop and SYN totals per destination are therefore no longer estimated
+  from the number of buckets, and `packetyeeter_scrub_fingerprint_overflow_total`
+  stays near zero unless a flood is spread over more than about 16,000 destination
+  addresses (8,000 if some of the packets to each are dropped).
+- `ScrubFingerprint.src_net` is empty for packets counted without their source
+  network. Controllers on `WatchDecisions` must accept that. Upgrade the analyzer
+  first: older ones drop these fingerprints.
+- Fixed: the analyzer dropped all fingerprints with `unestablished` set as
+  malformed, because their `src_net` is empty, so they never reached
+  `WatchDecisions`.
+- The fingerprint maps take about 3 MiB per CPU instead of 2 MiB.
+- A flood with random sources and ports to 64 addresses takes about 130 ns more
+  per packet (467 to 598 ns, same measurement as below), because its packets are
+  now counted. Other traffic costs the same within noise.
+- See [docs/operations.md](docs/operations.md#fingerprints).
+
 ## 2026-12-30 - Image builds check the eBPF stack size
 
 - New `make bpf-stack-test` checks that the XDP programs fit the 512 bytes of

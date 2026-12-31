@@ -11,6 +11,8 @@ import (
 // Mirrors of the fingerprint layout in protector.bpf.c.
 const (
 	FingerprintMapSize          = 65536
+	FingerprintRestSize         = 16384
+	fingerprintLevels           = 3 // values of FingerprintDetail
 	configKeyFingerprint uint32 = 6
 	fingerprintBatch            = 4096
 )
@@ -47,13 +49,24 @@ func (k FingerprintKey) SrcNetIP() net.IP {
 	return ip
 }
 
+// FingerprintDetail says which parts of a FingerprintKey are set. A packet is
+// counted in one bucket, the most detailed one there was room for.
+type FingerprintDetail uint8
+
+const (
+	FingerprintFull     FingerprintDetail = iota
+	FingerprintNoSource                   // from any source: SrcNet is not set
+	FingerprintTotal                      // only Dst, Family and Dropped are set
+)
+
 // Fingerprint is one bucket summed over CPUs.
 type Fingerprint struct {
 	Key     FingerprintKey
+	Detail  FingerprintDetail
 	Packets uint64
 	Bytes   uint64
 	Syns    uint64 // TCP SYNs without ACK, included in Packets
-	Sample  uint32 // one in N packets was counted, and the counts scaled up by N
+	Sample  uint32 // one in N packets was counted, and the counts scaled up by N; for tests
 }
 
 // fpCounter mirrors struct fp_counter.
@@ -66,7 +79,7 @@ type fpCounter struct {
 // fpOverflow mirrors struct fp_overflow.
 type fpOverflow struct {
 	Packets uint64
-	FullGen uint32
+	FullGen [fingerprintLevels]uint32
 	Pad     uint32
 }
 
@@ -96,15 +109,16 @@ func FingerprintSrcNet(src net.IP) net.IP {
 	return src.To16().Mask(net.CIDRMask(48, 128))
 }
 
-// fingerprintMap returns the map XDP fills while gen is active.
-func (m *Maps) fingerprintMap(gen uint32) *ebpf.Map {
+// fingerprintMaps returns the maps XDP fills while gen is active, by
+// FingerprintDetail.
+func (m *Maps) fingerprintMaps(gen uint32) [fingerprintLevels]*ebpf.Map {
 	if gen&1 == 1 {
-		return m.FingerprintsA
+		return [...]*ebpf.Map{m.FingerprintsA, m.FingerprintsNoSrcA, m.FingerprintsDstA}
 	}
-	return m.FingerprintsB
+	return [...]*ebpf.Map{m.FingerprintsB, m.FingerprintsNoSrcB, m.FingerprintsDstB}
 }
 
-// SetFingerprintGeneration makes XDP count into the map selected by gen's
+// SetFingerprintGeneration makes XDP count into the maps selected by gen's
 // parity (odd: fingerprints_a); 0 turns fingerprinting off.
 func (m *Maps) SetFingerprintGeneration(gen uint32) error {
 	if m.ConfigMap == nil {
@@ -113,18 +127,29 @@ func (m *Maps) SetFingerprintGeneration(gen uint32) error {
 	return m.ConfigMap.Put(configKeyFingerprint, gen)
 }
 
-// DrainFingerprints reads and deletes every entry of the map gen selects.
+// DrainFingerprints reads and deletes every entry of the maps gen selects.
+// After an error in one of them, the entries of the others are still returned.
 // The caller must have moved XDP to another generation first.
 func (m *Maps) DrainFingerprints(gen uint32) ([]Fingerprint, error) {
-	fm := m.fingerprintMap(gen)
-	if fm == nil {
-		return nil, errors.New("fingerprint maps not loaded")
-	}
 	cpus, err := ebpf.PossibleCPU()
 	if err != nil {
 		return nil, err
 	}
-	return drainFingerprints(ciliumDrainMap{fm}, cpus)
+	buf := newDrainBuffer(cpus)
+	var out []Fingerprint
+	var errs []error
+	for detail, fm := range m.fingerprintMaps(gen) {
+		if fm == nil {
+			return out, errors.Join(append(errs, errors.New("fingerprint maps not loaded"))...)
+		}
+		fps, err := drainFingerprints(ciliumDrainMap{fm}, buf)
+		for i := range fps {
+			fps[i].Detail = FingerprintDetail(detail)
+		}
+		out = append(out, fps...)
+		errs = append(errs, err)
+	}
+	return out, errors.Join(errs...)
 }
 
 type drainMap interface {
@@ -138,18 +163,27 @@ type ciliumDrainMap struct{ *ebpf.Map }
 
 func (m ciliumDrainMap) iterate() entryIterator { return m.Map.Iterate() }
 
-func drainFingerprints(fm drainMap, cpus int) ([]Fingerprint, error) {
-	keys := make([]FingerprintKey, fingerprintBatch)
-	vals := make([]fpCounter, fingerprintBatch*cpus)
+// drainBuffer holds one batch; with many CPUs it takes megabytes.
+type drainBuffer struct {
+	keys []FingerprintKey
+	vals []fpCounter
+	cpus int
+}
+
+func newDrainBuffer(cpus int) drainBuffer {
+	return drainBuffer{make([]FingerprintKey, fingerprintBatch), make([]fpCounter, fingerprintBatch*cpus), cpus}
+}
+
+func drainFingerprints(fm drainMap, buf drainBuffer) ([]Fingerprint, error) {
 	var out []Fingerprint
 	var cursor ebpf.MapBatchCursor
 	for first := true; ; first = false {
-		n, err := fm.BatchLookupAndDelete(&cursor, keys, vals, nil)
+		n, err := fm.BatchLookupAndDelete(&cursor, buf.keys, buf.vals, nil)
 		if first && errors.Is(err, ebpf.ErrNotSupported) {
 			// Batch map ops need Linux 5.6+.
 			return drainFingerprintsIter(fm)
 		}
-		out = append(out, sumFingerprints(keys[:n], vals[:n*cpus], cpus)...)
+		out = append(out, sumFingerprints(buf.keys[:n], buf.vals[:n*buf.cpus], buf.cpus)...)
 		if errors.Is(err, ebpf.ErrKeyNotExist) {
 			return out, nil
 		}
@@ -208,8 +242,8 @@ func sumFingerprints(keys []FingerprintKey, perCPU []fpCounter, cpus int) []Fing
 	return out
 }
 
-// FingerprintOverflow returns the packets not fingerprinted because the
-// active map or their bucket was full (or an insert failed), summed over CPUs.
+// FingerprintOverflow returns the packets not fingerprinted because all active
+// maps or their buckets were full (or an insert failed), summed over CPUs.
 func (m *Maps) FingerprintOverflow() (uint64, error) {
 	if m.FPOverflow == nil {
 		return 0, errors.New("fingerprint_overflow map not loaded")

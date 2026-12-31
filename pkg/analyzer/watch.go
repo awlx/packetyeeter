@@ -294,7 +294,8 @@ func invalidFingerprint(fp *apiv1.ScrubFingerprint) string {
 		return "missing fingerprint"
 	case len(fp.DstIp) != 4 && len(fp.DstIp) != 16:
 		return "dst_ip length"
-	case len(fp.SrcNet) != len(fp.DstIp):
+	// Empty if the collector counted all sources together.
+	case len(fp.SrcNet) != 0 && len(fp.SrcNet) != len(fp.DstIp):
 		return "src_net length"
 	case fp.Protocol > 255:
 		return "protocol out of range"

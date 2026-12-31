@@ -2820,9 +2820,9 @@ __attribute__((noinline)) int scrub_match_rules(struct rule_pkt *p, struct rule_
 // --- Scrub fingerprints ---
 //
 // Per-destination traffic shapes for a controller, counted at the filtering
-// verdict. Two maps so userspace can drain one while XDP fills the other
+// verdict. Two sets of maps so userspace can drain one while XDP fills the other
 // without losing increments: it bumps the generation in config_map, waits for
-// in-flight packets, then reads and clears the map XDP no longer selects.
+// in-flight packets, then reads and clears the set XDP no longer selects.
 // Layouts are mirrored in pkg/collector/ebpf/fingerprint.go.
 #define FP_MAP_SIZE 65536
 #define CONFIG_KEY_FINGERPRINT 6
@@ -2844,7 +2844,7 @@ struct fp_key {
 
 // syns are the TCP SYNs without ACK among the packets. Not part of the key, so
 // that they do not take buckets of their own. sample is the rate (one in N) that
-// packets was scaled up by last. Kept to 16 bytes: at 24, a flood that a rule
+// packets was scaled up by last; only tests read it. Kept to 16 bytes: at 24, a flood that a rule
 // drops costs about 5% more, since some counters span two cache lines. packets
 // cannot wrap, see fp_add, and is never below syns; 2^32 packets of at most 65535
 // bytes fit in 48 bits.
@@ -2869,9 +2869,29 @@ struct {
     __type(value, struct fp_counter);
 } fingerprints_b SEC(".maps");
 
+// What finds no room above goes into smaller maps with less detail, so that a
+// flood from random senders costs detail, not packets: first without the source
+// network, then, as random ports fill that map too, only per destination and
+// verdict.
+#define FP_REST_SIZE 16384
+#define FP_LEVELS 3
+
+#define FP_REST_MAP(name)                        \
+    struct {                                     \
+        __uint(type, BPF_MAP_TYPE_PERCPU_HASH);  \
+        __uint(max_entries, FP_REST_SIZE);       \
+        __type(key, struct fp_key);              \
+        __type(value, struct fp_counter);        \
+    } name SEC(".maps")
+
+FP_REST_MAP(fingerprints_nosrc_a);
+FP_REST_MAP(fingerprints_nosrc_b);
+FP_REST_MAP(fingerprints_dst_a);
+FP_REST_MAP(fingerprints_dst_b);
+
 struct fp_overflow {
     __u64 packets;
-    __u32 full_gen;     // generation in which this CPU found the map full
+    __u32 full_gen[FP_LEVELS]; // generation in which this CPU found each map full
     __u32 pad;
 };
 
@@ -2894,43 +2914,66 @@ static __always_inline int fp_add(struct fp_counter *c, __u64 len, __u32 packets
     return 1;
 }
 
-// packets and len are already scaled up by the sampling rate, so packets is that
-// rate.
-static __always_inline void fp_bump(void *map, struct fp_key *k, __u64 len, __u32 gen, __u32 packets, __u32 syns) {
+// Opens a bucket for the packets. Returns 0 if they were not counted.
+static __always_inline int fp_insert(void *map, struct fp_key *k, struct fp_overflow *o, int level, __u64 len,
+                                     __u32 gen, __u32 packets, __u32 syns) {
+    // A failing insert takes a bucket lock and scans every CPU's free list;
+    // under a spoofed-source flood that would hit every packet, so stop trying
+    // until the next generation.
+    if (o->full_gen[level] == gen)
+        return 0;
+    struct fp_counter init = { .packets = packets, .bytes = len, .syns = syns, .sample = packets };
+    long err = bpf_map_update_elem(map, k, &init, BPF_NOEXIST);
+    if (err == 0)
+        return 1;
+    // NOEXIST rather than ANY: another CPU inserting the same key first must
+    // not have its count overwritten.
+    if (err == -FP_EEXIST) {
+        struct fp_counter *c = bpf_map_lookup_elem(map, k);
+        return c && fp_add(c, len, packets, syns);
+    }
+    // Only a lost bucket-lock trylock (-EBUSY) is cheap and worth
+    // retrying next packet. A full map (-E2BIG) stays full, and an
+    // rqspinlock timeout or deadlock (-ETIMEDOUT/-EDEADLK) means the
+    // lock is contended enough that retrying per packet would spin
+    // again, so stop inserting until the next generation.
+    if (err != -FP_EBUSY)
+        o->full_gen[level] = gen;
+    return 0;
+}
+
+static __always_inline int fp_bump(void *map, struct fp_key *k, struct fp_overflow *o, int level, __u64 len,
+                                   __u32 gen, __u32 packets, __u32 syns) {
     struct fp_counter *c = bpf_map_lookup_elem(map, k);
+    if (c)
+        return fp_add(c, len, packets, syns);
+    return fp_insert(map, k, o, level, len, gen, packets, syns);
+}
+
+// Counts the packets once, with as much detail as there is room for. packets and
+// len are already scaled up by the sampling rate, so packets is that rate.
+static __always_inline void fp_count(void *full, void *nosrc, void *dst, struct fp_key *k, __u64 len, __u32 gen,
+                                     __u32 packets, __u32 syns) {
+    struct fp_counter *c = bpf_map_lookup_elem(full, k);
     if (c && fp_add(c, len, packets, syns))
         return;
     __u32 zero = 0;
     struct fp_overflow *o = bpf_map_lookup_elem(&fingerprint_overflow, &zero);
-    // A failing insert takes a bucket lock and scans every CPU's free list;
-    // under a spoofed-source flood that would hit every packet, so stop trying
-    // until the next generation.
-    if (o && (c || o->full_gen == gen)) {
+    if (!o)
+        return;
+    if (!c && fp_insert(full, k, o, 0, len, gen, packets, syns))
+        return;
+    k->src_net[0] = 0;
+    k->src_net[1] = 0;
+    if (fp_bump(nosrc, k, o, 1, len, gen, packets, syns))
+        return;
+    k->dport = 0;
+    k->proto = 0;
+    k->size_bucket = 0;
+    k->ttl_bucket = 0;
+    k->unestablished = 0;
+    if (!fp_bump(dst, k, o, 2, len, gen, packets, syns))
         o->packets += packets;
-        return;
-    }
-    struct fp_counter init = { .packets = packets, .bytes = len, .syns = syns, .sample = packets };
-    long err = bpf_map_update_elem(map, k, &init, BPF_NOEXIST);
-    if (err == 0)
-        return;
-    // NOEXIST rather than ANY: another CPU inserting the same key first must
-    // not have its count overwritten.
-    if (err == -FP_EEXIST) {
-        c = bpf_map_lookup_elem(map, k);
-        if (c)
-            fp_add(c, len, packets, syns);
-        return;
-    }
-    if (o) {
-        o->packets += packets;
-        // Only a lost bucket-lock trylock (-EBUSY) is cheap and worth
-        // retrying next packet. A full map (-E2BIG) stays full, and an
-        // rqspinlock timeout or deadlock (-ETIMEDOUT/-EDEADLK) means the
-        // lock is contended enough that retrying per packet would spin
-        // again, so stop inserting until the next generation.
-        if (err != -FP_EBUSY)
-            o->full_gen = gen;
-    }
 }
 
 // Global so the verifier checks it once, not at every verdict site.
@@ -2977,9 +3020,9 @@ __attribute__((noinline)) int scrub_fingerprint(struct rule_pkt *p, __u32 droppe
     __u32 syns = p->proto == IPPROTO_TCP && (p->tcp_flags & 0x12) == 0x02 ? packets : 0;
 
     if (gen & 1)
-        fp_bump(&fingerprints_a, &k, len * packets, gen, packets, syns);
+        fp_count(&fingerprints_a, &fingerprints_nosrc_a, &fingerprints_dst_a, &k, len * packets, gen, packets, syns);
     else
-        fp_bump(&fingerprints_b, &k, len * packets, gen, packets, syns);
+        fp_count(&fingerprints_b, &fingerprints_nosrc_b, &fingerprints_dst_b, &k, len * packets, gen, packets, syns);
     return 0;
 }
 

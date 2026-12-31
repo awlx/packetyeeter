@@ -17,6 +17,7 @@ volatile const __u32 src_base = 0; // host byte order
 volatile const __u32 src_mask = 0; // random source bits; 0 keeps the frame's source
 volatile const __u32 dst_base = 0;
 volatile const __u32 dst_mask = 0;
+volatile const __u32 port_mask = 0; // random destination port bits, for frames without IP options
 volatile const __u32 no_call = 0; // 1: drop here, to measure this program alone
 
 struct {
@@ -38,6 +39,9 @@ int pktgen(struct xdp_md *ctx) {
         ip->saddr = bpf_htonl(src_base | (bpf_get_prandom_u32() & src_mask));
     if (dst_mask)
         ip->daddr = bpf_htonl(dst_base | (bpf_get_prandom_u32() & dst_mask));
+    __be16 *dport = (void *)(ip + 1) + 2;
+    if (port_mask && (void *)(dport + 1) <= data_end)
+        *dport = bpf_htons(bpf_get_prandom_u32() & port_mask);
     if (no_call)
         return XDP_DROP;
     bpf_tail_call(ctx, &target, 0);

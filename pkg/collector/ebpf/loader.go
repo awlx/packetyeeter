@@ -169,10 +169,11 @@ func (l *Loader) Load() error {
 		}
 	}
 
-	// The fingerprint maps preallocate per-CPU values (2 MiB per CPU for
-	// both); shrink them when nothing reads them.
+	// The fingerprint maps preallocate per-CPU values (3 MiB per CPU for
+	// all); shrink them when nothing reads them.
 	if l.cfg.Mode != ModeScrub || !l.cfg.Fingerprints {
-		for _, name := range []string{"fingerprints_a", "fingerprints_b"} {
+		for _, name := range []string{"fingerprints_a", "fingerprints_b", "fingerprints_nosrc_a", "fingerprints_nosrc_b",
+			"fingerprints_dst_a", "fingerprints_dst_b"} {
 			if m, ok := spec.Maps[name]; ok {
 				m.MaxEntries = 1
 			}
@@ -267,6 +268,10 @@ func (l *Loader) Load() error {
 		RuleHostsV6:         l.coll.Maps["rule_hosts_v6"],
 		FingerprintsA:       l.coll.Maps["fingerprints_a"],
 		FingerprintsB:       l.coll.Maps["fingerprints_b"],
+		FingerprintsNoSrcA:  l.coll.Maps["fingerprints_nosrc_a"],
+		FingerprintsNoSrcB:  l.coll.Maps["fingerprints_nosrc_b"],
+		FingerprintsDstA:    l.coll.Maps["fingerprints_dst_a"],
+		FingerprintsDstB:    l.coll.Maps["fingerprints_dst_b"],
 		FPOverflow:          l.coll.Maps["fingerprint_overflow"],
 		SynCookieStats:      l.coll.Maps["syncookie_stats"],
 		SynCookieVerifiedV4: l.coll.Maps["syncookie_verified_v4"],
