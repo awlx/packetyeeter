@@ -122,7 +122,7 @@ func (c *tcCard) Check() error {
 	defer c.mu.Unlock()
 	m := Match{Dst: netip.MustParsePrefix("100::/128"), Proto: 253}
 	if err := c.install(checkHandle, m); err != nil {
-		return fmt.Errorf("the card takes no filters (needs ethtool -K <interface> hw-tc-offload on): %w", err)
+		return fmt.Errorf("the card takes no filters (needs ethtool -K <interface> hw-tc-offload on, and a kernel with CONFIG_MLX5_CLS_ACT): %w", err)
 	}
 	counted, err := c.read()
 	if err := c.remove(checkHandle); err != nil {

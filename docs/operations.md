@@ -1601,7 +1601,12 @@ It needs an NVIDIA/Mellanox card (`mlx5_core`) as the outside port, and tc offlo
 ethtool -K <outside> hw-tc-offload on
 ```
 
-The collector does not turn that on by itself. Without it,
+The kernel must be built with `CONFIG_MLX5_CLS_ACT`. **Debian 13 leaves it out** (seen
+in its 6.12 kernels and in 7.3.11), so the flag has no use there; Ubuntu's 7.0 kernel
+has it. `hw-tc-offload: on` proves nothing, because some cards also have it for another
+feature. To check: `grep MLX5_CLS_ACT /boot/config-$(uname -r)`.
+
+The collector does not turn the offload on by itself. Without it,
 `packetyeeter_scrub_hw_up` is 0 and the log says why. The collector uses ingress
 priority 1 of tc on the outside port and does nothing if someone else has filters
 there. `-dry-run` installs none.

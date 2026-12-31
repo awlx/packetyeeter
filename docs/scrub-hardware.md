@@ -490,6 +490,9 @@ driver sources:
 | tc flower on `i40e` | cloud filters only | no |
 | ethtool ntuple, any driver | yes | **no** (the interface has no field for them) |
 
+`mlx5_core` needs a kernel with `CONFIG_MLX5_CLS_ACT`, which not every distribution
+sets; see [operations](operations.md#drops-in-the-network-card).
+
 ### Which rules
 
 A rule can go into the card if all of this holds:
