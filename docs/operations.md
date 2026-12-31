@@ -1530,8 +1530,8 @@ Cost: one hash lookup per packet (an insert for a new bucket), less with
 [sampling](#sampling). The maps preallocate their per-CPU counters, about 2 MiB
 per CPU in total (nothing with `-fingerprint-interval 0`).
 `-fingerprint-exact-totals` takes 1 MiB per CPU more, and up to two more lookups
-for packets counted with less detail: with random sources and ports about 130 ns
-per packet on a cloud VM.
+for packets counted with less detail: with random sources and ports 110
+to 300 ns per packet on cloud VMs.
 
 ### SYN cookies
 

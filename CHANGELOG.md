@@ -13,8 +13,8 @@
     network. Controllers on `WatchDecisions` must accept that. Upgrade the analyzer
     first: older ones drop these fingerprints.
   - It takes about 1 MiB more per CPU, and in a flood with random sources and ports
-    to 64 addresses about 130 ns more per packet (467 to 598 ns, same measurement as
-    below). Other traffic costs the same within noise.
+    to 64 addresses 110 to 300 ns more per packet (about 470 ns without it, on cloud
+    VMs, same measurement as below). Other traffic costs the same within noise.
 - Fixed: the analyzer dropped all fingerprints with `unestablished` set as
   malformed, because their `src_net` is empty, so they never reached
   `WatchDecisions`.
