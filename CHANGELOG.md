@@ -34,9 +34,8 @@
   added up from the counters of the rules. There is no metric per rule, because
   rule ids come and go.
 - XDP keeps one counter per matching packet, as before, now per rule instead of
-  per action. The time per packet did not change beyond noise (a flood dropped by
-  a rule: 180 before, 178 ns after; with `-fingerprint-drop-sample 16` 64 and 70
-  ns). The counters take 512 KiB of kernel memory per possible CPU.
+  per action. A flood dropped by a rule took between 2 ns less and 10 ns more per
+  packet in tests, which is within their noise. The counters take 512 KiB of kernel memory per possible CPU.
 - Older analyzers ignore the new signal, and older collectors send none. See
   [docs/operations.md](docs/operations.md#rule-counters).
 
