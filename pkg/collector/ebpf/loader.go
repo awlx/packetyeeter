@@ -192,7 +192,7 @@ func (l *Loader) Load() error {
 			return err
 		}
 	} else {
-		for _, name := range []string{"rate_gate", "route_cache"} { // only xdp_scrub uses them
+		for _, name := range []string{"rate_gate", "route_cache", "rule_counters"} { // only xdp_scrub uses them
 			if m, ok := spec.Maps[name]; ok {
 				m.MaxEntries = 1
 			}
@@ -268,7 +268,7 @@ func (l *Loader) Load() error {
 		LocalAddrsV6:        l.coll.Maps["local_addrs_v6"],
 		ScrubRules:          l.coll.Maps["scrub_rules"],
 		RuleBuckets:         l.coll.Maps["rule_buckets"],
-		RuleMatchCounts:     l.coll.Maps["rule_matches"],
+		RuleCounterSlots:    l.coll.Maps["rule_counters"],
 		RulesV4:             l.coll.Maps["rules_v4"],
 		RulesV6:             l.coll.Maps["rules_v6"],
 		RuleHostsV4:         l.coll.Maps["rule_hosts_v4"],

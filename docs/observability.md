@@ -282,7 +282,7 @@ with `-enable-watch-api`.
 - `packetyeeter_watch_subscribers` (gauge): connected subscribers.
 - `packetyeeter_watch_published_total{kind}` (counter): decisions published,
   once per decision whether or not anyone is subscribed. `kind` is `command`,
-  `campaign` or `fingerprint`.
+  `campaign`, `fingerprint` or `rule_counters`.
 - `packetyeeter_watch_dropped_total` (counter): decisions dropped, oldest
   first, because a subscriber's buffer was full. Any increase means a
   controller is missing decisions; it is summed over subscribers.
@@ -440,7 +440,8 @@ time:
   than 4 rules cover the destination, because the source is then checked first;
   a `pass` rule still wins. Rule drops (and, in
   monitor mode, would-be drops) are also logged as incidents with reason
-  `rule_match`, sampled like all incidents.
+  `rule_match`, sampled like all incidents. For exact packets and bytes per rule,
+  matched and dropped, see [rule counters](operations.md#rule-counters).
 - `packetyeeter_scrub_settings_overridden` (gauge): built-in filter settings
   that currently differ from the collector's startup flags (see
   [built-in filter settings](operations.md#built-in-filter-settings)).

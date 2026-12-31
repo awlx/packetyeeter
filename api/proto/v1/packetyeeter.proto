@@ -72,7 +72,8 @@ service AnalyzerService {
   rpc UpdateScrubSettings(UpdateScrubSettingsRequest) returns (UpdateScrubSettingsResponse);
 
   // Stream of what the analyzer decides and sees, for a controller: every
-  // command sent to collectors, campaign observations and scrub fingerprints.
+  // command sent to collectors, campaign observations, scrub fingerprints and
+  // rule counters.
   rpc WatchDecisions(WatchRequest) returns (stream Decision);
 }
 
@@ -125,6 +126,9 @@ message Signal {
 
   // SIGNAL_SCRUB_DESTINATION: totals for one destination.
   ScrubDestination scrub_destination = 20;
+
+  // SIGNAL_SCRUB_RULE_COUNTERS: what each rule matched and dropped.
+  ScrubRuleCounters rule_counters = 21;
 }
 
 enum SignalType {
@@ -175,6 +179,7 @@ enum SignalType {
   SIGNAL_SCRUB_FINGERPRINT = 60; // per-destination traffic buckets, not scored
   SIGNAL_SCRUB_DESTINATION = 62; // per-destination totals, not scored
   SIGNAL_SCRUB_STATUS = 61; // settings and rule state after each COMMAND_SET_RULES, not scored
+  SIGNAL_SCRUB_RULE_COUNTERS = 63; // exact counts per rule, not scored
 }
 
 enum SignalSource {
@@ -369,6 +374,7 @@ message PushRulesAck {
 
 message ListRulesRequest {
   string scope = 1; // empty: all scopes
+  bool include_counters = 2; // fill ListRulesResponse.counters
 }
 
 message ListRulesResponse {
@@ -378,6 +384,10 @@ message ListRulesResponse {
   // false: -dry-run or the kill switch is on and collectors only get
   // PASS and COUNT_UNESTABLISHED rules.
   bool enforcing = 2;
+  // With include_counters: the last report of each connected scrub collector,
+  // limited to the rules above. A collector is missing until its first report,
+  // or if it is too old to send any.
+  repeated ScrubRuleCounters counters = 3;
 }
 
 message UpdateRulesRequest {
@@ -680,6 +690,36 @@ message ScrubDestination {
   uint32 interval_ms = 5;
 }
 
+// ScrubRuleCounters is what the rules of one scrub collector matched and
+// dropped, counted exactly.
+message ScrubRuleCounters {
+  string collector_id = 1; // the analyzer's id for the collector stream
+  string node = 2;         // the collector's host name
+  google.protobuf.Timestamp counted_at = 3; // by the collector's clock
+  // The collector runs with -dry-run: the dropped counts stay 0.
+  bool dry_run = 4;
+  // false: rules are all rules the collector holds, except TUNE rules, which
+  // match nothing. true: they are rules it no longer holds, with their last
+  // counts, sent once.
+  bool removed = 5;
+  repeated RuleCounters rules = 6;
+}
+
+// RuleCounters counts since the collector installed the rule. They only grow
+// while since stays the same. A rule that is replaced by one with other
+// conditions, another action or another rate starts again at 0 with a new since.
+message RuleCounters {
+  string scope = 1;
+  string rule_id = 2; // as pushed, without the scope
+  google.protobuf.Timestamp since = 3; // by the collector's clock
+  // Packets the rule decided about, or that a COUNT_UNESTABLISHED rule counted.
+  // For RATE_LIMIT these include the packets within the limit.
+  uint64 matched_packets = 4;
+  uint64 matched_bytes = 5;   // IP total length, as in Rule.pkt_len
+  uint64 dropped_packets = 6; // dropped by this rule, included in matched_packets
+  uint64 dropped_bytes = 7;
+}
+
 message WatchRequest {
   string subscriber = 1; // name for logs and metrics
 }
@@ -689,6 +729,7 @@ message Decision {
     Command command = 1;
     CampaignObservation campaign = 2;
     ScrubFingerprint fingerprint = 3;
+    ScrubRuleCounters rule_counters = 4;
   }
 }
 

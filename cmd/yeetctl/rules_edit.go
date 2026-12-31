@@ -8,6 +8,8 @@ import (
 	"time"
 
 	apiv1 "PacketYeeter/api/proto/v1"
+
+	"google.golang.org/grpc"
 )
 
 func rulesListCmd(args []string, stdout, stderr io.Writer) int {
@@ -17,6 +19,7 @@ func rulesListCmd(args []string, stdout, stderr io.Writer) int {
 	af := addAnalyzerFlags(fs, true)
 	scope := fs.String("scope", "", "Only list this scope")
 	jsonOut := fs.Bool("json", false, "Print the ListRulesResponse as JSON; with -scope, print that scope's RuleSet, ready for rules push")
+	counters := fs.Bool("counters", false, "Also show what each rule matched and dropped, summed over the scrub collectors; with -json, always print the ListRulesResponse, which has them per collector")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
@@ -29,13 +32,14 @@ func rulesListCmd(args []string, stdout, stderr io.Writer) int {
 		return exitCode(stderr, cmd, err)
 	}
 	defer done()
-	resp, err := client.ListRules(ctx, &apiv1.ListRulesRequest{Scope: *scope})
+	resp, err := client.ListRules(ctx, &apiv1.ListRulesRequest{Scope: *scope, IncludeCounters: *counters},
+		grpc.MaxCallRecvMsgSize(maxSettingsBytes)) // counters come per collector
 	if err != nil {
 		return exitCode(stderr, cmd, rpcError("ListRules", err))
 	}
 	if *jsonOut {
 		var b []byte
-		if *scope == "" {
+		if *scope == "" || *counters {
 			b, err = indentJSON(resp)
 		} else {
 			rs := &apiv1.RuleSet{Scope: *scope}
@@ -56,6 +60,7 @@ func rulesListCmd(args []string, stdout, stderr io.Writer) int {
 	if len(resp.GetRuleSets()) == 0 {
 		fmt.Fprintln(stdout, "No rules.")
 	}
+	totals := sumCounters(resp.GetCounters())
 	for _, rs := range resp.GetRuleSets() {
 		fmt.Fprintf(stdout, "Scope %q: %s\n", rs.GetScope(), describeRules(rs.GetRules()))
 		for _, r := range rs.GetRules() {
@@ -64,9 +69,51 @@ func rulesListCmd(args []string, stdout, stderr io.Writer) int {
 				return exitCode(stderr, cmd, err)
 			}
 			fmt.Fprintf(stdout, "  %s\n", b)
+			if *counters && r.GetAction() != apiv1.RuleAction_RULE_ACTION_TUNE {
+				fmt.Fprintf(stdout, "    %s\n", describeCounters(totals[[2]string{rs.GetScope(), r.GetId()}]))
+			}
 		}
 	}
 	return 0
+}
+
+type counterTotals struct {
+	collectors, dryRun    int
+	matched, matchedBytes uint64
+	dropped, droppedBytes uint64
+}
+
+// sumCounters adds up the collectors' counters by scope and rule id.
+func sumCounters(reports []*apiv1.ScrubRuleCounters) map[[2]string]counterTotals {
+	out := map[[2]string]counterTotals{}
+	for _, c := range reports {
+		for _, r := range c.GetRules() {
+			k := [2]string{r.GetScope(), r.GetRuleId()}
+			t := out[k]
+			t.collectors++
+			if c.GetDryRun() {
+				t.dryRun++
+			}
+			t.matched += r.GetMatchedPackets()
+			t.matchedBytes += r.GetMatchedBytes()
+			t.dropped += r.GetDroppedPackets()
+			t.droppedBytes += r.GetDroppedBytes()
+			out[k] = t
+		}
+	}
+	return out
+}
+
+func describeCounters(t counterTotals) string {
+	if t.collectors == 0 {
+		return "no counters reported"
+	}
+	s := fmt.Sprintf("matched %d packets (%d bytes), dropped %d packets (%d bytes) on %d collector(s)",
+		t.matched, t.matchedBytes, t.dropped, t.droppedBytes, t.collectors)
+	if t.dryRun > 0 {
+		s += fmt.Sprintf("; %d of them in -dry-run, which drops nothing", t.dryRun)
+	}
+	return s
 }
 
 // rulesUpdateCmd implements `rules upsert <file>` and `rules remove <id>...`.

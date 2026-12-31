@@ -2072,7 +2072,7 @@ static __always_inline int scrub_is_nd(struct ipv6hdr *ip6, void *data_end) {
 // TCP packets of no connection the node knows; see "Scrub connections".
 #define RULE_ACTION_DROP_UNESTABLISHED  4
 #define RULE_ACTION_COUNT_UNESTABLISHED 5
-#define RULE_ACTIONS                    8 // rule_matches size, a power of two
+#define RULE_ACTIONS                    8 // a power of two above the largest
 
 #define RULE_FRAG_ANY  0
 #define RULE_FRAG_ONLY 1
@@ -2169,13 +2169,21 @@ struct {
     __type(value, struct rule_bucket);
 } rule_buckets SEC(".maps");
 
-// Matches by RULE_ACTION_* index.
+// What one rule matched, and how much of that it dropped (nothing in monitor
+// mode). Bytes are IP lengths, as in the fingerprints.
+struct rule_counter {
+    __u64 packets;
+    __u64 bytes;
+    __u64 dropped_packets;
+    __u64 dropped_bytes;
+};
+
 struct {
     __uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
-    __uint(max_entries, RULE_ACTIONS);
+    __uint(max_entries, RULE_SLOTS);
     __type(key, __u32);
-    __type(value, __u64);
-} rule_matches SEC(".maps");
+    __type(value, struct rule_counter);
+} rule_counters SEC(".maps");
 
 // Rules for single addresses. An address found here needs no trie lookup: its
 // list already includes the rules of every wider prefix around it.
@@ -2706,10 +2714,16 @@ __attribute__((noinline)) int scrub_conn_state(struct rule_pkt *p, __u32 seq, __
     return CONN_UNESTABLISHED;
 }
 
-static __always_inline void rule_count_match(__u32 action) {
-    __u64 *matches = bpf_map_lookup_elem(&rule_matches, &action);
-    if (matches)
-        (*matches)++;
+static __always_inline void rule_count(__u32 slot, __u32 len, int dropped) {
+    struct rule_counter *c = bpf_map_lookup_elem(&rule_counters, &slot);
+    if (!c)
+        return;
+    c->packets++;
+    c->bytes += len;
+    if (dropped) {
+        c->dropped_packets++;
+        c->dropped_bytes += len;
+    }
 }
 
 static __always_inline int rule_summary_match(struct rule_summary *s, struct rule_pkt *p, __u32 src) {
@@ -2808,7 +2822,7 @@ __attribute__((noinline)) int scrub_match_rules(struct rule_pkt *p, struct rule_
             p->unestablished = 1;
             // Counting must not change what the rules after it do.
             if (action == RULE_ACTION_COUNT_UNESTABLISHED) {
-                rule_count_match(action);
+                rule_count(slot, p->len, 0);
                 continue;
             }
         }
@@ -3092,14 +3106,14 @@ static __always_inline int scrub_eval_rules(struct xdp_md *ctx, struct rule_pkt 
     if (p->blocked && action != RULE_ACTION_PASS)
         return RULE_VERDICT_NONE;
 
-    rule_count_match(action);
-    if (action == RULE_ACTION_PASS)
-        return RULE_VERDICT_PASS;
+    int drop = action != RULE_ACTION_PASS;
     if (action == RULE_ACTION_RATE_LIMIT) {
         struct scrub_rule *r = bpf_map_lookup_elem(&scrub_rules, &slot);
-        if (!r || p->allowlisted || !rule_over_rate(slot, r, now))
-            return RULE_VERDICT_NONE;
+        drop = r && !p->allowlisted && rule_over_rate(slot, r, now);
     }
+    rule_count(slot, p->len, drop && !is_monitor);
+    if (!drop)
+        return action == RULE_ACTION_PASS ? RULE_VERDICT_PASS : RULE_VERDICT_NONE;
     if (p->v6)
         emit_incident_v6(ctx, (struct in6_addr *)p->src, INCIDENT_RULE_MATCH, now);
     else

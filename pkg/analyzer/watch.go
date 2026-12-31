@@ -25,6 +25,8 @@ const (
 	watchKindCampaign    = "campaign"
 	watchKindFingerprint = "fingerprint"
 
+	watchKindRuleCounters = "rule_counters"
+
 	// Generous upper bound on a collector's fingerprint interval; anything
 	// larger is a malformed or hostile signal, not a configuration choice.
 	maxFingerprintIntervalSeconds = 3600
@@ -33,7 +35,7 @@ const (
 
 func init() {
 	// Export every kind from the start so dashboards see zeros, not gaps.
-	for _, kind := range []string{watchKindCommand, watchKindCampaign, watchKindFingerprint} {
+	for _, kind := range []string{watchKindCommand, watchKindCampaign, watchKindFingerprint, watchKindRuleCounters} {
 		metrics.WatchPublishedTotal.WithLabelValues(kind)
 	}
 }
@@ -123,6 +125,10 @@ type watchSubscriber struct {
 
 func (s *watchSubscriber) push(d *apiv1.Decision) {
 	s.mu.Lock()
+	if s.replaceCounters(d) {
+		s.mu.Unlock()
+		return
+	}
 	if s.n == len(s.ring) {
 		s.ring[s.head] = nil
 		s.head = (s.head + 1) % len(s.ring)
@@ -138,6 +144,24 @@ func (s *watchSubscriber) push(d *apiv1.Decision) {
 	case s.notify <- struct{}{}:
 	default:
 	}
+}
+
+// replaceCounters puts d in the place of an older, unsent report about the same
+// collector's rules, which it supersedes. Such a report can be large, and a slow
+// subscriber would otherwise collect one per collector and interval.
+func (s *watchSubscriber) replaceCounters(d *apiv1.Decision) bool {
+	c := d.GetRuleCounters()
+	if c == nil || c.GetRemoved() {
+		return false
+	}
+	for i := range s.n {
+		at := (s.head + i) % len(s.ring)
+		if old := s.ring[at].GetRuleCounters(); old != nil && !old.GetRemoved() && old.GetCollectorId() == c.GetCollectorId() {
+			s.ring[at] = d
+			return true
+		}
+	}
+	return false
 }
 
 func (s *watchSubscriber) pop() *apiv1.Decision {
@@ -159,8 +183,8 @@ func (s *watchSubscriber) droppedCount() uint64 {
 	return s.dropped
 }
 
-// WatchDecisions streams commands, campaign observations and scrub
-// fingerprints to a controller. The handler goroutine is the subscriber's
+// WatchDecisions streams commands, campaign observations, scrub fingerprints
+// and rule counters to a controller. The handler goroutine is the subscriber's
 // only sender, so there is nothing to leak once it returns.
 func (a *Analyzer) WatchDecisions(req *apiv1.WatchRequest, stream apiv1.AnalyzerService_WatchDecisionsServer) error {
 	if a.watch == nil {

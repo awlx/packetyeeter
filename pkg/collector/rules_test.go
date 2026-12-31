@@ -26,6 +26,8 @@ type fakeRuleMaps struct {
 	bodies  map[uint16]ebpf.ScrubRule
 	puts    []uint16
 	resets  []uint16
+	counts  map[uint16]ebpf.RuleCounter
+	readErr error
 	tries   [2]map[netip.Prefix][]uint16
 	tunes   [2]map[netip.Prefix]ebpf.RuleTuning
 	swaps   [2][]map[netip.Prefix][]uint16
@@ -37,7 +39,7 @@ type fakeRuleMaps struct {
 }
 
 func newFakeRuleMaps() *fakeRuleMaps {
-	return &fakeRuleMaps{bodies: map[uint16]ebpf.ScrubRule{}}
+	return &fakeRuleMaps{bodies: map[uint16]ebpf.ScrubRule{}, counts: map[uint16]ebpf.RuleCounter{}}
 }
 
 func (f *fakeRuleMaps) PutRuleBody(slot uint16, r *ebpf.ScrubRule) error {
@@ -52,6 +54,15 @@ func (f *fakeRuleMaps) PutRuleBody(slot uint16, r *ebpf.ScrubRule) error {
 func (f *fakeRuleMaps) ResetRuleBucket(slot uint16) error {
 	f.resets = append(f.resets, slot)
 	return nil
+}
+
+func (f *fakeRuleMaps) ResetRuleCounter(slot uint16, _ uint8) error {
+	f.counts[slot] = ebpf.RuleCounter{}
+	return nil
+}
+
+func (f *fakeRuleMaps) ReadRuleCounter(slot uint16) (ebpf.RuleCounter, error) {
+	return f.counts[slot], f.readErr
 }
 
 func (f *fakeRuleMaps) SwapRules(v6 bool, in map[netip.Prefix]ebpf.RuleEntry) error {

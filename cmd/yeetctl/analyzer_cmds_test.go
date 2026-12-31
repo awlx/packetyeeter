@@ -433,6 +433,11 @@ func TestWatch(t *testing.T) {
 		{Kind: &apiv1.Decision_Command{Command: cmd}},
 		{Kind: &apiv1.Decision_Fingerprint{Fingerprint: fp}},
 		{Kind: &apiv1.Decision_Campaign{Campaign: camp}},
+		{Kind: &apiv1.Decision_RuleCounters{RuleCounters: &apiv1.ScrubRuleCounters{
+			CollectorId: "peer#1", Node: "n1", Removed: true, Rules: []*apiv1.RuleCounters{
+				{Scope: "s", RuleId: "a", MatchedPackets: 10, MatchedBytes: 1000, DroppedPackets: 4, DroppedBytes: 400},
+				{Scope: "s", RuleId: "b", MatchedPackets: 1, MatchedBytes: 50},
+			}}}},
 	}
 
 	for _, jsonOut := range []bool{false, true} {
@@ -489,6 +494,7 @@ func TestWatch(t *testing.T) {
 			` command BLOCK_IP ip=192.0.2.7 duration=5m0s source=analyzer reason="rate limit"`,
 			` fingerprint collector=peer#1 dst=2001:db8::1 protocol=17 dst_port=53 size_bucket=2 ttl_bucket=1 src_net=2001:db8:1:: dropped=true packets=10 bytes=4000 interval=10s`,
 			` campaign vector=udp_flood protocol=17 dst_prefix=192.0.2.0/24 rate=12.5/s`,
+			` rule_counters collector=peer#1 node=n1 removed=true rules=2 matched_packets=11 matched_bytes=1050 dropped_packets=4 dropped_bytes=400`,
 		} {
 			if !strings.HasSuffix(lines[i], want) {
 				t.Errorf("line %d = %q, want suffix %q", i, lines[i], want)

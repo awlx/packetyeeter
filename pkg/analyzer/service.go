@@ -362,7 +362,7 @@ type Analyzer struct {
 	listener     net.Listener
 	grpcCreds    credentials.TransportCredentials // nil = plaintext
 	controlAuthz *grpctls.MethodAuthorizer
-	statusMu     sync.Mutex // serialises storeScrubStatus
+	statusMu     sync.Mutex // serialises storeReport
 	statusLog    logBudget
 
 	// Metrics server
@@ -394,6 +394,9 @@ type collectorStream struct {
 	connections atomic.Bool
 	// status is the last SIGNAL_SCRUB_STATUS, nil before the first.
 	status atomic.Pointer[scrubStatusReport]
+	// ruleCounters is the last SIGNAL_SCRUB_RULE_COUNTERS about the rules the
+	// collector holds, nil before the first.
+	ruleCounters atomic.Pointer[scrubStatusReport]
 	// statusProblems are the errors last reported, so that only changes are
 	// logged. Only the stream's receive goroutine uses it.
 	statusProblems string
@@ -1123,6 +1126,11 @@ func (a *Analyzer) recvSignals(ctx context.Context, collectorID string, cs *coll
 
 		if sig.GetType() == apiv1.SignalType_SIGNAL_SCRUB_STATUS {
 			a.handleScrubStatus(collectorID, cs, sig)
+			continue
+		}
+
+		if sig.GetType() == apiv1.SignalType_SIGNAL_SCRUB_RULE_COUNTERS {
+			a.handleRuleCounters(collectorID, cs, sig)
 			continue
 		}
 

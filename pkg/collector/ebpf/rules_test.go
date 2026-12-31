@@ -17,6 +17,7 @@ func TestRuleLayout(t *testing.T) {
 		{"rule_list", ruleList{}, 712},
 		{"rule_summary", ruleSummary{}, 20},
 		{"rule_bucket", ruleBucket{}, 64},
+		{"rule_counter", RuleCounter{}, 32},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

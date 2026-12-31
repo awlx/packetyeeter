@@ -288,10 +288,17 @@ func (a *Analyzer) ListRules(_ context.Context, req *apiv1.ListRulesRequest) (*a
 	if err := a.checkRuleAccess(); err != nil {
 		return nil, err
 	}
-	return &apiv1.ListRulesResponse{
+	resp := &apiv1.ListRulesResponse{
 		RuleSets:  a.rules.list(req.GetScope(), time.Now()),
 		Enforcing: a.Enforcing(),
-	}, nil
+	}
+	if req.GetIncludeCounters() {
+		var err error
+		if resp.Counters, err = a.listRuleCounters(resp.RuleSets); err != nil {
+			return nil, status.Error(codes.Internal, err.Error())
+		}
+	}
+	return resp, nil
 }
 
 // UpdateRules changes single rules of one scope.

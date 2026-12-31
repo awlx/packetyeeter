@@ -220,6 +220,10 @@ type Collector struct {
 	// lastRuleError is why the last rule set was rejected, empty once one
 	// applied. Only the command goroutine touches it.
 	lastRuleError string
+	// ruleReportMu serialises reportRuleCounters and guards ruleCountersSent:
+	// the last report had rules.
+	ruleReportMu     sync.Mutex
+	ruleCountersSent bool
 	// tuneProblems are the TUNE options of the installed rules that this node
 	// could not follow; same goroutine.
 	tuneProblems    []string
