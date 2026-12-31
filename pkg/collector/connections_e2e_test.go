@@ -23,8 +23,14 @@ import (
 
 func loadConnScrub(t *testing.T, synCookies bool, dst string, actions ...apiv1.RuleAction) (*ebpf.Maps, *cebpf.Program) {
 	t.Helper()
+	return loadConnScrubConfig(t, ebpf.LoaderConfig{SynCookies: synCookies}, dst, actions...)
+}
+
+func loadConnScrubConfig(t *testing.T, cfg ebpf.LoaderConfig, dst string, actions ...apiv1.RuleAction) (*ebpf.Maps, *cebpf.Program) {
+	t.Helper()
 	requireRoot(t)
-	l := ebpf.NewLoader(ebpf.LoaderConfig{Mode: ebpf.ModeScrub, SynCookies: synCookies, Connections: 65536, FingerprintExactTotals: true})
+	cfg.Mode, cfg.Connections = ebpf.ModeScrub, 65536
+	l := ebpf.NewLoader(cfg)
 	if err := l.Load(); err != nil {
 		t.Fatalf("load: %v", err)
 	}

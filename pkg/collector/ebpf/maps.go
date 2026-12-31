@@ -42,7 +42,7 @@ type Maps struct {
 	RuleHostsV6         *ebpf.Map
 	FingerprintsA       *ebpf.Map // Scrub fingerprints, filled while the generation is odd
 	FingerprintsB       *ebpf.Map // ... and while it is even
-	FingerprintsNoSrcA  *ebpf.Map // The same without sources, for what found no room there
+	FingerprintsNoSrcA  *ebpf.Map // The same without sources, for what found no room there; nil without exact totals
 	FingerprintsNoSrcB  *ebpf.Map
 	FingerprintsDstA    *ebpf.Map // Totals per destination, for what found no room there either
 	FingerprintsDstB    *ebpf.Map

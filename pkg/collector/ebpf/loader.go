@@ -275,10 +275,6 @@ func (l *Loader) Load() error {
 		RuleHostsV6:         l.coll.Maps["rule_hosts_v6"],
 		FingerprintsA:       l.coll.Maps["fingerprints_a"],
 		FingerprintsB:       l.coll.Maps["fingerprints_b"],
-		FingerprintsNoSrcA:  l.coll.Maps["fingerprints_nosrc_a"],
-		FingerprintsNoSrcB:  l.coll.Maps["fingerprints_nosrc_b"],
-		FingerprintsDstA:    l.coll.Maps["fingerprints_dst_a"],
-		FingerprintsDstB:    l.coll.Maps["fingerprints_dst_b"],
 		FPOverflow:          l.coll.Maps["fingerprint_overflow"],
 		SynCookieStats:      l.coll.Maps["syncookie_stats"],
 		SynCookieVerifiedV4: l.coll.Maps["syncookie_verified_v4"],
@@ -288,6 +284,12 @@ func (l *Loader) Load() error {
 		RulesTrieSpecV6:     innerSpec(spec, "rules_v6"),
 		RuleHostSpecV4:      innerSpec(spec, "rule_hosts_v4"),
 		RuleHostSpecV6:      innerSpec(spec, "rule_hosts_v6"),
+	}
+	if l.cfg.FingerprintExactTotals {
+		l.maps.FingerprintsNoSrcA = l.coll.Maps["fingerprints_nosrc_a"]
+		l.maps.FingerprintsNoSrcB = l.coll.Maps["fingerprints_nosrc_b"]
+		l.maps.FingerprintsDstA = l.coll.Maps["fingerprints_dst_a"]
+		l.maps.FingerprintsDstB = l.coll.Maps["fingerprints_dst_b"]
 	}
 
 	return nil

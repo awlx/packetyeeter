@@ -63,11 +63,11 @@ const (
 // Fingerprint is one bucket summed over CPUs.
 type Fingerprint struct {
 	Key     FingerprintKey
-	Detail  FingerprintDetail
 	Packets uint64
 	Bytes   uint64
 	Syns    uint64 // TCP SYNs without ACK, included in Packets
 	Sample  uint32 // one in N packets was counted, and the counts scaled up by N
+	Detail  FingerprintDetail
 }
 
 // fpCounter mirrors struct fp_counter.
@@ -111,7 +111,7 @@ func FingerprintSrcNet(src net.IP) net.IP {
 }
 
 // fingerprintMaps returns the maps XDP fills while gen is active, by
-// FingerprintDetail.
+// FingerprintDetail. All but the first are nil without exact totals.
 func (m *Maps) fingerprintMaps(gen uint32) [fingerprintLevels]*ebpf.Map {
 	if gen&1 == 1 {
 		return [...]*ebpf.Map{m.FingerprintsA, m.FingerprintsNoSrcA, m.FingerprintsDstA}
@@ -140,14 +140,21 @@ func (m *Maps) DrainFingerprints(gen uint32) ([]Fingerprint, error) {
 	var out []Fingerprint
 	var errs []error
 	for detail, fm := range m.fingerprintMaps(gen) {
+		if fm == nil && detail > 0 {
+			break
+		}
 		if fm == nil {
-			return out, errors.Join(append(errs, errors.New("fingerprint maps not loaded"))...)
+			return nil, errors.New("fingerprint maps not loaded")
 		}
 		fps, err := drainFingerprints(ciliumDrainMap{fm}, buf)
 		for i := range fps {
 			fps[i].Detail = FingerprintDetail(detail)
 		}
-		out = append(out, fps...)
+		if out == nil {
+			out = fps // can be large, so it is not copied
+		} else {
+			out = append(out, fps...)
+		}
 		errs = append(errs, err)
 	}
 	return out, errors.Join(errs...)

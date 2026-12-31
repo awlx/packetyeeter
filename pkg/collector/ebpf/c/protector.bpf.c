@@ -2870,9 +2870,9 @@ struct {
 } fingerprints_b SEC(".maps");
 
 // With -fingerprint-exact-totals, what finds no room above goes into smaller maps
-// with less detail, so that a flood from random senders costs detail, not packets: first without the source
-// network, then, as random ports fill that map too, only per destination and
-// verdict.
+// with less detail, so that a flood from random senders costs detail, not packets:
+// first without the source network, then, as random ports fill that map too, only
+// per destination and verdict.
 #define FP_REST_SIZE 16384
 #define FP_LEVELS 3
 

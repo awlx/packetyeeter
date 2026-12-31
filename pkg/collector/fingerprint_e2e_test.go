@@ -457,7 +457,7 @@ func TestScrubFingerprintUnestablishedMapFull(t *testing.T) {
 	for _, fam := range connFamilies {
 		t.Run(fam.name, func(t *testing.T) {
 			// Loaded without fingerprints, so each map holds one bucket.
-			m, prog := loadConnScrub(t, false, fam.prefix, countUnest)
+			m, prog := loadConnScrubConfig(t, ebpf.LoaderConfig{FingerprintExactTotals: true}, fam.prefix, countUnest)
 			if err := m.SetFingerprintGeneration(1); err != nil {
 				t.Fatal(err)
 			}
@@ -600,13 +600,20 @@ func TestScrubFingerprintsOffShrinksMaps(t *testing.T) {
 	const full, rest = ebpf.FingerprintMapSize, ebpf.FingerprintRestSize
 	for _, tc := range []struct {
 		on, exact  bool
-		full, rest uint32
-	}{{false, false, 1, 1}, {false, true, 1, 1}, {true, false, full, 1}, {true, true, full, rest}} {
+		full, rest uint32 // 0: not available
+	}{{false, false, 1, 0}, {false, true, 1, 1}, {true, false, full, 0}, {true, true, full, rest}} {
 		_, m := loadScrub(t, ebpf.LoaderConfig{Fingerprints: tc.on, FingerprintExactTotals: tc.exact})
-		for fm, want := range map[*cebpf.Map]uint32{
-			m.FingerprintsA: tc.full, m.FingerprintsB: tc.full,
-			m.FingerprintsNoSrcA: tc.rest, m.FingerprintsNoSrcB: tc.rest, m.FingerprintsDstA: tc.rest, m.FingerprintsDstB: tc.rest,
-		} {
+		for i, fm := range []*cebpf.Map{m.FingerprintsA, m.FingerprintsB, m.FingerprintsNoSrcA, m.FingerprintsNoSrcB, m.FingerprintsDstA, m.FingerprintsDstB} {
+			want := tc.full
+			if i > 1 {
+				want = tc.rest
+			}
+			if fm == nil || want == 0 {
+				if fm != nil || want != 0 {
+					t.Errorf("%+v: map %d is %v, want max_entries %d", tc, i, fm, want)
+				}
+				continue
+			}
 			info, err := fm.Info()
 			if err != nil {
 				t.Fatal(err)

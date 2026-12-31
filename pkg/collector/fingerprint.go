@@ -233,7 +233,8 @@ func fingerprintSignal(collectorID string, fp ebpf.Fingerprint, interval time.Du
 // its own, and most of its packets are then only counted in missed. They are
 // split by the number of buckets, not of packets, since only traffic that keeps
 // opening new buckets misses any. A bucket of traffic sampled at one in N stands
-// for N of them. With exact totals nothing is left to split, so missed must be 0.
+// for N of them. With exact totals, what
+// is missed belongs to destinations that no map had room for, so the caller passes 0.
 func destinationTotals(fps []ebpf.Fingerprint, missed uint64, interval time.Duration, limit int) []*apiv1.ScrubDestination {
 	type total struct {
 		*apiv1.ScrubDestination
