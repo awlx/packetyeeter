@@ -587,12 +587,18 @@ also reported on its own; see
   (`make e2e-hwdrop-test`). The emulated card matches and counts, but it says
   nothing about speed, table sizes or what real firmware does.
 - On a real ConnectX-5 (2x25G, kernel 7.3.8 with `CONFIG_MLX5_CLS_ACT`), with UDP packets
-  of 64 bytes at 37 Mpps, 7 of 8 of them matched by three `DROP` rules. Over about 10 seconds of
-  each 22-second flood,
-  clean traffic lost 0.00 and 0.01% with the flag, and 16.2 and 16.7% without it. With
-  the flag the cores were 8 to 17% busy, without it 100%.
-- **Not on a real card:** longer runs, many filters, TCP or fragmented floods, how long
-  filters take to go in, and a killed collector.
+  of 64 bytes at 37 Mpps, 7 of 8 of them matched by three `DROP` rules. Over about 10 seconds
+  of each 22-second flood, clean traffic lost 0.00 and 0.01% with the flag, and 16.2
+  and 16.7% without it. With the flag the cores were 8 to 17% busy, without it 100%.
+- The counts on the same card, in six floods of that kind over 55 seconds: the drop
+  metric matched the port counters to the packet, about 1.78 billion drops each. In
+  windows of 10 seconds it was between 0.11% too low and 0.004% too high. The `clsact`
+  qdisc was gone after each of six normal stops.
+- One IPv6 and one IPv4 rule together on that card, at 10 Gbit/s of mixed sizes: it
+  dropped what both matched.
+- **Not on a real card:** longer runs, many filters, IPv6 floods at line rate, TCP or
+  fragmented floods, how long filters take to go in, a rule that leaves the card during
+  a flood, and a killed collector.
 
 ## Sources
 
