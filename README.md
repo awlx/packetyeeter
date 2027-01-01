@@ -1,304 +1,199 @@
 # PacketYeeter
 
-PacketYeeter is a high-performance, eBPF-based DDoS protection and traffic filtering tool written in Go. It leverages the Linux Kernel's XDP (Express Data Path) and TC (Traffic Control) subsystems to inspect, classify, and drop malicious traffic at line rate.
+PacketYeeter is a DDoS protection and traffic filtering system written in Go. It uses Linux XDP and TC eBPF programs to inspect packets and enforce blocks. The collector runs on each protected host. The analyzer runs in userspace and coordinates detection across collectors.
 
-## Key Features
+## Features
 
-1.  **SYN Flood Detection & Mitigation (Layer 4)**
-    *   **Detection**: Uses eBPF TC (Ingress/Egress) to track TCP handshake states. Pending entries are cleared when a matching ACK arrives; entries still incomplete after 3 seconds are consumed once and reported as per-source aggregates. Aggregate reports contribute detection evidence but are excluded from per-connection timing, baseline, clock-skew, and entropy training.
-    *   **Mitigation**: Incomplete-handshake signals are streamed to the analyzer, which applies the `-ddos-min-incomplete` threshold and returns a block decision over gRPC — blocking is analyzer-driven, not an automatic kernel-space decision.
-    *   **Enforcement**: XDP drops packets from IPs the collector has been told to block, before they reach the OS network stack.
-    *   **SYN cookies**: PacketYeeter does *not* implement its own SYN cookie challenge/response in XDP — because the XDP program transparently passes legitimate traffic straight into the local kernel's TCP stack, a spoofed SYN-ACK challenge answered directly by XDP would leave the client believing the connection is already established, so there is no protocol-safe way to hand it off to the real stack afterward without sending a second, unexpected SYN-ACK. Instead, the collector checks `net.ipv4.tcp_syncookies` at startup and logs a warning if it's disabled, since that's the kernel's own (already-present, battle-tested) SYN cookie implementation, complementing PacketYeeter's incomplete-handshake detection and `blocked_ips` enforcement above.
+- Kernel packet filtering. XDP drops blocked sources, applies CIDR policy, rate-limits ICMP and UDP, and rejects invalid TCP flags.
+- Handshake and latency signals. TC tracks TCP handshakes and latency. The collector sends these signals to the analyzer.
+- Analyzer decisions. The analyzer runs reputation scoring, bot and crawler checks, JA4 lookups, GeoIP and ASN enrichment, threat intelligence, and optional ML inference.
+- HAProxy integration. SPOE sends HTTP context and JA4 fingerprints to the collector.
+- Sustained-download detection. Optional volume and breadth analysis uses SPOE request data and TC egress byte counters.
+- Dry-run controls. The analyzer and collector dry-run flags are independent.
+- Observability. Prometheus metrics, JSON logs, an inspector, and Grafana dashboards are available.
 
-2.  **TCP Flag Sanitization**
-    *   Detects and drops invalid TCP flag combinations commonly used in reconnaissance scans and attacks:
-        *   **SYN-FIN** (Impossible state)
-        *   **Xmas Tree** (FIN + PSH + URG)
-        *   **NULL Scan** (No flags)
-    *   Each detection is classified by scan type and reported to the analyzer as a `SIGNAL_BAD_FLAGS` signal (previously these drops were kernel-only and invisible outside `packetyeeter_tcp_bad_flags_blocks_total`). Repeat offenders accumulate reputation penalties and can be banned via the same feedback loop used for other floods.
+## Detection and enforcement
 
-3.  **IP Allowlist (CIDR Support)**
-    *   Protect specific IPs or ranges (CIDR notation) from ever being blocked. In scrub mode, runtime `DROP` rules still apply to them (see [Rules and the allowlist](docs/operations.md#rules-and-the-allowlist)).
-    *   Allowlisted CIDRs are synced into kernel-space LPM trie maps (`allowlist_v4`/`allowlist_v6`) at startup and updated dynamically when the analyzer pushes allowlist commands, so the XDP program bypasses matching traffic directly; the collector's userspace block-decision path also honors the same list as a second layer of defense. (TC-side handshake/latency tracking still observes allowlisted traffic — it only tracks state, it never blocks.)
-    *   Supports both IPv4 and IPv6 CIDRs.
+- Incomplete handshakes. TC tracks pending handshakes. A matching ACK clears an entry. The collector reports entries that remain incomplete after `-handshake-timeout`, which defaults to `3s`. Aggregate reports provide detection evidence. They do not provide per-connection timing, baseline, clock-skew, or entropy training. The analyzer applies `-ddos-min-incomplete` and returns a block decision over gRPC.
+- SYN cookies. Host mode passes legitimate traffic to the kernel TCP stack. It uses the kernel's `net.ipv4.tcp_syncookies` setting. The collector warns at startup if this setting is disabled. Host mode does not implement a separate XDP SYN cookie challenge. Scrub mode can issue its own challenges with `-scrub-syn-cookies`.
+- TCP flags. XDP rejects SYN-FIN, Xmas Tree, and NULL scan flag combinations. Each detection sends a `SIGNAL_BAD_FLAGS` signal to the analyzer. Repeat offenders can receive reputation penalties.
+- Allowlists and policy. IPv4 and IPv6 CIDRs can bypass filtering with `-allowlist`. These CIDRs are stored in `allowlist_v4` and `allowlist_v6`. TC still tracks handshake and latency state for allowlisted traffic, but it does not block that traffic. The `-policy` flag can force `block` or `monitor` for a CIDR. Policy rules are stored in `policy_v4` and `policy_v6` and are set at startup. Scrub mode runtime `DROP` rules still apply to allowlisted sources.
+- Rate limits. XDP enforces ICMP and UDP rate limits.
+- Incident logging. Kernel drops emit perf events with the source, kernel timestamp, and reason. The collector logs the first incident and a summary for each reason in a 10-second interval. It increments `packetyeeter_kernel_incidents_total{reason=...}`. Reasons include `blocked_ip`, `policy_block`, `icmp_rate`, `udp_rate`, `udp_frag`, `bad_flags`, `malformed`, and `rule_match`.
+- Reputation. The analyzer scores IPs, JA4 fingerprints, and ASNs. Scores start at zero. The default signal weight is `5.0`. Incomplete-handshake signals have a weight cap of `20`. The ASN weight is `0.1` to `0.25` times the signal weight. The JA4H weight is `0.6` times the signal weight. Scores decay by a factor of `0.95` every 30 minutes. The default block threshold is `75.0`, set by `-reputation-threshold`. The `packetyeeter_reputation_score` gauge tracks current scores.
+- JA4 and latency. HAProxy SPOE provides JA4H and JA4T data. eBPF provides handshake latency data. The analyzer uses adaptive per-ASN baselines and heuristics. Proxy lag is client request time minus network RTT.
+- GeoIP and ASN. Optional MaxMind databases add ASN, organization, and country context. The `-geoip-country` flag enables country-level enrichment.
+- Sustained downloads. The analyzer can detect volume and breadth over a sliding window. The volume path uses request count, distinct resources, sections, and bytes. The shape path uses request count, distinct resources, and sections without a byte floor. Hostnames and paths are hashed to 64-bit values. Verified crawlers get higher request and byte floors. Resource and section floors do not change. `-sustained-enabled` enables measurement. `-sustained-enforce` enables blocks. Collector `-egress-accounting` supplies byte counts for the volume path. `-sustained-hold-seconds` sets the enforcement hold. `-sustained-max-hold-seconds` sets a hard ceiling. `GET /api/sustained` shows thresholds and margins.
+- Dry-run and enforcement stop. Analyzer `-dry-run` suppresses block commands. Collector `-dry-run` suppresses its own kernel drops. `POST /api/enforcement/stop` suppresses enforcing commands without stopping detection or metrics. Unblock and allowlist commands remain allowed. `GET /api/enforcement` reports the current state. The stop state is not persisted. A restart returns to the deployed configuration.
 
-3.5. **Per-CIDR Policy Engine**
-    *   Lets an operator force a `block` or `monitor` decision for a whole network range via the `-policy` flag, checked in XDP right after the allowlist and before every other detection.
-    *   `block` drops all matching traffic outright (still subject to the collector's own `-dry-run`/monitor mode, so a new policy can be tested log-only before it takes effect).
-    *   `monitor` forces monitor-mode for matching sources only — useful for staging a CIDR's blast radius, or for a range that shouldn't be dropped by any detection but isn't fully allowlisted either.
-    *   Policy rules are kernel-space LPM trie maps (`policy_v4`/`policy_v6`), populated once at startup from `-policy`; they are not currently mutated at runtime by the analyzer (unlike the allowlist).
+## Project docs
 
-3.6. **Structured Incident Logging**
-    *   Every kernel-space drop decision (policy block, blocked-IP enforcement, ICMP/UDP rate-limit drop, IPv6 fragment drop, bad-flags drop) emits a compact structured record — source address, kernel timestamp, and a reason code — over a dedicated eBPF perf event array, in addition to whatever counters/signals that detection already produces.
-    *   The collector decodes these records and logs one `Warn` entry for the first incident of each reason in each 10-second interval (message `Kernel-space enforcement incident`, fields: `ip`, `reason`, `kernel_timestamp`). If more incidents of that reason occur in the interval, the collector logs one `Warn` summary for that reason at the end of the interval (message `Kernel-space enforcement incident summary`, fields: `reason`, `count`, `interval`). `count` includes the first incident. The log shows when an incident starts and how large it is, and does not write one line per drop.
-    *   Each incident also increments `packetyeeter_kernel_incidents_total{reason=...}`, a low-cardinality Prometheus counter for dashboards/alerting (`reason` is one of `blocked_ip`, `policy_block`, `icmp_rate`, `udp_rate`, `udp_frag`, `bad_flags`, `malformed`, `rule_match`).
-    *   This is purely an observability feature — it does not change enforcement behavior or generate new analyzer signals for reasons that already have one (bad flags, ICMP/UDP floods already stream `SIGNAL_*` events to the analyzer).
-
-4.  **Volumetric Rate Limiting (ICMP & UDP)**
-    *   **ICMP**: Limits the rate of ICMP packets from a single source to prevent ping floods.
-    *   **UDP**: Strict rate limiting for UDP traffic to mitigate amplification/flood attacks.
-    *   Thresholds are enforced directly in XDP for maximum performance.
-
-5.  **Reputation Engine (Anomaly Scoring)**
-    *   **Concept**: Assigns a numerical "Reputation Score" to every IP, JA4 fingerprint, and ASN interacting with the system.
-    *   **Scoring**:
-        *   Scores start at 0.
-        *   Points are added per detected signal using a per-signal weight (default `5.0`, capped at `20` for incomplete-handshake signals). The associated ASN is penalized at a fraction of that weight (`0.1`–`0.25`×), and the associated JA4H fingerprint at `0.6`×.
-        *   Scores degrade over time (decay factor `0.95` every 30 minutes) to forgive transient issues.
-    *   **Enforcement**: If a score exceeds the configured threshold (analyzer default: `75.0`, via `-reputation-threshold`), the entity is marked as a "Bad Actor" and subsequent traffic is dropped (or logged only in Dry-Run Mode).
-    *   **Metrics**: `packetyeeter_reputation_score` (Gauge) tracks the current score of all tracked entities.
-
-5.  **JA4T SSL/TCP Fingerprinting (Layer 4)**
-    *   **Detection**: Passive TCP fingerprinting based on window size, TCP options, and ordering (JA4T format), passed through from HAProxy SPOE.
-    *   **Abuse Detection**: JA4T abuse signals feed into the same generic AI signal-aggregation/confidence scoring as other behavioral signals (no JA4T-specific frequency window).
-    *   **Metrics**: `packetyeeter_ja4t_suspicious_total` (Counter) tracks abuse events.
-
-6.  **JA4L / Latency Monitoring**
-    *   **Detection**: Measures the RTT (Round Trip Time) of the TCP handshake (SYN-ACK -> ACK) passively via eBPF.
-    *   **Adaptive Baseline**: Maintains an EWMA per ASN to avoid penalizing inherently high-latency networks; flags spikes relative to each ASN.
-    *   **Alerting**: 
-        *   Logs warnings for high latency events.
-        *   Metrics: `packetyeeter_high_latency_handshakes_total` (Counter), `packetyeeter_high_latency_max_ms` (Gauge), `packetyeeter_latency_ewma_by_asn_ms` (GaugeVec).
-
-7.  **GeoIP / ASN Intelligence**
-    *   **Enrichment**: Integrates with MaxMind GeoLite2 ASN databases to tag metrics with Autonomous System (ASN) and Organization data. Optionally also loads a GeoLite2-Country/City database (`-geoip-country`) for country-level enrichment, surfaced in the Inspector's "Threats by Country" panel.
-    *   **Insights**: Break down latency, abuse events, and traffic anomalies by Provider (e.g., "Google Cloud", "DigitalOcean") or by country.
-    *   **Metrics**:
-        *   `packetyeeter_latency_by_asn_seconds` (Histogram): Latency distribution per ASN.
-        *   `packetyeeter_abuse_by_asn_total` (Counter): Anomalies and blocks grouped by ASN.
-
-9.  **HAProxy SPOE / L7 Analytics (JA4H + AI Heuristics)**
-    *   **Goal**: Detect proxies/bots via protocol latency, JA4H fingerprinting, and behavioral signals.
-    *   **Mechanism**: HAProxy SPOE sends timestamps + HTTP features (JA4H via Lua, host, UA, headers, cookies) to PacketYeeter.
-    *   **Logic**:
-        *   Compare proxy lag (`client_req_ms` minus network RTT) against an adaptive per-ASN threshold.
-        *   **JA4H** fingerprinting via upstream lua (`fingerprint_ja4h`).
-        *   **Heuristics**: suspicious UA, missing headers, host-aware cookie expectations, honeypot paths, sequential path enumeration (alpha/numeric), low asset ratio (HTML >> assets).
-        *   **Detection**:
-            *   Static: `len(signals) >= 2` OR severe signals (`honeypot`, `numeric_seq`, `alpha_seq`).
-            *   Adaptive (EWMA): per-ASN proxy-lag baseline in milliseconds, with a 1000ms floor; flags when `proxy_lag_ms > max(1000, ewma_lag_ms*3 + 200)` (and, when RTT is known, also requires `proxy_lag_ms > rtt_ms*2`).
-    *   **Metrics**:
-        *   `packetyeeter_client_req_time_ms` (Histogram)
-        *   `packetyeeter_proxy_lag_max_ms` (Gauge)
-        *   `packetyeeter_proxy_lag_ewma_by_asn_ms` (GaugeVec)
-        *   `packetyeeter_spoe_anomaly_total` (Counter)
-        *   `packetyeeter_spoe_handler_seconds` (Histogram)
-        *   `packetyeeter_spoe_processing_seconds` (Histogram)
-        *   `packetyeeter_spoe_queue_depth` (Gauge)
-        *   `packetyeeter_spoe_queue_drops_total` (Counter)
-        *   `packetyeeter_ai_signals_total` (Counter)
-        *   `packetyeeter_ai_signals_by_type_total` (CounterVec)
-        *   `packetyeeter_ai_signals_by_asn_total` (CounterVec)
-        *   `packetyeeter_ai_detections_total` (Counter)
-        *   `packetyeeter_ai_detections_by_asn_total` (CounterVec)
-        *   `packetyeeter_ai_detections_by_ja4h_total` (CounterVec)
-        *   `packetyeeter_ai_detections_by_ip_total` (CounterVec)
-        *   `packetyeeter_ai_signal_ewma_by_asn` (GaugeVec)
-        *   `packetyeeter_ai_signal_ewma_by_ja4h` (GaugeVec)
-
-> **Consistency**: signals are canonicalized (case-insensitive) and block commands are deduped per IP to avoid double blocks from overlapping detectors.
-
-> **Logging schema** (JSON): `component`, `event`, `ip`, `asn`, `ja4h`, `confidence`, `ml_confidence`, `ml_category`, `bot_category`, `reason`, `duration_secs`, `signal_count`, `signal_breakdown`, `source_breakdown`
-
-> **Dashboards**: Prom/Influx dashboards map panels to metrics; see `docs/observability.md`.
-
-8.  **Sustained-Download Detection (Volume & Breadth)**
-    *   **Goal**: Catch scrapers, mirrors, and enumeration — abuse defined by *duration and breadth* rather than by rate. A client that stays under every per-second limit but sustains that rate for an hour across thousands of distinct resources is invisible to a rate limiter and obvious over a five-minute window.
-    *   **Two independent selection paths**, evaluated over the same sliding window:
-        *   **Volume**: many requests, many distinct resources, spread over many sections, moving a large number of bytes. Catches bulk mirroring and content theft.
-        *   **Shape**: many distinct resources spread thinly across many sections, with **no byte floor at all**. Catches enumeration, which would otherwise need a byte threshold low enough to sweep up legitimate traffic. A `resources-per-section` ceiling is what keeps ordinary deep usage (a CI job hammering a handful of sections) out of this path.
-    *   **Where the inputs come from**:
-        *   *Breadth* comes from the existing SPOE feed — `host` and `path` are already in the HTTP context, so no HAProxy configuration change is needed.
-        *   *Bytes* come from **eBPF TC egress per-client counters** (collector `-egress-accounting`), not from HAProxy. HAProxy cannot report transferred bytes over SPOE: its byte counters are stream-scoped, `on-http-response` fires before the body is transferred, and a fresh stream is allocated for each request on a keep-alive connection. The egress counters see real wire bytes, including streamed and chunked responses. Without `-egress-accounting` only the shape path can fire.
-    *   **Privacy**: hostnames and paths are reduced to 64-bit hashes on the way in and never retained. The tracker only ever counts and compares distinct values, so it never needs to read them back.
-    *   **Reputation raises thresholds, it does not exempt**: a verified crawler (Googlebot and friends, verified by the existing bot verifier) gets its request and byte floors multiplied by `-sustained-reputation-factor`. A verified crawler that starts mirroring the site is still caught, it just has to try harder. Resource and section floors are *not* raised — breadth is not an entitlement. Operator-allowlisted IPs are skipped entirely, consistent with the rest of the analyzer.
-    *   **Enforcement hold, with a hard ceiling**: blocking a client destroys the byte evidence that selected it, so a selected client stays selected for `-sustained-hold-seconds`. Release is judged on requests and breadth only — never bytes — and every leg must hold. `-sustained-max-hold-seconds` bounds this, because once enforcement has removed the evidence nothing measurable separates a false positive from a suppressed true positive. Good-reputation clients leave at the floor rather than the ceiling.
-    *   **Detect-only by default**: `-sustained-enabled` turns on measurement; `-sustained-enforce` is a *separate* flag that turns decisions into blocks. Tune against `GET /api/sustained` on the inspector, which reports per client which thresholds it is under (`blockers`) and how close it is to each (`margins`), plus a tri-state `watching` / `would_block` / `blocking` action.
-    *   **Metrics**: `packetyeeter_sustained_decisions_total{path,outcome}`, `packetyeeter_sustained_tracked_clients`, `packetyeeter_sustained_held_clients`, `packetyeeter_sustained_client_evictions_total`, `packetyeeter_sustained_reputation_deferrals_total`, plus the collector-side inputs `packetyeeter_egress_volume_signals_total` and `packetyeeter_egress_bytes_reported_total`.
-
-11. **Monitor / Dry-Run Mode & Runtime Enforcement Kill Switch**
-    *   Run the analyzer with `-dry-run` to log detections and update metrics **without** sending BLOCK commands to the collector.
-    *   Run the collector with `-dry-run` to put its own kernel-space detections (bad flags, SYN-flood blocklist, ICMP/UDP rate limits) into log-only mode **without** dropping matching traffic.
-    *   The two flags are independent; for a full dry-run rollout, enable both.
-    *   **Runtime kill switch**: `POST /api/enforcement/stop` on the analyzer's inspector (same-origin guarded) suppresses **every** enforcing command — from all detectors, not just one — while leaving detection, scoring, metrics, and the reporting surfaces running. `-dry-run` is a deployment decision fixed at startup; this is an incident response reachable in seconds, for when something is being blocked that should not be and there is no time to work out which detector is responsible.
-        *   *Relieving* commands (unblock, allowlist) are deliberately **not** suppressed. The switch is pulled precisely when a block is wrong, so stopping the commands that undo a block would make things worse.
-        *   Deliberately one-way. Resuming requires a config change and a restart, which leaves a record of the decision. State is not persisted, so a restart returns to the deployed configuration.
-        *   `GET /api/enforcement` reports the current state. `packetyeeter_enforcement_stopped` (gauge) and `packetyeeter_enforcement_suppressed_commands_total` (counter) expose it to alerting.
-
-12. **Observability & Metrics**
-    *   **Prometheus Exporters**: Each daemon exposes its own metrics endpoint (collector default `:2112`, analyzer default `:9091`) covering block counts, pps rates, reputation, and attack types.
-    *   **Structured Logging**: All logs are emitted in JSON format for easy ingestion by Logstash/Fluentd/Vector.
-    *   **Grafana Dashboard**: Includes a pre-built dashboard (`grafana-dashboard.json`) for visualizing attack traffic (IPs excluded in default dashboard; private dashboards can include IPs from metrics).
-
-## Project Docs
-
-*   [`CONTRIBUTING.md`](CONTRIBUTING.md): build, test, and PR workflow.
-*   [`SECURITY.md`](SECURITY.md): private vulnerability reporting guidance.
-*   [`docs/operations.md`](docs/operations.md): deployment, listener exposure, systemd, and rollout guidance.
-*   [`docs/troubleshooting.md`](docs/troubleshooting.md): common eBPF, build, and runtime issues.
-*   [`docs/compatibility.md`](docs/compatibility.md): stable compatibility surface (gRPC API, metrics, flags, HTTP routes, state formats) and the checks that guard it.
+- [`CONTRIBUTING.md`](CONTRIBUTING.md): Build, test, and pull request workflow.
+- [`SECURITY.md`](SECURITY.md): Private vulnerability reporting guidance.
+- [`docs/operations.md`](docs/operations.md): Deployment, listener exposure, systemd, and rollout guidance.
+- [`docs/troubleshooting.md`](docs/troubleshooting.md): Common eBPF, build, and runtime issues.
+- [`docs/compatibility.md`](docs/compatibility.md): Stable compatibility surface and compatibility checks.
 
 ## Architecture
 
-PacketYeeter runs as **two cooperating daemons** connected over gRPC:
+PacketYeeter uses two daemons. The collector runs on each protected host and requires root or BPF capabilities. The analyzer runs in userspace and can run on a separate host.
 
-*   **Collector** (`packetyeeter-collector`) — runs on each protected host. It loads the eBPF/XDP/TC programs, performs line-rate packet inspection and enforcement (blocking, rate limiting, flag sanitization), terminates the HAProxy Peer and SPOE protocols, and streams behavioral **signals** to the analyzer. It applies **BLOCK commands** returned by the analyzer directly in kernel-space maps. Requires root / BPF capabilities.
-*   **Analyzer** (`packetyeeter-analyzer`) — a userspace-only "brain" that receives signals from one or more collectors, runs the reputation engine, AI/ML bot detection, JA4+ fingerprint lookups, GeoIP/ASN enrichment, and threat intelligence (Shodan InternetDB), then returns BLOCK commands. It needs no special privileges and can run on a separate host.
+### Packet path
 
 ```mermaid
-graph TD
-    subgraph host["Protected Host"]
-        subgraph kernel["Kernel Space (eBPF)"]
-            XDP[XDP Filters<br/>block / rate-limit / bad-flags]
-            TC[TC Ingress/Egress<br/>handshake + latency tracking]
-        end
-        Collector[packetyeeter-collector<br/>loads BPF, HAProxy Peer + SPOE]
-        XDP <--> Collector
-        TC <--> Collector
-        Collector -->|:2112 /metrics| PromC[Prometheus]
-    end
-
-    subgraph brain["Analyzer Host"]
-        Analyzer[packetyeeter-analyzer<br/>reputation • AI/ML • JA4DB • threat intel]
-        Analyzer -->|:9091 /metrics| PromA[Prometheus]
-        Analyzer -->|:9092 inspector UI| Web[Browser]
-    end
-
-    Collector <-->|gRPC StreamSignals / Commands<br/>:9090| Analyzer
-    Analyzer -->|Shodan InternetDB / GeoIP| Ext[(External Data)]
-    PromC --> Grafana[Grafana Dashboard]
-    PromA --> Grafana
+flowchart LR
+    Client[Client] -->|Packets| XDP[XDP eBPF]
+    XDP -->|Pass| TC[TC ingress]
+    TC -->|Pass| Stack[Linux network stack]
+    XDP -->|Drop| Block[Blocked packet]
+    XDP -->|Events| Collector[Collector]
+    TC -->|Handshake and latency events| Collector
+    Collector -->|Signals over gRPC| Analyzer[Analyzer]
+    Analyzer -->|Commands over gRPC| Collector
+    Collector -->|Block, allowlist, and rule maps| XDP
 ```
 
-The `AnalyzerService` gRPC contract (`api/proto/v1/packetyeeter.proto`) exposes a bidirectional `StreamSignals(stream Signal) -> stream Command` channel (collector → analyzer signals, analyzer → collector commands) plus request/response RPCs for JA4H/JA4T lookups, bot/AI-crawler verification, threat intel, and reputation.
+In scrub mode, XDP forwards clean traffic to `-inside-if`. Replies use the normal network path. See [scrub mode](docs/operations.md#scrub-mode).
+
+### Userspace and kernel control flow
+
+```mermaid
+sequenceDiagram
+    participant C as Collector
+    participant K as Kernel eBPF maps
+    participant A as Analyzer
+    C->>K: Load XDP and TC programs
+    C->>K: Configure maps
+    C->>A: Open StreamSignals
+    C->>K: Poll maps and read perf events
+    C->>A: Send signals
+    A->>A: Score signals and run detectors
+    A->>C: Send commands
+    C->>K: Update block, allowlist, and rule maps
+```
+
+### HAProxy and observability
+
+```mermaid
+flowchart LR
+    H[HAProxy] -->|Lua JA4 and HTTP context| S[SPOE messages]
+    S -->|SPOE agent :9876| C[Collector]
+    C -->|Signals over gRPC| A[Analyzer]
+    C -->|:2112 /metrics| P[Prometheus]
+    A -->|:9091 /metrics| P
+    A -->|:9092 inspector| I[Inspector]
+    P --> G[Grafana]
+    A -->|Structured logs| L[Log pipeline]
+```
+
+The collector also terminates the HAProxy Peer protocol. The [HAProxy example](examples/haproxy.cfg) and [SPOE configuration](examples/packetyeeter.spoe.conf) show the Lua and SPOE setup.
+
+The `AnalyzerService` contract in `api/proto/v1/packetyeeter.proto` provides a bidirectional `StreamSignals` channel. Collectors send `Signal` messages. The analyzer sends `Command` messages. The service also provides RPCs for JA4H and JA4T lookups, bot and crawler verification, threat intelligence, and reputation.
 
 ### Binaries
 
 | Binary | Location | Purpose |
 | :--- | :--- | :--- |
-| `packetyeeter-collector` | `cmd/collector` | eBPF loader + enforcer, HAProxy Peer/SPOE, gRPC client. Root required. |
-| `packetyeeter-analyzer` | `cmd/analyzer` | AI/ML + reputation + threat-intel gRPC server. No privileges needed. |
-| `yeetctl` | `cmd/yeetctl` | CLI to inspect collector state over a UNIX socket, and to check the analyzer, push rules and watch decisions over gRPC. |
-| `yeetexplorer` | `cmd/yeetexplorer` | Interactive terminal (TUI) dashboard for live inspection. |
-| `labeler` | `cmd/labeler` | Offline tool to label captured sessions for ML training. |
+| `packetyeeter-collector` | `cmd/collector` | Loads eBPF programs, enforces blocks, handles HAProxy Peer and SPOE, and connects to the analyzer over gRPC. Root is required. |
+| `packetyeeter-analyzer` | `cmd/analyzer` | Runs reputation, AI/ML, and threat intelligence services over gRPC. No privileges are required. |
+| `yeetctl` | `cmd/yeetctl` | Inspects collector state over a UNIX socket. Checks analyzer state, pushes rules, and watches decisions over gRPC. |
+| `yeetexplorer` | `cmd/yeetexplorer` | Interactive terminal dashboard for live inspection. |
+| `labeler` | `cmd/labeler` | Offline tool for labeling captured sessions for ML training. |
 
 ## Prerequisites
 
-*   **OS**: Linux (Kernel 5.4+ recommended; 5.15+ for scrub mode) for the collector. The analyzer is portable userspace Go.
-*   **Collector build dependencies**:
-    *   `clang`, `llvm`
-    *   `libbpf-dev`
-    *   `linux-headers` (matching current kernel)
-*   **Go**: 1.27.5+
-*   **Proto (optional, only to regenerate)**: `buf`, `protoc-gen-go`, `protoc-gen-go-grpc` (`make install-buf`).
+- Collector OS: Linux. Kernel 5.4 or newer is recommended. Scrub mode requires Linux 5.15 or newer. The analyzer runs in userspace Go.
+- Collector build dependencies: `clang`, `llvm`, `libbpf-dev`, and Linux headers that match the current kernel.
+- Go: 1.27.5 or newer.
+- Protobuf tools, only to regenerate: `buf`, `protoc-gen-go`, and `protoc-gen-go-grpc`. Run `make install-buf` to install `buf`.
 
 ## Installation
 
-1.  **Clone & Tidy**:
-    ```bash
-    git clone https://github.com/awlx/packetyeeter.git
-    cd packetyeeter
-    make deps
-    ```
+### Clone and install dependencies
 
-2.  **Build with the Makefile** (recommended):
-    ```bash
-    make            # proto + collector + analyzer
-    make collector  # packetyeeter-collector only (needs the compiled BPF object, see below)
-    make analyzer   # packetyeeter-analyzer only
-    make yeetctl    # yeetctl CLI
-    ```
+```bash
+git clone https://github.com/awlx/packetyeeter.git
+cd packetyeeter
+make deps
+```
 
-    The BPF object (`pkg/collector/ebpf/c/protector.bpf.o`) is embedded into the
-    collector via `//go:embed`, so it must be compiled **before** building the
-    collector:
+### Build
 
-    ```bash
-    clang -O2 -g -target bpf -I/usr/include/x86_64-linux-gnu \
-        -c pkg/collector/ebpf/c/protector.bpf.c \
-        -o pkg/collector/ebpf/c/protector.bpf.o
-    go build -o packetyeeter-collector ./cmd/collector
-    ```
+```bash
+make
+make collector
+make analyzer
+make yeetctl
+```
 
-    > NOTE: `make test` / `go test ./...` needs the compiled `protector.bpf.o`
-    > present (run the `clang` step or `deploy.sh` first).
+The collector embeds `pkg/collector/ebpf/c/protector.bpf.o` with `//go:embed`. Compile this object before you build the collector.
 
-    **Testing tiers**:
-    - `make portable-test` — unit/integration tests that don't need Linux/eBPF; runs anywhere.
-    - `make e2e-test` — spins up a real `haproxy` binary (must be on `PATH`) and drives it against the collector's HAProxy peer-protocol listener and SPOE agent to validate wire compatibility. Portable to any OS with `haproxy` installed; no kernel/eBPF required.
-    - `make bpf-stack-test` — checks that the XDP programs, as compiled by your `clang`, fit the 512 bytes of stack that Linux 6.8 and older allow. Needs the compiled eBPF object (the target builds it if it is missing or out of date) and no root: nothing is loaded into the kernel.
-    - `make e2e-scrub-kernel-test` — runs `xdp_scrub` on generated packets in the kernel: rules, SYN cookies, rate limits, sampling. Requires Linux 6.0+ and root.
-    - `make scrub-regress` — compares the verdicts and speed of `xdp_scrub` with a base commit (default `origin/main`). Requires Linux, root and `iproute2`; see [docs/scrub-throughput.md](docs/scrub-throughput.md#regression-check).
-    - `make e2e-ebpf-test` — loads and attaches the real eBPF/XDP program to a scratch dummy interface and verifies that a block command from the analyzer is written to and readable from the real kernel map, then runs crafted and fragmented packets through the real XDP programs and checks the verdicts. Requires Linux, root, and the compiled BPF object (`make bpf`); not portable.
+```bash
+clang -O2 -g -target bpf -I/usr/include/x86_64-linux-gnu \
+    -c pkg/collector/ebpf/c/protector.bpf.c \
+    -o pkg/collector/ebpf/c/protector.bpf.o
+go build -o packetyeeter-collector ./cmd/collector
+```
 
-3.  **Remote deployment** with `deploy.sh`:
-    ```bash
-    # Usage: ./deploy.sh <host> [collector|analyzer|both] [options]
+`make test` and `go test ./...` require the compiled `protector.bpf.o`. Run the `clang` step or `deploy.sh` first.
 
-    # Deploy both daemons to a host and install/enable systemd services
-    ./deploy.sh webfrontend01.example.com both -i ens192 --install-service
+### Test targets
 
-    # Deploy only the collector, pointing it at a remote analyzer
-    ./deploy.sh webfrontend01.example.com collector -i eth0 --analyzer-addr 10.0.0.5:9090
+- `make portable-test` runs unit and integration tests that do not require Linux or eBPF. It runs on any OS.
+- `make e2e-test` starts a real `haproxy` binary from `PATH`. It tests the collector HAProxy peer listener and SPOE agent. It requires `haproxy` but not kernel or eBPF support.
+- `make bpf-stack-test` checks whether the compiled XDP programs fit the 512-byte stack limit on Linux 6.8 and older. It requires the eBPF object but not root.
+- `make e2e-scrub-kernel-test` runs `xdp_scrub` on generated packets. It tests rules, SYN cookies, rate limits, and sampling. It requires Linux 6.0 or newer and root.
+- `make scrub-regress` compares `xdp_scrub` verdicts and speed with a base commit. The default base is `origin/main`. It requires Linux, root, and `iproute2`. See [the regression check](docs/scrub-throughput.md#regression-check).
+- `make e2e-ebpf-test` loads the real eBPF and XDP programs on a scratch interface. It tests analyzer block commands and crafted packets. It requires Linux, root, and the compiled BPF object from `make bpf`.
 
-    # Deploy only the analyzer
-    ./deploy.sh analyzer.example.com analyzer --listen-addr 0.0.0.0:9090
+### Deploy remotely
 
-    # First-time host: install build deps too
-    ./deploy.sh webfrontend01.example.com both --install-deps --install-service
-    ```
+```bash
+# Usage: ./deploy.sh <host> [collector|analyzer|both] [options]
 
-    Options: `--install-deps`, `--install-service`, `--regen-proto`,
-    `-i/--interface`, `--analyzer-addr`, `--listen-addr`, `--metrics-addr`.
+# Deploy both daemons and install systemd services
+./deploy.sh webfrontend01.example.com both -i ens192 --install-service
 
-4.  **Pre-built binaries, packages, and Docker images**: every push to `main`
-    and every `vX.Y.Z` tag builds and publishes release artifacts via CI:
-    - Standalone binaries and checksums (`SHA256SUMS`) for
-      `packetyeeter-collector`/`packetyeeter-analyzer` (linux/amd64) and
-      `yeetctl`/`yeetexplorer`/`labeler` (linux/amd64 + linux/arm64) — attached
-      to the [GitHub Release](https://github.com/awlx/packetyeeter/releases)
-      for tags, or downloadable as a CI build artifact for `main`.
-    - `.deb` packages (linux/amd64) built with [nfpm](https://nfpm.goreleaser.com/)
-      from `packaging/nfpm/{collector,analyzer}.yaml`, installing binaries to
-      `/opt/packetyeeter/{collector,analyzer}/`, systemd units to
-      `/etc/systemd/system/`, and config to `/etc/default/`. Installing the
-      package does **not** enable or start the service — review the config
-      first, then `sudo systemctl enable --now packetyeeter-<collector|analyzer>`.
-      Build locally with `make install-nfpm packages`.
-    - Docker images at `ghcr.io/awlx/packetyeeter-analyzer` and
-      `ghcr.io/awlx/packetyeeter-collector`, tagged `main`/commit SHA from
-      `main` pushes, and `<tag>`/`latest`/commit SHA from version tags. They are
-      based on Debian 13 (trixie), the `v0.2.0` images on Debian 12. Build
-      locally with `docker build --target analyzer .` or
-      `docker build --target collector .`. The collector image needs to run
-      with the same capabilities as the systemd unit below (`NET_ADMIN`,
-      `BPF`, `PERFMON`, `NET_RAW`, `SYS_ADMIN`, unlimited memlock) to load
-      eBPF/XDP — it is not meant to run as an unprivileged container.
+# Deploy only the collector with a remote analyzer
+./deploy.sh webfrontend01.example.com collector -i eth0 --analyzer-addr 10.0.0.5:9090
 
-    The collector and analyzer binaries/images/packages are linux/amd64 only:
-    the collector's eBPF object is compiled for the host architecture, and the
-    analyzer links against onnxruntime via cgo, so neither cross-compiles
-    cleanly without a matching cross toolchain.
+# Deploy only the analyzer
+./deploy.sh analyzer.example.com analyzer --listen-addr 0.0.0.0:9090
+
+# Install build dependencies on a new host
+./deploy.sh webfrontend01.example.com both --install-deps --install-service
+```
+
+Options include `--install-deps`, `--install-service`, `--regen-proto`, `-i/--interface`, `--analyzer-addr`, `--listen-addr`, and `--metrics-addr`.
+
+### Release artifacts
+
+CI builds release artifacts for pushes to `main` and for `vX.Y.Z` tags.
+
+- Standalone binaries and `SHA256SUMS` are available for the collector and analyzer on linux/amd64. The `yeetctl`, `yeetexplorer`, and `labeler` binaries are available on linux/amd64 and linux/arm64. Tagged releases use [GitHub Releases](https://github.com/awlx/packetyeeter/releases). Builds on `main` are available as CI artifacts.
+- `.deb` packages are built with [nfpm](https://nfpm.goreleaser.com/) from `packaging/nfpm/{collector,analyzer}.yaml`. Packages install binaries under `/opt/packetyeeter/{collector,analyzer}/`, systemd units under `/etc/systemd/system/`, and configuration under `/etc/default/`. Installing a package does not enable or start the service. Review the configuration, then run `sudo systemctl enable --now packetyeeter-<collector|analyzer>`. Build packages locally with `make install-nfpm packages`.
+- Docker images are available at `ghcr.io/awlx/packetyeeter-analyzer` and `ghcr.io/awlx/packetyeeter-collector`. Builds on `main` use `main` and commit SHA tags. Version tags use `<tag>`, `latest`, and commit SHA tags. Current images use Debian 13. The `v0.2.0` images use Debian 12. Build locally with `docker build --target analyzer .` or `docker build --target collector .`.
+
+The collector image needs the capabilities from the systemd unit: `NET_ADMIN`, `BPF`, `PERFMON`, `NET_RAW`, `SYS_ADMIN`, and unlimited memlock. It cannot run as an unprivileged container.
+
+The collector and analyzer artifacts target linux/amd64. The collector eBPF object is compiled for the host architecture. The analyzer uses onnxruntime through cgo. Cross-compilation requires a matching toolchain.
 
 ## Usage
 
-Start the **analyzer** first (anywhere; no root needed), then the **collector**
-on each protected host pointing at the analyzer's gRPC address. For new
-deployments, start both daemons with `-dry-run` (the analyzer's flag
-suppresses BLOCK commands; the collector's flag suppresses its own
-kernel-space drops), review logs and metrics, then roll out enforcement
-gradually after tuning thresholds and allowlists.
+Start the analyzer first. It does not require root. Start the collector on each protected host and set `-analyzer-addr` to the analyzer gRPC address.
+
+For a new deployment, start both daemons with `-dry-run`. The analyzer flag suppresses BLOCK commands. The collector flag suppresses its own kernel drops. Review logs and metrics. Tune thresholds and allowlists. Then enable enforcement gradually.
 
 ```bash
-# Analyzer (brain) — listens for collectors on :9090, metrics on :9091
+# Analyzer listens for collectors on :9090 and metrics on :9091
 ./packetyeeter-analyzer -listen-addr 0.0.0.0:9090 -metrics-addr :9091 \
     -geoip-asn /var/lib/GeoIP/GeoLite2-ASN.mmdb
 
-# Collector (enforcer) — root required to load eBPF
+# Collector requires root to load eBPF
 sudo ./packetyeeter-collector -i eth0 -analyzer-addr 127.0.0.1:9090
 ```
 
-### Collector Flags
+### Collector flags
 
 | Flag | Default | Description |
 | :--- | :--- | :--- |
@@ -339,14 +234,14 @@ sudo ./packetyeeter-collector -i eth0 -analyzer-addr 127.0.0.1:9090
 | `-policy` | `""` | Comma-separated per-CIDR policy overrides as `CIDR=action` (`block` or `monitor`), e.g. `203.0.113.0/24=block,198.51.100.0/24=monitor`; at most 1024 per family. The collector refuses to start if they do not fit. |
 | `-block-duration` | `5m` | Default duration to keep an IP blocked. `0` or a negative value keeps each block until an unblock command removes it. |
 | `-poll-interval` | `1s` | How often to poll the eBPF maps. |
-| `-signal-queue-size` | `10000` | Collector → analyzer signal queue size. |
-| `-egress-accounting` | `false` | Enable per-client eBPF TC egress byte counters. Required for the analyzer's sustained-download **volume** path; off by default because it adds two per-client maps and a counter update per egress packet. |
+| `-signal-queue-size` | `10000` | Signal queue size from the collector to the analyzer. |
+| `-egress-accounting` | `false` | Enable per-client eBPF TC egress byte counters. The analyzer needs these counters for the sustained-download volume path. This flag is off by default because it adds two per-client maps and a counter update per egress packet. |
 | `-egress-min-bytes` | `1048576` | Minimum bytes accumulated in one poll interval before a client is reported to the analyzer. Keeps ordinary browsing out of the signal stream. |
 | `-udp-frag-mode` | `rate` | Fragmented UDP / IPv6 Fragment policy: `rate` (default) rate-limits instead of hard-dropping solely for fragmentation; `drop` restores the legacy unconditional drop. See [Fragments](docs/operations.md#fragments). |
 | `-dry-run` | `false` | Monitor mode: the collector's own kernel-space detections (bad flags, SYN-flood blocklist, ICMP/UDP rate limits) log/count but never drop traffic. Independent of the analyzer's `-dry-run`, which only suppresses BLOCK commands sent back over gRPC. |
 | `-v` | `false` | Verbose logging. |
 
-### Analyzer Flags
+### Analyzer flags
 
 | Flag | Default | Description |
 | :--- | :--- | :--- |
@@ -396,7 +291,7 @@ sudo ./packetyeeter-collector -i eth0 -analyzer-addr 127.0.0.1:9090
 | `-sustained-evaluation-interval-seconds` | `10` | How often tracked clients are evaluated. |
 | `-sustained-publish-interval-seconds` | `60` | Minimum gap between decisions for the same client. |
 | `-sustained-min-requests` | `1000` | Minimum requests in the window (both paths). |
-| `-sustained-min-bytes` | `5368709120` | Minimum egress bytes in the window. **Volume path only** — the shape path has no byte floor. Needs collector `-egress-accounting`. |
+| `-sustained-min-bytes` | `5368709120` | Minimum egress bytes in the window. This limit applies only to the volume path. The shape path has no byte floor. The collector needs `-egress-accounting`. |
 | `-sustained-min-resources` | `500` | Minimum distinct resources in the window (both paths). Not raised by reputation. |
 | `-sustained-min-sections` | `100` | Minimum distinct sections (host + first path segment) in the window (both paths). Not raised by reputation. |
 | `-sustained-max-resources-per-section-percent` | `120` | Shape-path ceiling on the resources-per-section ratio, as a percentage. Below it a client is spreading thinly across sections (enumeration); above it, concentrating (ordinary deep usage). |
@@ -412,178 +307,158 @@ sudo ./packetyeeter-collector -i eth0 -analyzer-addr 127.0.0.1:9090
 | `-watch-buffer-size` | `10000` | Per-subscriber decision buffer. When full, the oldest decision is dropped and counted. |
 | `-v` | `false` | Verbose logging. |
 
-> Threat intelligence uses the free, **keyless** Shodan InternetDB API — no API key is required.
+> Threat intelligence uses the free Shodan InternetDB API. No API key is required.
 
-## Observability & Dashboard
+## Observability and dashboards
 
-PacketYeeter is designed to be monitored via **Prometheus** and **Grafana**.
+PacketYeeter exposes Prometheus metrics and structured log fields.
 
-1.  **Metrics Endpoints**:
-    *   Collector: `http://<collector-host>:2112/metrics`
-    *   Analyzer: `http://<analyzer-host>:9091/metrics`
+### Metrics endpoints
 
-    All metrics are prefixed `packetyeeter_`. Key series include:
+- Collector: `http://<collector-host>:2112/metrics`
+- Analyzer: `http://<analyzer-host>:9091/metrics`
 
-    *   `packetyeeter_tcp_blocks_total`, `packetyeeter_udp_blocks_total`, `packetyeeter_icmp_blocks_total`, `packetyeeter_haproxy_blocks_total`: blocks by protocol/source.
-    *   `packetyeeter_tcp_syn_flood_blocks_total`: SYN flood blocks.
-    *   `packetyeeter_tcp_bad_flags_blocks_total`: invalid TCP flag blocks.
-    *   `packetyeeter_kernel_incidents_total{reason}`: structured kernel-space incident records (collector endpoint), broken down by reason (`blocked_ip`, `policy_block`, `icmp_rate`, `udp_rate`, `udp_frag`, `bad_flags`). See "Structured Incident Logging" above.
-    *   `packetyeeter_policy_blocked_packets_total{family}`, `packetyeeter_policy_blocked_bytes_total{family}`: packets/bytes matching a `-policy` block rule (collector endpoint).
-    *   `packetyeeter_udp_max_rate_pps`, `packetyeeter_icmp_max_rate_pps`: peak UDP/ICMP PPS.
-    *   `packetyeeter_ja4t_suspicious_total`: suspicious JA4T abuse events.
-    *   `packetyeeter_high_latency_handshakes_total`, `packetyeeter_high_latency_max_ms`, `packetyeeter_latency_ewma_by_asn_ms`: JA4L latency signals.
-    *   `packetyeeter_proxy_lag_max_ms`, `packetyeeter_proxy_lag_ewma_by_asn_ms`, `packetyeeter_client_req_time_ms`: SPOE / proxy-lag signals.
-    *   `packetyeeter_reputation_score`: current reputation score per entity.
-    *   `packetyeeter_ai_signals_total`, `packetyeeter_ai_detections_total` (plus `_by_asn`, `_by_ja4h`, `_by_ip`, `_by_type` variants): AI bot/scraper signals and detections.
-    *   `packetyeeter_attack_campaign_detections_total`, `packetyeeter_active_attack_campaigns`, `packetyeeter_carpet_bombing_detections_total`, `packetyeeter_campaign_baseline_*`: observe-only DDoS campaign and adaptive baseline signals.
-    *   `packetyeeter_ml_*`, `packetyeeter_ja4db_*`, `packetyeeter_bot_verification_*`, `packetyeeter_threat_intel_*`, `packetyeeter_rate_limit_*`: ML inference, JA4DB, bot verification, threat-intel, and rate-limiter metrics.
+All metrics use the `packetyeeter_` prefix. Key series include:
 
-    See [`docs/observability.md`](docs/observability.md) for the full metric catalog and dashboard panel mappings.
+- `packetyeeter_tcp_blocks_total`, `packetyeeter_udp_blocks_total`, `packetyeeter_icmp_blocks_total`, and `packetyeeter_haproxy_blocks_total` for blocks by protocol or source.
+- `packetyeeter_tcp_syn_flood_blocks_total` for SYN flood blocks.
+- `packetyeeter_tcp_bad_flags_blocks_total` for invalid TCP flag blocks.
+- `packetyeeter_kernel_incidents_total{reason}` for kernel incident records. Reasons include `blocked_ip`, `policy_block`, `icmp_rate`, `udp_rate`, `udp_frag`, and `bad_flags`.
+- `packetyeeter_policy_blocked_packets_total{family}` and `packetyeeter_policy_blocked_bytes_total{family}` for packets and bytes that match a `-policy` block rule.
+- `packetyeeter_udp_max_rate_pps` and `packetyeeter_icmp_max_rate_pps` for peak UDP and ICMP packet rates.
+- `packetyeeter_ja4t_suspicious_total` for suspicious JA4T events.
+- `packetyeeter_high_latency_handshakes_total`, `packetyeeter_high_latency_max_ms`, and `packetyeeter_latency_ewma_by_asn_ms` for JA4L latency signals.
+- `packetyeeter_proxy_lag_max_ms`, `packetyeeter_proxy_lag_ewma_by_asn_ms`, and `packetyeeter_client_req_time_ms` for SPOE and proxy-lag signals.
+- `packetyeeter_reputation_score` for current reputation scores.
+- `packetyeeter_ai_signals_total` and `packetyeeter_ai_detections_total`, with `_by_asn`, `_by_ja4h`, `_by_ip`, and `_by_type` variants, for AI bot and scraper signals and detections.
+- `packetyeeter_attack_campaign_detections_total`, `packetyeeter_active_attack_campaigns`, `packetyeeter_carpet_bombing_detections_total`, and `packetyeeter_campaign_baseline_*` for observe-only campaign and baseline signals.
+- `packetyeeter_ml_*`, `packetyeeter_ja4db_*`, `packetyeeter_bot_verification_*`, `packetyeeter_threat_intel_*`, and `packetyeeter_rate_limit_*` for ML inference, JA4DB, bot verification, threat intelligence, and rate-limiter metrics.
 
-2.  **Inspector UI**:
-    The analyzer serves a read-only web inspector at `http://127.0.0.1:9092`
-    (`-inspect-addr`) for live inspection of sessions, detections, and reputation.
-    Keep it bound to loopback or behind trusted access controls.
+See [`docs/observability.md`](docs/observability.md) for the full metric catalog and dashboard panel mappings.
 
-3.  **Grafana Dashboards**:
-    Two dashboards are included, both built against an InfluxDB data source:
-    `grafana-dashboard.json` (full detail) and `grafana-dashboard.influx.json`
-    (condensed overview). Import either and select your InfluxDB data source for
-    the `DS_INFLUXDB` variable. The default dashboards exclude IPs; panels that
-    depend on `-enable-high-cardinality-metrics` stay empty until that flag is
-    set, and per-IP breakdowns belong in a private dashboard. See
-    [`examples/prometheus-scrape.yml`](examples/prometheus-scrape.yml) for a
-    minimal Prometheus scrape config and
-    [`examples/prometheus-alerts.yml`](examples/prometheus-alerts.yml) for
-    example alert rules.
+### Inspector
 
-4.  **Logs**:
-    Logs are output in structured JSON format, e.g.:
-    ```json
-    {"action":"WOULD BLOCK (Dry Run)","ip":"192.0.2.15","level":"warning","msg":"Rate Limit Exceeded","pps":5323,"reason":"rate_limit_exceeded","time":"..."}
-    ```
+The analyzer serves a web inspector at `http://127.0.0.1:9092` by default. The `-inspect-addr` flag changes this address. The inspector shows sessions, detections, and reputation. Keep it bound to loopback or behind trusted access controls.
 
-## Management CLI (`yeetctl`)
+### Grafana dashboards
 
-`yeetctl` inspects the **collector**'s state over its UNIX socket. Both the
-collector and `yeetctl` default to `/var/run/packetyeeter-collector.sock`; use
-`-socket` on the collector or `-sock` on `yeetctl` to override it.
+Two dashboards use an InfluxDB data source. `grafana-dashboard.json` provides full detail. `grafana-dashboard.influx.json` provides a condensed overview. Import either dashboard and select your InfluxDB data source for `DS_INFLUXDB`.
+
+The default dashboards exclude IPs. Panels that depend on `-enable-high-cardinality-metrics` stay empty until you set this flag. Keep per-IP breakdowns in a private dashboard.
+
+See [`examples/prometheus-scrape.yml`](examples/prometheus-scrape.yml) for a minimal scrape configuration and [`examples/prometheus-alerts.yml`](examples/prometheus-alerts.yml) for example alerts.
+
+### Logs
+
+Example detection log:
+
+```json
+{"action":"WOULD BLOCK (Dry Run)","ip":"192.0.2.15","level":"warning","msg":"Rate Limit Exceeded","pps":5323,"reason":"rate_limit_exceeded","time":"..."}
+```
+
+See [`docs/observability.md`](docs/observability.md) for the logging schema and per-request throttling.
+
+## Management commands (`yeetctl`)
+
+`yeetctl` inspects collector state over a UNIX socket. The collector and `yeetctl` default to `/var/run/packetyeeter-collector.sock`. Use `-socket` on the collector or `-sock` on `yeetctl` to override this path.
 
 ```bash
 SOCK=/var/run/packetyeeter-collector.sock
 
-# List currently blocked IPs and their remaining TTL
+# List blocked IPs and their remaining TTL
 sudo ./yeetctl -sock $SOCK list
 
-# View current reputation scores (entities with score > 0)
+# View reputation scores for entities with a score above zero
 sudo ./yeetctl -sock $SOCK reputation
 
-# Show AI detection summaries (by IP, JA4H, ASN)
+# Show AI detection summaries by IP, JA4H, and ASN
 sudo ./yeetctl -sock $SOCK ai
 
-# Show verified/unverified bot activity
+# Show verified and unverified bot activity
 sudo ./yeetctl -sock $SOCK bots
 ```
 
-The collector reports blocked IPs directly from its eBPF maps. Reputation, AI,
-and bot summaries currently return empty collector-side state until analyzer
-state is exposed over the management API.
+The collector reports blocked IPs directly from its eBPF maps. Reputation, AI, and bot summaries return empty collector-side state until the analyzer exposes state over the management API.
 
-For an interactive live view, run `yeetexplorer` (a terminal UI dashboard).
+Run `yeetexplorer` for an interactive terminal view.
 
-`yeetctl` also talks to the **analyzer** over gRPC, with the collector's
-`-analyzer-addr` and `-analyzer-tls-*` flags after the subcommand:
+`yeetctl` also talks to the analyzer over gRPC. Place the collector `-analyzer-addr` and `-analyzer-tls-*` flags after the subcommand.
 
 ```bash
-yeetctl health -analyzer-addr analyzer:9090           # health and enforcement mode
+yeetctl health -analyzer-addr analyzer:9090           # Health and enforcement mode
 yeetctl rules push -analyzer-addr analyzer:9090 -dry-run rules.json
 yeetctl rules push -analyzer-addr analyzer:9090 rules.json
-yeetctl rules list -analyzer-addr analyzer:9090       # also: rules upsert, rules remove
-yeetctl settings get -analyzer-addr analyzer:9090     # built-in filters; also: settings update
-sudo yeetctl rules diff rules.json                    # vs the analyzer's -rule-state-dir
-yeetctl watch -analyzer-addr analyzer:9090 -json      # stream decisions (NDJSON)
+yeetctl rules list -analyzer-addr analyzer:9090       # Also: rules upsert and rules remove
+yeetctl settings get -analyzer-addr analyzer:9090     # Built-in filters and settings update
+sudo yeetctl rules diff rules.json                    # Compare with the analyzer -rule-state-dir
+yeetctl watch -analyzer-addr analyzer:9090 -json      # Stream decisions as NDJSON
 ```
 
-See [docs/operations.md](docs/operations.md#analyzer-commands-in-yeetctl).
+See [the analyzer commands](docs/operations.md#analyzer-commands-in-yeetctl).
 
-`yeetctl nic-check [-role outside|inside] <iface>` runs locally, without the
-collector socket, and only reads state. It reports a NIC's driver, firmware,
-XDP attach mode and driver XDP features, queues, IRQ affinity, rings and
-offloads; warns about settings that make scrub mode slow or lossy; and
-predicts `xdp_scrub` throughput for the driver. See
-[docs/scrub-hardware.md](docs/scrub-hardware.md).
+`yeetctl nic-check [-role outside|inside] <iface>` runs locally without the collector socket. It only reads state. It reports the NIC driver, firmware, XDP attach mode, driver XDP features, queues, IRQ affinity, rings, and offloads. It warns about settings that can make scrub mode slow or lossy. It also predicts `xdp_scrub` throughput for the driver. See [the hardware guide](docs/scrub-hardware.md).
 
-## Running as a Service (Systemd)
+## Run as a service
 
-PacketYeeter ships two systemd units — one per daemon. `make install-services`
-copies them into place, or install manually:
+PacketYeeter includes two systemd units, one per daemon. `make install-services` copies them into place. You can also install them manually.
 
-1.  **Install binaries**:
-    ```bash
-    sudo mkdir -p /opt/packetyeeter/collector /opt/packetyeeter/analyzer
-    sudo cp packetyeeter-collector /opt/packetyeeter/collector/
-    sudo cp packetyeeter-analyzer  /opt/packetyeeter/analyzer/
-    ```
+1. Install binaries.
 
-2.  **Install config & units**:
-    ```bash
-    sudo cp packetyeeter-collector.default /etc/default/packetyeeter-collector
-    sudo cp packetyeeter-analyzer.default  /etc/default/packetyeeter-analyzer
-    sudo cp packetyeeter-collector.service /etc/systemd/system/
-    sudo cp packetyeeter-analyzer.service  /etc/systemd/system/
-    ```
+   ```bash
+   sudo mkdir -p /opt/packetyeeter/collector /opt/packetyeeter/analyzer
+   sudo cp packetyeeter-collector /opt/packetyeeter/collector/
+   sudo cp packetyeeter-analyzer /opt/packetyeeter/analyzer/
+   ```
 
-3.  **Configure**:
-    Edit `/etc/default/packetyeeter-collector` (interface, analyzer address, allowlist, …)
-    and `/etc/default/packetyeeter-analyzer` (listen address, GeoIP path, …).
-    The collector runs with `CAP_SYS_ADMIN/NET_ADMIN/BPF/PERFMON/NET_RAW` and
-    `LimitMEMLOCK=infinity`; the analyzer runs hardened (`NoNewPrivileges`,
-    `ProtectSystem=strict`, `ReadWritePaths=/var/lib/packetyeeter`).
-    Avoid removing collector capabilities or adding restrictive device/network
-    hardening unless BPF load, XDP attach, TC attach, and map access have been
-    validated on the target kernel.
+2. Install configuration and units.
 
-4.  **Enable & start** (start the analyzer first; the collector `Wants` it):
-    ```bash
-    sudo systemctl daemon-reload
-    sudo systemctl enable --now packetyeeter-analyzer
-    sudo systemctl enable --now packetyeeter-collector
-    ```
+   ```bash
+   sudo cp packetyeeter-collector.default /etc/default/packetyeeter-collector
+   sudo cp packetyeeter-analyzer.default /etc/default/packetyeeter-analyzer
+   sudo cp packetyeeter-collector.service /etc/systemd/system/
+   sudo cp packetyeeter-analyzer.service /etc/systemd/system/
+   ```
 
-5.  **View logs**:
-    ```bash
-    journalctl -u packetyeeter-collector -f
-    journalctl -u packetyeeter-analyzer -f
-    ```
+3. Configure the services.
 
-## Testing Scripts
+   Edit `/etc/default/packetyeeter-collector` for the interface, analyzer address, and allowlist. Edit `/etc/default/packetyeeter-analyzer` for the listen address and GeoIP path.
 
-The `scripts/` directory contains Python/Scapy utilities to test detection and
-tooling for the ML pipeline:
+   The collector runs with `CAP_SYS_ADMIN/NET_ADMIN/BPF/PERFMON/NET_RAW` and `LimitMEMLOCK=infinity`. The analyzer uses `NoNewPrivileges`, `ProtectSystem=strict`, and `ReadWritePaths=/var/lib/packetyeeter`.
 
-*   **SYN Flood**: `python3 scripts/flood_test.py <TargetIP> --count 500`
-*   **Bad Flags**: `python3 scripts/flag_test.py <TargetIP> --count 20`
-*   **ML pipeline**: training/evaluation helpers such as `train_model.py`,
-    `train_advanced_model.py`, `evaluate_model.py`, and `sessions_to_training.py`.
+   Do not remove collector capabilities or add restrictive device or network hardening unless BPF load, XDP attach, TC attach, and map access pass on the target kernel.
+
+4. Enable and start the services. Start the analyzer first. The collector `Wants` it.
+
+   ```bash
+   sudo systemctl daemon-reload
+   sudo systemctl enable --now packetyeeter-analyzer
+   sudo systemctl enable --now packetyeeter-collector
+   ```
+
+5. View logs.
+
+   ```bash
+   journalctl -u packetyeeter-collector -f
+   journalctl -u packetyeeter-analyzer -f
+   ```
+
+## Test scripts
+
+The `scripts/` directory contains Python and Scapy utilities for detection tests and ML pipeline tooling.
+
+- SYN flood: `python3 scripts/flood_test.py <TargetIP> --count 500`
+- Bad flags: `python3 scripts/flag_test.py <TargetIP> --count 20`
+- ML pipeline: `train_model.py`, `train_advanced_model.py`, `evaluate_model.py`, and `sessions_to_training.py`.
 
 ## License
 
-PacketYeeter is licensed under **GPL-2.0** (required for Kernel BPF compatibility).
-The full license text is available in [`LICENSE`](LICENSE).
+PacketYeeter is licensed under GPL-2.0. This license is required for kernel BPF compatibility. See [`LICENSE`](LICENSE).
 
-### Third-Party Algorithm Licensing (JA4+)
+### Third-party algorithm licensing
 
-PacketYeeter implements fingerprinting derived from the **JA4+ suite**
-(JA4H, JA4T, JA4L). These algorithms originate from
-[FoxIO-LLC/ja4](https://github.com/FoxIO-LLC/ja4) and are subject to the
-**FoxIO License 1.1**, which is separate from and additional to the GPL-2.0
-license covering PacketYeeter's own code:
+PacketYeeter implements fingerprinting derived from the JA4+ suite: JA4H, JA4T, and JA4L. These algorithms originate from [FoxIO-LLC/ja4](https://github.com/FoxIO-LLC/ja4). They use the FoxIO License 1.1. This license is separate from the GPL-2.0 license for PacketYeeter code.
 
-*   The original **JA4** (TLS client) algorithm is BSD-3-Clause licensed.
-*   The **JA4+ algorithms** (including JA4H/JA4T/JA4L) are licensed under the
-    [FoxIO License 1.1](https://github.com/FoxIO-LLC/ja4/blob/main/LICENSE),
-    which permits open-source and internal use but restricts commercial
-    redistribution. If you intend to use PacketYeeter commercially, review the
-    FoxIO License terms and contact FoxIO LLC regarding the JA4+ components.
+- The original JA4 TLS client algorithm is BSD-3-Clause licensed.
+- The JA4+ algorithms, including JA4H, JA4T, and JA4L, are licensed under the [FoxIO License 1.1](https://github.com/FoxIO-LLC/ja4/blob/main/LICENSE). This license permits open-source and internal use. It restricts commercial redistribution. If you plan commercial use, review the license terms and contact FoxIO LLC about the JA4+ components.
 
-See [`NOTICE`](NOTICE) for full third-party attribution.
+See [`NOTICE`](NOTICE) for third-party attribution.
