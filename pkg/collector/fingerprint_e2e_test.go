@@ -476,6 +476,62 @@ func TestScrubFingerprintUnestablishedMapFull(t *testing.T) {
 	}
 }
 
+// A flood of which only a part is judged (-scrub-connection-count-sample) is
+// scaled up in every bucket it falls back to, and what is not sampled stays exact.
+func TestScrubFingerprintExactTotalsWithCountSample(t *testing.T) {
+	const packets, others = 60000, 100
+	for _, fam := range connFamilies {
+		t.Run(fam.name, func(t *testing.T) {
+			// Loaded without fingerprints, so each map holds one bucket.
+			m, prog := loadConnScrubConfig(t, ebpf.LoaderConfig{FingerprintExactTotals: true, ConnectionCountSample: 16}, fam.prefix, countUnest)
+			if err := m.SetFingerprintGeneration(1); err != nil {
+				t.Fatal(err)
+			}
+			for range others { // takes the only bucket with a source
+				run(t, prog, tcpSeg{src: fam.src, dst: fam.other, sport: 1, dport: 443, flags: tcpACK}.frame())
+			}
+			var sizes [2]uint64
+			for i := range packets {
+				// Two sizes, so that one of them only finds room in the totals.
+				seg := tcpSeg{src: fam.src, dst: fam.dst, sport: uint16(rand.Uint32()), dport: 443, flags: tcpACK, seq: rand.Uint32(), ack: rand.Uint32(), payload: make([]byte, i%2*600)}
+				frame := seg.frame()
+				sizes[i%2] = uint64(len(frame) - 14)
+				if v, _ := run(t, prog, frame); v == xdpDrop {
+					t.Fatal("a counting rule dropped a packet")
+				}
+			}
+			fps, err := m.DrainFingerprints(1)
+			if err != nil || len(fps) != 3 {
+				t.Fatalf("%+v, err %v; want 3 buckets", fps, err)
+			}
+			if fp := fps[0]; fp.Detail != ebpf.FingerprintFull || fp.Packets != others || fp.Sample != 1 {
+				t.Errorf("%+v, want exactly %d packets that no rule covers", fp, others)
+			}
+			var counted uint64
+			for i, fp := range fps[1:] {
+				if fp.Detail != ebpf.FingerprintNoSource+ebpf.FingerprintDetail(i) || fp.Sample != 16 || math.Abs(float64(fp.Packets)/(packets/2)-1) > 0.15 {
+					t.Errorf("%+v, want about %d packets with detail %d, scaled by 16", fp, packets/2, i+1)
+				}
+				// Either size can be the first that is judged.
+				if fp.Bytes != fp.Packets*sizes[0] && fp.Bytes != fp.Packets*sizes[1] {
+					t.Errorf("%+v, want packets of %d or %d bytes", fp, sizes[0], sizes[1])
+				}
+				counted += fp.Packets
+			}
+			st, err := m.ReadConnectionStats()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if counted != st[fam.idx][2] {
+				t.Errorf("%d packets in the fingerprints, %d counted as unestablished, want the same", counted, st[fam.idx][2])
+			}
+			if over, err := m.FingerprintOverflow(); err != nil || over != 0 {
+				t.Errorf("overflow = %d, err %v; want 0", over, err)
+			}
+		})
+	}
+}
+
 // Once a flood spread over many addresses fills every map, the packets of further
 // destinations are lost and counted as such.
 func TestScrubFingerprintAllMapsFull(t *testing.T) {
