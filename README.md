@@ -5,6 +5,7 @@ PacketYeeter is a DDoS protection and traffic filtering system written in Go. It
 ## Features
 
 - Kernel packet filtering. XDP drops blocked sources, applies CIDR policy, rate-limits ICMP and UDP, and rejects invalid TCP flags.
+- Scrub mode. XDP drops attack traffic and forwards clean packets from the outside interface to `-inside-if`. See [scrub mode](docs/operations.md#scrub-mode).
 - Handshake and latency signals. TC tracks TCP handshakes and latency. The collector sends these signals to the analyzer.
 - Analyzer decisions. The analyzer runs reputation scoring, bot and crawler checks, JA4 lookups, GeoIP and ASN enrichment, threat intelligence, and optional ML inference.
 - HAProxy integration. SPOE sends HTTP context and JA4 fingerprints to the collector.
