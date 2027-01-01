@@ -50,6 +50,24 @@
 - The documentation says what counting costs and how long to count before
   dropping. See [docs/operations.md](docs/operations.md#cost-of-counting).
 
+## 2026-12-31 - Cheaper SYN cookies in scrub mode
+
+- Challenging a SYN from an unverified source takes about 28% less program time:
+  826 to 594 ns per packet for a flood from random IPv4 sources to one address (4
+  vCPU cloud VM, Xeon at 2.1 GHz, no NIC, 100,000 other sources verified; median
+  of 6 runs). With `-fingerprint-drop-sample 16` it is a quarter to a half less.
+  Runs scatter widely, and the transmit in the NIC driver is not part of these
+  numbers.
+- `xdp_scrub` now sees in a 1 MiB summary that a source is not verified, instead
+  of looking it up in the large map of verified sources each time. It also adds up
+  the checksums of the reply itself and reads the clock once less.
+- Who is challenged and who gets through does not change, except that raising
+  `-scrub-syn-cookie-ttl` at runtime may not revive sources whose old TTL had
+  already run out.
+- A SYN from a verified source needs one memory access more than before. So do its
+  RSTs, or with `-scrub-syn-cookie-style reset` its ACKs, to a challenged address.
+- `make scrub-regress` measures such a flood too.
+
 ## 2026-12-30 - Image builds check the eBPF stack size
 
 - New `make bpf-stack-test` checks that the XDP programs fit the 512 bytes of

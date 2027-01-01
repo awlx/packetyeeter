@@ -162,9 +162,10 @@ headers and iproute2, and only touches a network namespace of its own.
   `-scrub-route-cache`, which must not change anything either. ACK floods are
   counted by `COUNT_UNESTABLISHED` rules, and must not be treated differently with
   `-scrub-connection-count-sample`.
-- `speed` measures typical and hostile traffic in alternating runs and fails if
-  a scenario is slower by more than `MAX_PCT` (30) percent plus `MAX_NS` (25)
-  ns per packet. On shared machines smaller differences are noise.
+- `speed` measures typical and hostile traffic, including a SYN flood answered
+  with SYN cookies, in alternating runs and fails if a scenario is slower by more
+  than `MAX_PCT` (30) percent plus `MAX_NS` (25) ns per packet. On shared machines
+  smaller differences are noise.
 
 CI runs both on pull requests. `speed` does not block there, because hosted
 runners vary too much.
