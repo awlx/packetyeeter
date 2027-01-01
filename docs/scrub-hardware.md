@@ -586,7 +586,12 @@ also reported on its own; see
   the real `mlx5_core` driver on an emulated ConnectX card
   (`make e2e-hwdrop-test`). The emulated card matches and counts, but it says
   nothing about speed, table sizes or what real firmware does.
-- **Not on a real card yet**, so the rate at which a card drops is not known here.
+- On a real ConnectX-5 (2x25G, kernel 7.3.8 with `CONFIG_MLX5_CLS_ACT`), with UDP packets
+  of 64 bytes at 37 Mpps, 7 of 8 of them matched by three `DROP` rules. Over 10 seconds,
+  clean traffic lost 0.00 and 0.01% with the flag, and 16.2 and 16.7% without it. With
+  the flag the cores were 8 to 17% busy, without it 100%.
+- **Not on a real card:** longer runs, many filters, TCP or fragmented floods, how long
+  filters take to go in, and a killed collector.
 
 ## Sources
 
