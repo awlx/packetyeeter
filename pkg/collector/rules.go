@@ -47,6 +47,7 @@ type retiredSlot struct {
 	id    string // the rule that had it; empty if it was never committed
 	since time.Time
 	hw    hwdrop.Counts // what the network card dropped for the rule
+	live  bool          // XDP may use it until the next swap of the IPv4 rules
 }
 
 // ruleCount is what one rule matched and dropped since it was installed.
@@ -81,6 +82,7 @@ type ruleEngine struct {
 	retired   []retiredSlot
 	removed   []ruleCount // last counts of rules that are gone
 	countErr  error       // why some are missing there
+	unsure    bool        // XDP has IPv4 rules that are not in rules
 
 	hw *hardwareDrops // nil: no rules in the network card
 
@@ -194,6 +196,12 @@ func (e *ruleEngine) Counts() (v4, v6 int) {
 // install makes next the active rule set. On error the kernel keeps the
 // previous tries and e.rules is unchanged.
 func (e *ruleEngine) install(next map[string]*scrubrules.Rule, now time.Time) error {
+	// Before new rules take slots: a large set may need those that are in use
+	// since a failed restore. If it fails again, the swap below may still work.
+	var ferr error
+	if e.unsure {
+		ferr = e.restoreV4(now)
+	}
 	e.releaseRetired(now)
 
 	v4, v6 := scrubrules.SplitFamilies(next)
@@ -224,7 +232,11 @@ func (e *ruleEngine) install(next map[string]*scrubrules.Rule, now time.Time) er
 		}
 		if len(e.free) == 0 {
 			rollback()
-			return errors.New("no free rule slots; retry once replaced rules are released")
+			err := errors.New("no free rule slots; retry once replaced rules are released")
+			if ferr != nil {
+				return fmt.Errorf("%w (restoring the previous IPv4 rules failed: %v)", err, ferr)
+			}
+			return err
 		}
 		slot := e.free[len(e.free)-1]
 		e.free = e.free[:len(e.free)-1]
@@ -244,8 +256,11 @@ func (e *ruleEngine) install(next map[string]*scrubrules.Rule, now time.Time) er
 		slots[id] = slot
 	}
 
-	// First, because a new rule may let packets pass that the card drops. If
-	// the swap fails, XDP drops for the rules that left the card.
+	// First, because a new rule may let packets pass that the card drops. This
+	// only takes rules out, so until the next tick the card has none that do not
+	// fit both sets, and it does not matter which of them XDP ends up with. If a
+	// swap fails, XDP drops for the rules that left the card, and the next tick
+	// goes by e.rules, or adds nothing while it is unsure.
 	if e.hw != nil {
 		e.hw.retain(next)
 	}
@@ -256,22 +271,16 @@ func (e *ruleEngine) install(next map[string]*scrubrules.Rule, now time.Time) er
 		rollback()
 		return err
 	}
+	e.swappedV4(now)
 	if err := e.maps.SwapRules(true, slotEntries(entries6, slots)); err != nil {
 		// Put the previous IPv4 rules back. If that fails too, the next
-		// successful install rebuilds both tries from scratch.
-		old4, _ := scrubrules.SplitFamilies(e.rules)
-		prev, ferr := scrubrules.Flatten(old4)
-		if ferr == nil {
-			ferr = e.maps.SwapRules(false, slotEntries(prev, e.installedSlots()))
-		}
-		if ferr != nil {
-			if e.hw != nil {
-				e.hw.unsure = true
-			}
-			// The live IPv4 trie may still point at the fresh slots, so they
-			// must not be handed out again before the grace period.
+		// install tries it again.
+		if ferr := e.restoreV4(now); ferr != nil {
+			e.unsure = true
+			// The live IPv4 trie still points at the fresh slots, so they must
+			// not be handed out again before it is replaced.
 			for _, slot := range fresh {
-				e.retired = append(e.retired, retiredSlot{slot: slot, at: now})
+				e.retired = append(e.retired, retiredSlot{slot: slot, at: now, live: true})
 			}
 			return fmt.Errorf("%w (restoring the previous IPv4 rules also failed: %v)", err, ferr)
 		}
@@ -280,6 +289,30 @@ func (e *ruleEngine) install(next map[string]*scrubrules.Rule, now time.Time) er
 	}
 	e.commit(next, slots, now)
 	return nil
+}
+
+// restoreV4 makes XDP use the IPv4 rules of e.rules again.
+func (e *ruleEngine) restoreV4(now time.Time) error {
+	old4, _ := scrubrules.SplitFamilies(e.rules)
+	prev, err := scrubrules.Flatten(old4)
+	if err != nil {
+		return err
+	}
+	if err := e.maps.SwapRules(false, slotEntries(prev, e.installedSlots())); err != nil {
+		return err
+	}
+	e.unsure = false
+	e.swappedV4(now)
+	return nil
+}
+
+// swappedV4 starts the grace period of slots that only the previous IPv4 trie had.
+func (e *ruleEngine) swappedV4(now time.Time) {
+	for i := range e.retired {
+		if r := &e.retired[i]; r.live {
+			r.live, r.at = false, now
+		}
+	}
 }
 
 func (e *ruleEngine) installedSlots() map[string]uint16 {
@@ -312,9 +345,7 @@ func (e *ruleEngine) commit(next map[string]*scrubrules.Rule, slots map[string]u
 			e.retired = append(e.retired, r)
 		}
 	}
-	if e.hw != nil {
-		e.hw.unsure = false
-	}
+	e.unsure = false
 	e.installed = installed
 	e.rules = next
 	v4, v6 := scrubrules.SplitFamilies(next)
@@ -325,7 +356,7 @@ func (e *ruleEngine) commit(next map[string]*scrubrules.Rule, slots map[string]u
 func (e *ruleEngine) releaseRetired(now time.Time) {
 	kept := e.retired[:0]
 	for _, r := range e.retired {
-		if now.Sub(r.at) < slotGrace {
+		if r.live || now.Sub(r.at) < slotGrace {
 			kept = append(kept, r)
 			continue
 		}

@@ -32,7 +32,6 @@ type hardwareDrops struct {
 	logger     *logrus.Logger
 
 	local     []netip.Addr // the last ones known
-	unsure    bool         // XDP may have rules that the engine lacks
 	last      uint64       // of dropped
 	lastAt    time.Time
 	lastError string
@@ -100,7 +99,7 @@ func (e *ruleEngine) tickHardware() {
 		h.local = local
 	}
 	h.report(errors.Join(err, addrErr), "No further rules move into the network card")
-	h.manager.Hold = h.unsure || err != nil || addrErr != nil
+	h.manager.Hold = e.unsure || err != nil || addrErr != nil
 	h.manager.Tick(now, reading, slices.Collect(maps.Values(e.rules)), h.local, drops)
 }
 

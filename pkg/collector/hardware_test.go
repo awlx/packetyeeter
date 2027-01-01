@@ -2,8 +2,10 @@ package collector
 
 import (
 	"errors"
+	"fmt"
 	"io"
 	"maps"
+	"math/rand"
 	"net/netip"
 	"strings"
 	"testing"
@@ -342,5 +344,225 @@ func TestHardwareHoldsAfterAFailedRestore(t *testing.T) {
 	b.tick()
 	if len(b.card.filters) != 1 {
 		t.Error("no way back into the card")
+	}
+}
+
+// liveDrops reports whether the rules that XDP has right now drop a packet.
+func (b *hwBench) liveDrops(t *testing.T, dst netip.Addr, proto uint8) bool {
+	fam := 0
+	if dst.Is6() {
+		fam = 1
+	}
+	best, slots := -1, []uint16(nil)
+	for p, s := range b.xdp.tries[fam] {
+		if p.Contains(dst) && p.Bits() > best {
+			best, slots = p.Bits(), s
+		}
+	}
+	for _, slot := range slots {
+		r := b.xdp.bodies[slot]
+		if r.AnyProto == 0 && r.ProtoBits[proto/64]>>(proto%64)&1 == 0 {
+			continue
+		}
+		switch r.Action {
+		case ebpf.RuleActionDrop:
+			return true
+		case ebpf.RuleActionPass:
+			return false
+		default:
+			t.Fatalf("action %d is not in the model", r.Action)
+		}
+	}
+	return false
+}
+
+// checkCard fails if the card drops anything that XDP would let through.
+func (b *hwBench) checkCard(t *testing.T, when string) {
+	t.Helper()
+	for _, m := range b.card.filters {
+		for _, dst := range []string{"192.0.2.1", "192.0.2.2", "192.0.2.200", "2001:db8::1", "2001:db8::2", "2001:db8::f00"} {
+			for _, proto := range []uint8{6, 17} {
+				a := netip.MustParseAddr(dst)
+				if m.Dst.Contains(a) && (m.AnyProto || m.Proto == proto) && !b.liveDrops(t, a, proto) {
+					t.Fatalf("%s: the card drops protocol %d to %s, which XDP lets through", when, proto, a)
+				}
+			}
+		}
+	}
+}
+
+// A rule change can fail before XDP has any of it, after IPv4 with IPv4 put back,
+// and with that failing too. In each case an earlier PASS rule is removed, without
+// which the DROP rule fits into the card.
+func TestHardwareAfterAFailedRemovalOfAPassRule(t *testing.T) {
+	pass := func(r *apiv1.Rule) { r.Action = apiv1.RuleAction_RULE_ACTION_PASS }
+	for _, v := range []struct{ name, net, host string }{
+		{"IPv4 rules", "192.0.2.0/24", "192.0.2.1/32"},
+		{"IPv6 rules", "2001:db8::/32", "2001:db8::1/128"},
+	} {
+		for name, fails := range map[string]map[string]bool{
+			"IPv4 swap":                 {"4 first": true},
+			"IPv6 swap":                 {"6 first": true},
+			"IPv6 swap and the restore": {"6 first": true, "4 second": true},
+		} {
+			t.Run(v.name+", failed "+name, func(t *testing.T) {
+				b := newHWBench(t)
+				mustApply(t, b.rules, upsert(testRule("p", v.net, 1, pass), testRule("a", v.host, 5)), ruleT0)
+				b.tick()
+				if len(b.card.filters) != 0 {
+					t.Fatal("a rule behind a PASS rule is in the card")
+				}
+				calls := [2]int{}
+				b.xdp.swapFail = func(fam, _ int) error {
+					calls[fam]++
+					if fails[[]string{"4", "6"}[fam]+[]string{" first", " second"}[calls[fam]-1]] {
+						return errors.New("no memory")
+					}
+					return nil
+				}
+				if _, err := b.rules.Apply(&apiv1.RuleSetDelta{Remove: []string{"p"}}, b.now); err == nil {
+					t.Fatal("no error")
+				}
+				for range 40 {
+					b.checkCard(t, "after the failure")
+					b.tick()
+				}
+				if len(b.card.filters) != 0 {
+					t.Error("the rule moved in although the removal failed")
+				}
+				b.xdp.swapFail = nil
+				mustApply(t, b.rules, &apiv1.RuleSetDelta{Remove: []string{"p"}}, b.now)
+				b.tick()
+				if b.checkCard(t, "after the removal"); len(b.card.filters) != 1 {
+					t.Error("the rule does not move in after the removal")
+				}
+			})
+		}
+	}
+}
+
+// Without the card, too: XDP keeps the new IPv4 rules if they cannot be taken
+// back, and later changes must not write over them.
+func TestSlotsStayWhileXDPUsesThem(t *testing.T) {
+	f := newFakeRuleMaps()
+	e := newRuleEngine(f)
+	pass := func(r *apiv1.Rule) { r.Action = apiv1.RuleAction_RULE_ACTION_PASS }
+	fail := true
+	f.swapFail = func(fam, call int) error {
+		if fail && (fam == 1 || call > 1) {
+			return errors.New("no memory")
+		}
+		return nil
+	}
+	if _, err := e.Apply(upsert(testRule("a", "192.0.2.1/32", 5)), ruleT0); err == nil {
+		t.Fatal("no error")
+	}
+	slot := f.tries[0][netip.MustParsePrefix("192.0.2.1/32")][0]
+	for i := range 5 {
+		now := ruleT0.Add(time.Duration(i+1) * 10 * slotGrace)
+		if _, err := e.Apply(upsert(testRule("b", "192.0.2.1/32", 5, pass)), now); err == nil {
+			t.Fatal("no error")
+		}
+		if f.bodies[slot].Action != ebpf.RuleActionDrop {
+			t.Fatal("a rule that XDP uses was written over")
+		}
+	}
+	fail = false
+	now := ruleT0.Add(time.Minute)
+	mustApply(t, e, upsert(testRule("b", "192.0.2.1/32", 5, pass)), now)
+	if f.bodies[slot].Action != ebpf.RuleActionDrop {
+		t.Error("written over before the grace period")
+	}
+	if _, err := e.Expire(now.Add(2 * slotGrace)); err != nil {
+		t.Fatal(err)
+	}
+	if len(e.free) != ebpf.RuleSlots-1 {
+		t.Errorf("%d of %d slots are free", len(e.free), ebpf.RuleSlots-1)
+	}
+}
+
+// With many rules, a new set only finds enough slots once those are released.
+func TestLargeRuleSetAfterAFailedRestore(t *testing.T) {
+	f := newFakeRuleMaps()
+	e := newRuleEngine(f)
+	set := func(prio uint32, mods ...func(*apiv1.Rule)) *apiv1.RuleSetDelta {
+		d := &apiv1.RuleSetDelta{Replace: true}
+		for i := range 3000 {
+			d.Upsert = append(d.Upsert,
+				testRule(fmt.Sprintf("v4-%d", i), fmt.Sprintf("192.%d.%d.1/32", i>>8, i&255), prio, mods...),
+				testRule(fmt.Sprintf("v6-%d", i), fmt.Sprintf("2001:db8::%x/128", i+1), prio, mods...))
+		}
+		return d
+	}
+	mustApply(t, e, set(5), ruleT0)
+	first := f.calls[0]
+	f.swapFail = func(fam, call int) error {
+		if fam == 1 || call > first+1 {
+			return errors.New("no memory")
+		}
+		return nil
+	}
+	pass := func(r *apiv1.Rule) { r.Action = apiv1.RuleAction_RULE_ACTION_PASS }
+	if _, err := e.Apply(set(5, pass), ruleT0); err == nil {
+		t.Fatal("no error")
+	}
+	if _, err := e.Apply(set(5, pass), ruleT0); err == nil || !strings.Contains(err.Error(), "no memory") {
+		t.Errorf("the error does not say why there are no slots: %v", err)
+	}
+	f.swapFail = nil
+	now, err := ruleT0, error(nil)
+	for range 2 {
+		now = now.Add(2 * slotGrace)
+		_, err = e.Apply(set(5, pass), now)
+	}
+	if err != nil {
+		t.Errorf("no way to install the rules any more: %v", err)
+	}
+}
+
+// The card must never drop what XDP lets through, whatever rule changes fail.
+func TestHardwareNeverDropsMoreThanXDP(t *testing.T) {
+	filters, failures := 0, 0
+	for seed := range int64(300) {
+		r := rand.New(rand.NewSource(seed))
+		b := newHWBench(t)
+		b.xdp.swapFail = func(int, int) error {
+			if r.Intn(3) == 0 {
+				return errors.New("no memory")
+			}
+			return nil
+		}
+		dsts := []string{"192.0.2.0/24", "192.0.2.1/32", "192.0.2.2/32", "2001:db8::/32", "2001:db8::1/128", "2001:db8::2/128"}
+		for step := range 60 {
+			d := &apiv1.RuleSetDelta{Replace: r.Intn(8) == 0}
+			for _, id := range []string{"a", "b", "c", "d"} {
+				switch r.Intn(5) {
+				case 0:
+					d.Remove = append(d.Remove, id)
+				case 1:
+					d.Upsert = append(d.Upsert, testRule(id, dsts[r.Intn(len(dsts))], uint32(r.Intn(3)), func(p *apiv1.Rule) {
+						if r.Intn(3) == 0 {
+							p.Action = apiv1.RuleAction_RULE_ACTION_PASS
+						}
+						if n := r.Intn(3); n > 0 {
+							p.Protocols = []uint32{[]uint32{6, 17}[n-1]}
+						}
+					}))
+				}
+			}
+			if _, err := b.rules.Apply(d, b.now); err != nil {
+				failures++
+			}
+			b.checkCard(t, fmt.Sprintf("seed %d, step %d, after the change", seed, step))
+			for range r.Intn(3) {
+				b.tick()
+				b.checkCard(t, fmt.Sprintf("seed %d, step %d, after a tick", seed, step))
+			}
+			filters += len(b.card.filters)
+		}
+	}
+	t.Logf("%d filters and %d failed changes", filters, failures)
+	if filters < 1000 || failures < 1000 {
+		t.Error("too few for the test to mean anything")
 	}
 }
