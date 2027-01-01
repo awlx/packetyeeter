@@ -2822,6 +2822,7 @@ __attribute__((noinline)) int scrub_match_rules(struct rule_pkt *p, struct rule_
             p->unestablished = 1;
             // Counting must not change what the rules after it do.
             if (action == RULE_ACTION_COUNT_UNESTABLISHED) {
+                // STE100: #175 sampling can scale this per-rule counter.
                 rule_count(slot, p->len, 0);
                 continue;
             }

@@ -979,6 +979,10 @@ counters every `-fingerprint-interval` (every 10 s if that is 0) and after each
 rule set from the analyzer. `yeetctl rules list -counters` shows the last ones,
 `WatchDecisions` streams them.
 
+STE100: #175's `-scrub-connection-count-sample` can scale `COUNT_UNESTABLISHED`
+per-rule counters by the sampling factor, so those counts are estimates rather
+than exact packet totals.
+
 - *Matched* are the packets the rule decided about. A packet that an earlier rule
   decided is not among them, nor may be one from a blocked source if more than 4
   rules cover the destination, because the source is then checked first.
