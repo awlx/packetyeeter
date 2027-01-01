@@ -53,10 +53,13 @@ func TestSummarizeRule(t *testing.T) {
 			ScrubRule{AnyProto: 1, NSrcPorts: 1, SrcPorts: [RuleMaxRanges]RuleRange{{From: 53, To: 53}}, NDstPorts: 2, DstPorts: [RuleMaxRanges]RuleRange{{From: 10, To: 20}, {From: 400, To: 500}}},
 			with(func(s *ruleSummary) { s.SrcPortLo, s.SrcPortHi, s.DstPortLo, s.DstPortHi = 53, 53, 10, 500 }),
 		},
-		"sources":        {ScrubRule{AnyProto: 1, NSources: 2, SrcLo: 5, SrcHi: 9}, with(func(s *ruleSummary) { s.SrcLo, s.SrcHi = 5, 9 })},
-		"IPv6 sources":   {ScrubRule{AnyProto: 1, NSources: 2}, with(func(s *ruleSummary) { s.SrcHi = 0 })},
-		"every source":   {ScrubRule{AnyProto: 1, NSources: 1, SrcHi: math.MaxUint32}, open},
-		"pass is marked": {ScrubRule{AnyProto: 1, Action: RuleActionPass}, with(func(s *ruleSummary) { s.Pass = 1 })},
+		"sources":              {ScrubRule{AnyProto: 1, NSources: 2, SrcLo: 5, SrcHi: 9}, with(func(s *ruleSummary) { s.SrcLo, s.SrcHi = 5, 9 })},
+		"IPv6 sources":         {ScrubRule{AnyProto: 1, NSources: 2}, with(func(s *ruleSummary) { s.SrcHi = 0 })},
+		"every source":         {ScrubRule{AnyProto: 1, NSources: 1, SrcHi: math.MaxUint32}, open},
+		"pass is marked":       {ScrubRule{AnyProto: 1, Action: RuleActionPass}, with(func(s *ruleSummary) { s.Pass = 1 })},
+		"counts unestablished": {ScrubRule{AnyProto: 1, Action: RuleActionCountUnestablished}, with(func(s *ruleSummary) { s.Conns = ruleConnsAny })},
+		// Without this bit, XDP would judge and drop only a part of a flood.
+		"drops unestablished": {ScrubRule{AnyProto: 1, Action: RuleActionDropUnestablished}, with(func(s *ruleSummary) { s.Conns = ruleConnsAny | ruleConnsDrop })},
 	} {
 		if got := summarizeRule(&tc.rule); got != tc.want {
 			t.Errorf("%s: %+v, want %+v", name, got, tc.want)

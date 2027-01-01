@@ -5,9 +5,10 @@
 #   speed     no traffic scenario may get slower by more than MAX_PCT percent
 #             plus MAX_NS nanoseconds per packet.
 # The verdicts are compared again with -scrub-route-cache, and with
-# -scrub-handshake-min-syns 24 -fingerprint-drop-sample 16, which changes what is
-# recorded but must not change a verdict. The speed is measured with the
-# collector's defaults and with these two flags. It also runs
+# -scrub-handshake-min-syns 24 -fingerprint-drop-sample 16
+# -scrub-connection-count-sample 16, which changes what is recorded but must not
+# change a verdict. The speed is measured with the collector's defaults and with
+# these three flags. It also runs
 # TestScrubHandshakeSample, TestScrubHandshakeGate, TestScrubTuneHandshakes and
 # TestScrubRouteCache, which need the same network setup.
 # With YEET_REGRESS_EXACT_TOTALS=1 set, the working tree runs with

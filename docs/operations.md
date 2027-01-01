@@ -1084,7 +1084,8 @@ removed or reaches its `expires_at`, which is required as for every rule.
 The first three are explained under [Sampling](#sampling), including what
 they cost: the analyzer sees less of the attack on that prefix, and blocks slow
 attackers later or not at all. `handshake_min_syns: 0` and a sample of `1`
-record everything, also where the flags do not. Set both samples to `1` if the
+record everything, also where the flags do not, except under
+[`-scrub-connection-count-sample`](#cost-of-counting). Set both samples to `1` if the
 collector runs with `-fingerprint-drop-sample`.
 
 For a SYN flood on one address, with a `DROP` rule for its SYNs without TCP
@@ -1270,8 +1271,8 @@ collector logs the size as `seen_packets`.
 
 Cost: with the flag on, about 0.17 µs more per packet of a known connection,
 and only for destinations with such a rule; dropping a flood packet costs less
-than forwarding it. Measured on kernel 6.12 with veth pairs, not yet on a
-hardware NIC. Its e2e tests also pass on 5.15 and, without SYN cookies, on 6.1.
+than forwarding it over veth pairs, but more on a
+[hardware NIC](scrub-throughput.md#connection-tracking). Measured on kernel 6.12. Its e2e tests also pass on 5.15 and, without SYN cookies, on 6.1.
 
 Rollout: push `COUNT_UNESTABLISHED`, compare its
 [counter](#rule-counters),
@@ -1279,6 +1280,53 @@ Rollout: push `COUNT_UNESTABLISHED`, compare its
 fingerprints with `unestablished` set with the size of the attack, then
 replace the rule with `DROP_UNESTABLISHED`. These fingerprints are counted per
 destination, without source network and port, which are random in such a flood.
+How long to count is a trade-off, see [below](#cost-of-counting).
+
+#### Cost of counting
+
+Counting is the most expensive way to treat an ACK flood. Every packet is looked
+up in two large tables, where a flood from random sources rarely hits the CPU
+cache, and is then forwarded too. In a test without a network card, forwarding a
+packet took about 160 ns, forwarding and counting it 600 ns, and
+`DROP_UNESTABLISHED`, which does the same lookups and drops it, 360 ns. So on a
+node near its limit, counting can make the card miss packets that dropping would
+not.
+
+How long to count:
+
+- 20 to 30 s is enough to compare the numbers: two values of the metric at a
+  scrape interval of 10 to 15 s, or two reports of fingerprints at the default
+  `-fingerprint-interval` of 10 s. Without sampling, every connection that sent
+  two packets in that time is known by then. Counting for longer only helps
+  connections that send less often.
+- If the node is losing packets, do not count, drop at once. Each connection that
+  was open loses one packet and goes on after its retransmission, as long as the
+  flood is below `-scrub-connection-flood-pps`.
+
+`-scrub-connection-count-sample 16` (default `1` = off) makes counting cheaper.
+Where the rules only count, the collector then judges one in 16 packets, picked at
+random, and scales the counts up. In the same test, with fingerprints on, the time
+per packet of a counted flood fell from about 600 to 340 ns, less than dropping
+it took. On a 25G card, a flood that kept 8 cores 93 to 98% busy while counted
+kept them 63 to 74% busy with 16. Rates are powers of two up to 1024; above 64
+little is left to save.
+With sampling:
+
+- What happens to a packet does not change, and nothing is sampled for a
+  destination whose list of rules has a `DROP_UNESTABLISHED` rule as well.
+- More connections lose one packet when dropping starts, because they are learned
+  after about 2 N of their packets instead of 2 (for fast transfers later still
+  at a high N). With 16, that takes 30 s at one packet per second.
+- Opening SYNs are all remembered, so a connection opened while the rule counts
+  loses nothing if its next packet comes soon after dropping starts. But until it
+  is learned, the node only has its SYN: for 64 s at most, and less if a flood
+  overwrites it, which can take as little as a second once every packet is judged.
+- The first judged packet of a connection that was already open counts as N
+  `unestablished` ones, so clean traffic adds more to that number at first.
+- The fingerprints leave out the packets that are not judged, and the judged ones
+  stand for them. That holds whatever `-fingerprint-sample` or a `TUNE` rule says;
+  the higher of the two rates applies. Counts of a few packets disappear or show
+  up as N.
 
 Collectors announce that they track connections. The analyzer sends these
 rules to no others, because older collectors reject a set with an action they
@@ -1466,7 +1514,7 @@ only when `-listen-addr` is reachable from trusted networks alone.
 Under a flood from random sources, most of the time `xdp_scrub` spends goes
 into recording packets it will never see a second one of. These flags, all
 off by default, record only a part of them. All but `-scrub-handshake-sample`
-can also be set for one destination at runtime, see
+and `-scrub-connection-count-sample` can also be set for one destination at runtime, see
 [Options per destination](#options-per-destination). None changes what the node itself
 drops, but all of them give the analyzer less to detect attackers with.
 
@@ -1502,6 +1550,9 @@ drops, but all of them give the analyzer less to detect attackers with.
   sampled.
 - `-fingerprint-sample N` (default `1` = off) counts one in N packets, picked at
   random.
+- `-scrub-connection-count-sample N` (default `1` = off) judges one in N packets
+  where rules only count packets of no connection, see
+  [cost of counting](#cost-of-counting).
 
 Sampling rates are powers of two up to 1024. In sampled fingerprints, buckets of
 a few packets disappear or show up as N; totals and busy buckets stay close

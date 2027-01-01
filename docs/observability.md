@@ -433,7 +433,8 @@ time:
   goes on from the previous loss.
 - `packetyeeter_scrub_rule_matches_total{action}` (counter): packets matching a
   runtime rule, by its action (`drop`, `rate_limit`, `pass`,
-  `drop_unestablished`, `count_unestablished`). Rate-limited
+  `drop_unestablished`, `count_unestablished`; the last is an estimate with
+  `-scrub-connection-count-sample`). Rate-limited
   packets count whether or not they were over the rate, and also when the
   allowlist exempts them from it. Packets from a blocked source may count as
   blocked instead (incident reason `blocked_ip` or `policy_block`) when more
@@ -515,6 +516,9 @@ With `-scrub-connections` above 0 (see
     remembered from now on.
   - `unestablished`: of no known connection; dropped or only counted, as the
     rule says.
+  With `-scrub-connection-count-sample N`, `known` and `unestablished` are
+  estimates in steps of N where the rules only count. `admitted` is not scaled
+  up.
 
 ## Collector policy counters
 

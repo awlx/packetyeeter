@@ -39,6 +39,7 @@ func main() {
 		handshakeLRU    = flag.String("scrub-handshake-lru", "auto", "Scrub mode: LRU lists of the handshake maps: auto (per-CPU, sized for the online CPUs; common when that needs over 1M entries), percpu or common")
 		connections     = flag.Uint("scrub-connections", 0, "Scrub mode: TCP connections remembered per address family, so that DROP_UNESTABLISHED rules can drop packets of no known connection, e.g. 262144 (about 82 MiB); 0 = off")
 		connFloodPPS    = flag.Uint("scrub-connection-flood-pps", ebpf.DefaultConnectionFloodPPS, "Scrub mode: with -scrub-connections, the largest flood in packets/s during which connections that were already open are still learned; costs 8 bytes per packet, rounded up to a power of two")
+		connSample      = flag.Uint("scrub-connection-count-sample", 1, "Scrub mode: with -scrub-connections, judge one in this many packets for destinations whose UNESTABLISHED rules only count, and scale the counts up; connections are learned more slowly. A power of two up to 1024 (1 = all)")
 		handshakeSample = flag.Uint("scrub-handshake-sample", 1, "Scrub mode: track one in this many TCP handshakes and scale the reports up; a power of two up to 1024 (1 = all)")
 		fpSample        = flag.Uint("fingerprint-sample", 1, "Scrub mode: count one in this many packets in the fingerprints and scale the counts up; a power of two up to 1024 (1 = all)")
 		fpDropSample    = flag.Uint("fingerprint-drop-sample", 1, "Scrub mode: like -fingerprint-sample, for dropped packets; the higher of the two applies to them (1 = as -fingerprint-sample)")
@@ -151,7 +152,8 @@ func main() {
 		ScrubHandshakeLRU: hsLRU,
 		ScrubConnections:  uint32(min(*connections, math.MaxUint32)),
 
-		ScrubConnectionFloodPPS: uint32(min(*connFloodPPS, math.MaxUint32)),
+		ScrubConnectionFloodPPS:    uint32(min(*connFloodPPS, math.MaxUint32)),
+		ScrubConnectionCountSample: uint32(min(*connSample, math.MaxUint32)),
 
 		ScrubHandshakeSample: uint32(min(*handshakeSample, math.MaxUint32)),
 		FingerprintSample:    uint32(min(*fpSample, math.MaxUint32)),

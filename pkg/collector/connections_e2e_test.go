@@ -225,6 +225,117 @@ func TestScrubConnectionsCountOnly(t *testing.T) {
 	}
 }
 
+// With sampling, only a part of the packets is judged, and the counts and
+// fingerprints are scaled up to what was sent.
+func TestScrubConnectionsCountSample(t *testing.T) {
+	const packets = 60000
+	for _, f := range connFamilies {
+		for _, tc := range []struct {
+			name           string
+			fpSample, want uint32 // want: the scale of the fingerprints
+			actions        []apiv1.RuleAction
+			drops          bool
+		}{
+			{"count", 1, 16, []apiv1.RuleAction{countUnest}, false},
+			{"fingerprints sampled less", 4, 16, []apiv1.RuleAction{countUnest}, false},
+			{"fingerprints sampled more", 64, 64, []apiv1.RuleAction{countUnest}, false},
+			// One rule that drops needs every packet judged.
+			{"count and drop", 1, 1, []apiv1.RuleAction{countUnest, dropUnest}, true},
+		} {
+			t.Run(f.name+"/"+tc.name, func(t *testing.T) {
+				m, prog := loadConnScrubConfig(t, ebpf.LoaderConfig{Fingerprints: true, FingerprintSample: tc.fpSample, ConnectionCountSample: 16}, f.prefix, tc.actions...)
+				if err := m.SetFingerprintGeneration(1); err != nil {
+					t.Fatal(err)
+				}
+				rng := rand.New(rand.NewSource(1))
+				frameLen := 0
+				for range packets {
+					a := f.src.AsSlice()
+					rng.Read(a[2:])
+					src, _ := netip.AddrFromSlice(a)
+					frame := tcpSeg{src: src, dst: f.dst, sport: uint16(rng.Uint32()), dport: 443, flags: tcpACK, seq: rng.Uint32(), ack: rng.Uint32()}.frame()
+					frameLen = len(frame)
+					if v, _ := run(t, prog, frame); (v == xdpDrop) != tc.drops {
+						t.Fatalf("verdict %d, want drop=%v", v, tc.drops)
+					}
+				}
+				tolerance := 0.0
+				if !tc.drops {
+					tolerance = 0.15 // about 5 standard deviations at one in 64
+				}
+				near := func(what string, got uint64) {
+					t.Helper()
+					if math.Abs(float64(got)/packets-1) > tolerance {
+						t.Errorf("%s: %d, sent %d", what, got, packets)
+					}
+				}
+				st, err := m.ReadConnectionStats()
+				if err != nil {
+					t.Fatal(err)
+				}
+				near("unestablished", st[f.idx][2])
+				matches, err := m.RuleMatches()
+				if err != nil {
+					t.Fatal(err)
+				}
+				if got := matches[ebpf.RuleActionCountUnestablished]; got != st[f.idx][2] {
+					t.Errorf("%d rule matches, %d unestablished packets, want the same", got, st[f.idx][2])
+				}
+				fps, err := m.DrainFingerprints(1)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if len(fps) != 1 || fps[0].Key.Unestablished != 1 {
+					t.Fatalf("fingerprints %+v, want one of unestablished packets", fps)
+				}
+				near("fingerprint", fps[0].Packets)
+				if fps[0].Sample != tc.want || fps[0].Packets%uint64(tc.want) != 0 || fps[0].Bytes != fps[0].Packets*uint64(frameLen-14) {
+					t.Errorf("fingerprint %+v, want counts scaled by %d", fps[0], tc.want)
+				}
+			})
+		}
+	}
+}
+
+// Sampling must not cost a new connection its next packet when the rule drops
+// from then on.
+func TestScrubConnectionsCountSampleRemembersSYNs(t *testing.T) {
+	for _, f := range connFamilies {
+		t.Run(f.name, func(t *testing.T) {
+			m, prog := loadConnScrubConfig(t, ebpf.LoaderConfig{Fingerprints: true, ConnectionCountSample: 1024}, f.prefix, countUnest)
+			if err := m.SetFingerprintGeneration(1); err != nil {
+				t.Fatal(err)
+			}
+			seg := func(i int, flags uint8, seq uint32) []byte {
+				return tcpSeg{src: f.src, dst: f.dst, sport: uint16(10000 + i), dport: 443, flags: flags, seq: seq, ack: 9}.frame()
+			}
+			const conns = 500
+			for i := range conns {
+				run(t, prog, seg(i, tcpSYN, 42))
+			}
+			fps, err := m.DrainFingerprints(1)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(fps) != 1 || fps[0].Syns != conns {
+				t.Errorf("fingerprints %+v, want %d SYNs", fps, conns)
+			}
+			e := newRuleEngine(m)
+			e.conns = true
+			if _, err := e.Apply(&apiv1.RuleSetDelta{Replace: true, Upsert: []*apiv1.Rule{{
+				Id: "drop", DstPrefix: f.prefix, Protocols: []uint32{6}, Action: dropUnest, ExpiresAt: timestamppb.New(time.Now().Add(time.Hour)),
+			}}}, time.Now()); err != nil {
+				t.Fatal(err)
+			}
+			for i := range conns {
+				if v, _ := run(t, prog, seg(i, tcpACK, 43)); v == xdpDrop {
+					t.Fatalf("connection %d: handshake ACK dropped", i)
+				}
+			}
+		})
+	}
+}
+
 // The OOS answer to a challenge is a RST of a connection nobody knows; the
 // rule must leave it to the cookie check.
 func TestScrubConnectionsWithSynCookies(t *testing.T) {

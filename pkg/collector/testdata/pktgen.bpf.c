@@ -18,6 +18,7 @@ volatile const __u32 src_mask = 0; // random source bits; 0 keeps the frame's so
 volatile const __u32 dst_base = 0;
 volatile const __u32 dst_mask = 0;
 volatile const __u32 port_mask = 0; // random destination port bits, for frames without IP options
+volatile const __u32 random_tcp = 0; // 1: random source port and sequence numbers
 volatile const __u32 no_call = 0; // 1: drop here, to measure this program alone
 
 struct {
@@ -42,6 +43,14 @@ int pktgen(struct xdp_md *ctx) {
     __be16 *dport = (void *)(ip + 1) + 2;
     if (port_mask && (void *)(dport + 1) <= data_end)
         *dport = bpf_htons(bpf_get_prandom_u32() & port_mask);
+    if (random_tcp) {
+        struct tcphdr *tcp = (void *)(ip + 1);
+        if ((void *)(tcp + 1) > data_end)
+            return XDP_ABORTED;
+        tcp->source = bpf_get_prandom_u32();
+        tcp->seq = bpf_get_prandom_u32();
+        tcp->ack_seq = bpf_get_prandom_u32();
+    }
     if (no_call)
         return XDP_DROP;
     bpf_tail_call(ctx, &target, 0);

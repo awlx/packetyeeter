@@ -9,6 +9,7 @@ package collector
 
 import (
 	"maps"
+	"math/rand"
 	"net/netip"
 	"sync"
 	"testing"
@@ -173,6 +174,57 @@ func TestScrubRuleCounters(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// Sampling scales the per-rule counter just like the connection total.
+func TestScrubRuleCountersCountSample(t *testing.T) {
+	const packets = 10000
+	for _, f := range connFamilies {
+		t.Run(f.name, func(t *testing.T) {
+			requireRoot(t)
+			l := ebpf.NewLoader(ebpf.LoaderConfig{Mode: ebpf.ModeScrub, Connections: 65536, ConnectionCountSample: 16})
+			if err := l.Load(); err != nil {
+				t.Fatalf("load: %v", err)
+			}
+			t.Cleanup(l.Close)
+			e := newRuleEngine(l.GetMaps())
+			e.conns = true
+			mustApply(t, e, upsert(&apiv1.Rule{
+				Id: "count-unest", DstPrefix: f.prefix, Protocols: []uint32{6}, Action: countUnest,
+				ExpiresAt: timestamppb.New(time.Now().Add(time.Hour)),
+			}), time.Now())
+			prog := l.Program("xdp_scrub")
+			rng := rand.New(rand.NewSource(1))
+			var frameLen uint64
+			for range packets {
+				a := f.src.AsSlice()
+				rng.Read(a[2:])
+				src, _ := netip.AddrFromSlice(a)
+				s := tcpSeg{src: src, dst: f.dst, sport: uint16(rng.Uint32()), dport: 443, flags: tcpACK,
+					seq: rng.Uint32(), ack: rng.Uint32()}
+				frameLen = ipLen(s)
+				if v, _ := run(t, prog, s.frame()); v == xdpDrop {
+					t.Fatal("a counting rule dropped a packet")
+				}
+			}
+			st, err := l.GetMaps().ReadConnectionStats()
+			if err != nil {
+				t.Fatal(err)
+			}
+			active, _ := countsOf(t, e)
+			got := active["count-unest"].RuleCounter
+			want := st[f.idx][2]
+			if got.Packets != want {
+				t.Errorf("rule packets = %d, weighted unestablished total = %d", got.Packets, want)
+			}
+			if got.Bytes != want*frameLen {
+				t.Errorf("rule bytes = %d, want %d", got.Bytes, want*frameLen)
+			}
+			if got.DroppedPackets != 0 || got.DroppedBytes != 0 {
+				t.Errorf("counting rule dropped packets: %+v", got)
+			}
+		})
 	}
 }
 

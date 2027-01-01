@@ -189,11 +189,17 @@ func (d tuneDefaults) encode(t RuleTuning) (ruleTune, error) {
 	return out, nil
 }
 
+// Mirrors of RULE_CONNS_*.
+const (
+	ruleConnsAny  = 1 // an UNESTABLISHED rule
+	ruleConnsDrop = 2 // one that drops
+)
+
 // ruleList mirrors struct rule_list.
 type ruleList struct {
 	Count   uint16
 	HasPass uint8
-	Conns   uint8 // 1: one of the rules is an UNESTABLISHED one
+	Conns   uint8 // ruleConns* bits
 	Tune    ruleTune
 	Slots   [RulesPerDst]uint16
 	Summary [RulesPerDst]ruleSummary
@@ -209,7 +215,7 @@ type ruleSummary struct {
 	Proto                uint8
 	ProtoAny             uint8
 	Pass                 uint8 // userspace only; padding in C
-	Conns                uint8 // userspace only; an UNESTABLISHED rule
+	Conns                uint8 // userspace only; ruleConns* bits
 }
 
 func summarizeRule(r *ScrubRule) ruleSummary {
@@ -231,8 +237,11 @@ func summarizeRule(r *ScrubRule) ruleSummary {
 	if r.Action == RuleActionPass {
 		s.Pass = 1
 	}
-	if r.Action == RuleActionDropUnestablished || r.Action == RuleActionCountUnestablished {
-		s.Conns = 1
+	switch r.Action {
+	case RuleActionCountUnestablished:
+		s.Conns = ruleConnsAny
+	case RuleActionDropUnestablished:
+		s.Conns = ruleConnsAny | ruleConnsDrop
 	}
 	return s
 }
@@ -396,9 +405,7 @@ func (m *Maps) SwapRules(v6 bool, entries map[netip.Prefix]RuleEntry) error {
 			if list.Summary[i].Pass != 0 {
 				list.HasPass = 1
 			}
-			if list.Summary[i].Conns != 0 {
-				list.Conns = 1
-			}
+			list.Conns |= list.Summary[i].Conns
 		}
 		if prefix.IsSingleIP() {
 			err = table.Put(prefix.Addr().AsSlice(), list)

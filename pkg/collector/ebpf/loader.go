@@ -41,6 +41,10 @@ type LoaderConfig struct {
 
 	ConnectionFloodPPS uint32 // the largest flood the connection maps are sized for
 
+	// Scrub mode only: where rules only count packets of no connection, judge
+	// one in this many. A power of two; 0 and 1 are all.
+	ConnectionCountSample uint32
+
 	// Scrub mode only: track one in this many handshakes and count one in
 	// this many packets in the fingerprints. Powers of two; 0 and 1 are all.
 	HandshakeSample   uint32
@@ -323,6 +327,10 @@ func (l *Loader) configureScrubSpec(spec *ebpf.CollectionSpec) error {
 	if err != nil {
 		return fmt.Errorf("sampling fingerprints of drops: %w", err)
 	}
+	connMask, err := sampleMask(l.cfg.ConnectionCountSample)
+	if err != nil {
+		return fmt.Errorf("sampling packets of no connection: %w", err)
+	}
 	hsGate, hsGateWindows := handshakeGate(l.cfg.HandshakeMinSYNs, l.cfg.HandshakeSample, l.cfg.HandshakeMaxAge)
 	var routeCache uint32
 	if l.cfg.RouteCache {
@@ -346,6 +354,7 @@ func (l *Loader) configureScrubSpec(spec *ebpf.CollectionSpec) error {
 		"scrub_fp_sample_mask":      fpMask,
 		"scrub_fp_drop_sample_mask": fpDropMask,
 		"scrub_fp_exact_totals":     exactTotals,
+		"scrub_conn_sample_mask":    connMask,
 		"scrub_route_cache":         routeCache,
 	} {
 		v, ok := spec.Variables[name]

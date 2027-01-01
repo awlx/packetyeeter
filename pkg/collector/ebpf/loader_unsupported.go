@@ -21,7 +21,8 @@ type LoaderConfig struct {
 	HandshakeLRU HandshakeLRU
 	Connections  uint32
 
-	ConnectionFloodPPS uint32
+	ConnectionFloodPPS    uint32
+	ConnectionCountSample uint32
 
 	HandshakeSample   uint32
 	FingerprintSample uint32
