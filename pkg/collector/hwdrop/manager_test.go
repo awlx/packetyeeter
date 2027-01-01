@@ -3,8 +3,8 @@ package hwdrop
 import (
 	"errors"
 	"io"
-	"maps"
 	"net/netip"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -23,6 +23,8 @@ type fakeCard struct {
 	refuse                 func(Match) bool
 	// lostAnswer makes Install fail after the filter went in.
 	lostAnswer    bool
+	now           func() time.Time
+	sample        func() Sample // instead of stats
 	opened, reads int
 }
 
@@ -58,9 +60,16 @@ func (c *fakeCard) Remove(h uint32) error {
 	return nil
 }
 
-func (c *fakeCard) Read() (map[uint32]Counts, error) {
+func (c *fakeCard) Read() (map[uint32]Sample, error) {
 	c.reads++
-	return maps.Clone(c.stats), c.failRead
+	out := map[uint32]Sample{}
+	for h, n := range c.stats {
+		out[h] = Sample{n, c.now()}
+		if c.sample != nil {
+			out[h] = c.sample()
+		}
+	}
+	return out, c.failRead
 }
 
 func (c *fakeCard) Close() error { return nil }
@@ -94,6 +103,7 @@ type bench struct {
 	*Manager
 	card  *fakeCard
 	now   time.Time
+	clock atomic.Pointer[time.Time] // now, for other goroutines
 	rules []*scrubrules.Rule
 	xdp   map[string]uint64
 	local []netip.Addr
@@ -105,15 +115,25 @@ func newBench(t *testing.T, minPPS uint64, rules ...*apiv1.Rule) *bench {
 		b.rules = append(b.rules, parseRule(t, pr))
 		b.xdp[pr.GetId()] = 0
 	}
+	start := b.now
+	b.clock.Store(&start)
+	clock := func() time.Time { return *b.clock.Load() }
+	b.card.now = clock
 	log := logrus.New()
 	log.SetOutput(io.Discard)
-	b.Manager = NewManager(Config{MinPPS: minPPS, Logger: log, Destinations: true, Open: b.card.open}, b.now)
+	b.Manager = NewManager(Config{MinPPS: minPPS, Logger: log, Destinations: true, Open: b.card.open, Now: clock}, b.now)
 	b.tick()
 	return b
 }
 
+func (b *bench) advance(d time.Duration) {
+	now := b.now.Add(d)
+	b.now = now
+	b.clock.Store(&now)
+}
+
 func (b *bench) tick() {
-	b.now = b.now.Add(time.Second)
+	b.advance(time.Second)
 	b.Tick(b.now, b.Reader()(), b.rules, b.local, b.xdp)
 }
 

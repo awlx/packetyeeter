@@ -471,6 +471,8 @@ time:
     link-local addresses), `capacity` (all 1024 filters are in use), `refused` (the
     card refused or lost it, which also happens when it is full; the log has the
     reason) or `waiting` (its turn has not come yet).
+  - The packets and bytes, here and in the drop totals, are always 2.5 seconds old, so
+    that rates over a few seconds are right.
   - `packetyeeter_scrub_hw_errors_total{op}` (counter): failed operations on the card
     (`open`, `install`, `remove`, `read`).
 - `packetyeeter_scrub_fingerprint_buckets` (gauge): fingerprint buckets read

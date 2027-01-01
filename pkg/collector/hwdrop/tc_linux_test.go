@@ -38,14 +38,14 @@ func TestParseFilter(t *testing.T) {
 		want tcFilter
 		ours bool
 	}{
-		"counted":            {filterMessage(tcCookie, flagInHW, bitfield(hwStatsDelayed), basic), tcFilter{Counts{100, 6400}, true, true}, true},
-		"driver kept silent": {filterMessage(tcCookie, flagInHW, nil, basic), tcFilter{Counts{100, 6400}, true, false}, true},
-		"counts disabled":    {filterMessage(tcCookie, flagInHW, bitfield(0), basic), tcFilter{Counts{100, 6400}, true, false}, true},
-		"not in the card":    {filterMessage(tcCookie, 0, bitfield(hwStatsDelayed), basic), tcFilter{Counts{100, 6400}, false, true}, true},
+		"counted":            {filterMessage(tcCookie, flagInHW, bitfield(hwStatsDelayed), basic), tcFilter{Counts{100, 6400}, 0, true, true}, true},
+		"driver kept silent": {filterMessage(tcCookie, flagInHW, nil, basic), tcFilter{Counts{100, 6400}, 0, true, false}, true},
+		"counts disabled":    {filterMessage(tcCookie, flagInHW, bitfield(0), basic), tcFilter{Counts{100, 6400}, 0, true, false}, true},
+		"not in the card":    {filterMessage(tcCookie, 0, bitfield(hwStatsDelayed), basic), tcFilter{Counts{100, 6400}, 0, false, true}, true},
 		"over 32 bits": {filterMessage(tcCookie, flagInHW, bitfield(hwStatsDelayed), func(st *nl.RtAttr) {
 			basic(st)
 			st.AddRtAttr(nl.TCA_STATS_PKT64, binary.NativeEndian.AppendUint64(nil, 1<<33))
-		}), tcFilter{Counts{1 << 33, 6400}, true, true}, true},
+		}), tcFilter{Counts{1 << 33, 6400}, 0, true, true}, true},
 		"foreign": {filterMessage([]byte("someone else"), flagInHW, nil, basic), tcFilter{}, false},
 	} {
 		f, handle, ours, err := parseFilter(tc.msg)

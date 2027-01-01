@@ -302,13 +302,14 @@ func (e *ruleEngine) commit(next map[string]*scrubrules.Rule, slots map[string]u
 		}
 		installed[id] = ir
 	}
-	hw := e.hw.counts()
 	for id, cur := range e.installed {
 		if n, ok := installed[id]; !ok || n.slot != cur.slot {
-			e.retired = append(e.retired, retiredSlot{slot: cur.slot, at: now, id: id, since: cur.since, hw: hw[id]})
+			r := retiredSlot{slot: cur.slot, at: now, id: id, since: cur.since}
 			if e.hw != nil {
+				r.hw = e.hw.manager.Final(id)
 				e.hw.manager.Forget(id)
 			}
+			e.retired = append(e.retired, r)
 		}
 	}
 	if e.hw != nil {

@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"time"
 
 	"github.com/vishvananda/netlink"
 	"github.com/vishvananda/netlink/nl"
@@ -357,25 +358,27 @@ func (c *tcCard) remove(handle uint32) error {
 
 type tcFilter struct {
 	Counts
+	age     time.Duration // since the driver saw the counts change
 	inHW    bool
 	counted bool // the driver answered with counts
 }
 
-func (c *tcCard) Read() (map[uint32]Counts, error) {
+func (c *tcCard) Read() (map[uint32]Sample, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.read()
 }
 
-func (c *tcCard) read() (map[uint32]Counts, error) {
+func (c *tcCard) read() (map[uint32]Sample, error) {
 	found, _, err := c.dump()
+	now := time.Now()
 	if err != nil {
 		return nil, err
 	}
-	out := make(map[uint32]Counts, len(found))
+	out := make(map[uint32]Sample, len(found))
 	for handle, f := range found {
 		if c.software || f.inHW && f.counted {
-			out[handle] = f.Counts
+			out[handle] = Sample{f.Counts, now.Add(-f.age)}
 		}
 	}
 	return out, nil
@@ -469,6 +472,15 @@ func parseFilter(b []byte) (f tcFilter, handle uint32, ours bool, err error) {
 	// filters while tc still lists them as in the card.
 	if v := act[nl.TCA_ACT_USED_HW_STATS]; len(v) >= 4 {
 		f.counted = binary.NativeEndian.Uint32(v)&(hwStatsImmediate|hwStatsDelayed) != 0
+	}
+	gact, err := act.nested(nl.TCA_ACT_OPTIONS)
+	if err != nil {
+		return f, 0, false, err
+	}
+	// struct tcf_t: install, lastuse and others, as the age in 1/100 s. mlx5 sets
+	// lastuse when its own query of the card brings new counts.
+	if v := gact[nl.TCA_GACT_TM]; len(v) >= 16 {
+		f.age = time.Duration(min(binary.NativeEndian.Uint64(v[8:]), 1<<32)) * 10 * time.Millisecond
 	}
 	stats, err := act.nested(nl.TCA_ACT_STATS)
 	if err != nil {

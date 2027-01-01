@@ -37,10 +37,10 @@ func (c *fakeCard) Remove(h uint32) error {
 	return nil
 }
 
-func (c *fakeCard) Read() (map[uint32]hwdrop.Counts, error) {
-	out := map[uint32]hwdrop.Counts{}
+func (c *fakeCard) Read() (map[uint32]hwdrop.Sample, error) {
+	out := map[uint32]hwdrop.Sample{}
 	for h := range c.filters {
-		out[h] = c.stats[h]
+		out[h] = hwdrop.Sample{Counts: c.stats[h]}
 	}
 	return out, nil
 }

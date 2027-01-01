@@ -1008,7 +1008,7 @@ the collector stays disconnected while more than 8192 rules go, or if a
 controller is too slow for its buffer.
 
 With [`-scrub-hw-predrop`](#drops-in-the-network-card) the counts include what the
-network card dropped, which is up to a second old, and `hardware_packets` says how
+network card dropped, which is always 2.5 seconds old, and `hardware_packets` says how
 much that is. When a rule leaves the card, up to a second of its drops is missing.
 
 Each collector counts for itself. `node` is its host name; `collector_id` changes
@@ -1634,11 +1634,15 @@ What changes for a rule in the card:
   `packetyeeter_scrub_bytes_total{verdict="drop"}` and
   `packetyeeter_scrub_rule_matches_total{action="drop"}`, and shown on their own in
   `packetyeeter_scrub_hw_packets_total`. The [counters of each rule](#rule-counters)
-  include them too, with the card's part in `hardware_packets`. They are up to a
-  second old, and up to a second of drops is lost when a rule leaves the card.
+  include them too, with the card's part in `hardware_packets`. They are
+  always 2.5 seconds old, so that rates over a few seconds are right, except for the
+  last count of a rule that ended, which has everything. So just after a rule has moved
+  into the card its rate looks too low, and just after it has left, too high. Up to a
+  second of drops is lost when a rule leaves the card.
 - **Totals per destination** (`SIGNAL_SCRUB_DESTINATION`) include them for rules with a
-  single address as `dst_prefix`, and `hardware_packets` says how many. For wider
-  prefixes the card does not say which address was hit.
+  single address as `dst_prefix`, and `hardware_packets` says how many. They were
+  dropped 2.5 seconds before the interval. For wider prefixes the card does not say
+  which address was hit.
 - **Fingerprints and incidents do not see them.** Senders, ports, sizes and TTLs of
   packets that the card drops are unknown. A controller must not take a missing
   fingerprint as the end of an attack.
@@ -1659,7 +1663,8 @@ To turn the feature off, restart the collector without the flag before
 
 To try it, start with one node and a rule for an address you can flood, and compare
 `packetyeeter_scrub_hw_packets_total` with what you send. To check what the card
-holds: `tc -s filter show dev <outside> ingress`.
+holds: `tc -s filter show dev <outside> ingress`. Those counts move only about once a
+second, so read them over a minute or more.
 
 ### Fingerprints
 

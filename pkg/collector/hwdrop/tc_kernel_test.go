@@ -215,7 +215,7 @@ func TestKernelFiltersMatchExactly(t *testing.T) {
 		}
 		var got Counts
 		for _, s := range stats {
-			got.add(s)
+			got.add(s.Counts)
 		}
 		// The protocol of an IPv6 fragment stands behind an extension header, and
 		// a card may stop before it. What it lets through is up to XDP.
@@ -237,6 +237,58 @@ func TestKernelFiltersMatchExactly(t *testing.T) {
 	}
 	if taken < 100 {
 		t.Fatalf("only %d packets hit a filter", taken)
+	}
+}
+
+// The driver says when it took the counts, which CountDelay and ledger rely on.
+func TestKernelCountTime(t *testing.T) {
+	w := newWire(t)
+	dst := netip.MustParseAddr("192.0.2.77")
+	if err := w.card.Install(1, Match{Dst: netip.PrefixFrom(dst, 32), AnyProto: true}); err != nil {
+		t.Fatal(err)
+	}
+	defer w.card.Remove(1)
+	const gap = 5 * time.Millisecond
+	p := packet{src: netip.MustParseAddr("198.51.100.1"), dst: dst, proto: protoUDP, sport: 1, dport: 2}
+	var sent []time.Time
+	var reads []Sample
+	var at []time.Time
+	next, nextRead := time.Now(), time.Now().Add(700*time.Millisecond)
+	for end := next.Add(8 * time.Second); next.Before(end); next = next.Add(gap) {
+		time.Sleep(time.Until(next))
+		w.send(t, p)
+		sent = append(sent, time.Now())
+		if time.Now().After(nextRead) {
+			stats, err := w.card.Read()
+			if err != nil {
+				t.Fatal(err)
+			}
+			reads, at = append(reads, stats[1]), append(at, time.Now())
+			nextRead = nextRead.Add(700 * time.Millisecond)
+		}
+	}
+	checked := 0
+	for i, r := range reads {
+		if r.Packets == 0 {
+			continue
+		}
+		before := 0
+		for before < len(sent) && !sent[before].After(r.At) {
+			before++
+		}
+		// 10 ms of resolution, a tick of the kernel, and the emulated wire.
+		off := time.Duration(int64(before)-int64(r.Packets)) * gap
+		t.Logf("read %d: counts are %v old, %d packets, %d sent by then", i, at[i].Sub(r.At).Round(time.Millisecond), r.Packets, before)
+		if off < -60*time.Millisecond || off > 200*time.Millisecond {
+			t.Errorf("read %d: the counts belong to a time %v away", i, off)
+		}
+		if at[i].Sub(r.At) > maxDriverPeriod {
+			t.Errorf("read %d: %v old", i, at[i].Sub(r.At))
+		}
+		checked++
+	}
+	if checked < 5 {
+		t.Errorf("only %d of %d reads had packets", checked, len(reads))
 	}
 }
 

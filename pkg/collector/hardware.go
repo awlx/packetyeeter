@@ -166,6 +166,7 @@ func (c *Collector) startHardwareDrops() {
 		MinPPS:       c.Config.ScrubHWPredropMinPPS,
 		Open:         func() (hwdrop.Card, error) { return hwdrop.OpenTC(c.Config.Interface) },
 		Destinations: c.fingerprints != nil,
+		Delay:        hwdrop.CountDelay,
 		Logger:       c.Logger,
 	}, time.Now())
 	c.rules.hw = &hardwareDrops{

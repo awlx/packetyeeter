@@ -4045,7 +4045,8 @@ type ScrubDestination struct {
 	SynPackets     uint64                 `protobuf:"varint,4,opt,name=syn_packets,json=synPackets,proto3" json:"syn_packets,omitempty"`             // TCP SYNs without ACK, dropped or not; none of hardware_packets
 	IntervalMs     uint32                 `protobuf:"varint,5,opt,name=interval_ms,json=intervalMs,proto3" json:"interval_ms,omitempty"`
 	// Dropped by the network card (-scrub-hw-predrop), included in packets and
-	// dropped_packets. Only counted for rules on this single address.
+	// dropped_packets. Only counted for rules on this single address, and for an
+	// interval that lies 2.5 seconds further back.
 	HardwarePackets uint64 `protobuf:"varint,6,opt,name=hardware_packets,json=hardwarePackets,proto3" json:"hardware_packets,omitempty"`
 	unknownFields   protoimpl.UnknownFields
 	sizeCache       protoimpl.SizeCache
@@ -4231,7 +4232,8 @@ type RuleCounters struct {
 	DroppedPackets uint64 `protobuf:"varint,6,opt,name=dropped_packets,json=droppedPackets,proto3" json:"dropped_packets,omitempty"` // dropped by this rule, included in matched_packets
 	DroppedBytes   uint64 `protobuf:"varint,7,opt,name=dropped_bytes,json=droppedBytes,proto3" json:"dropped_bytes,omitempty"`
 	// Dropped by the network card (-scrub-hw-predrop), included in the counts
-	// above. Up to a second of them is missing after the rule leaves the card.
+	// above. They are 2.5 seconds old, except in the last count of a rule. Up to a
+	// second of them is missing after the rule leaves the card.
 	HardwarePackets uint64 `protobuf:"varint,8,opt,name=hardware_packets,json=hardwarePackets,proto3" json:"hardware_packets,omitempty"`
 	unknownFields   protoimpl.UnknownFields
 	sizeCache       protoimpl.SizeCache

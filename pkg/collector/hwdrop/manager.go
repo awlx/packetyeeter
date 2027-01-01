@@ -36,6 +36,11 @@ const (
 	maxBadReads = 3
 	// ethHeader is what a card counts per packet on top of the IP length.
 	ethHeader = 14
+	// CountDelay is how old the counts are that a Manager returns: a second until
+	// the driver asks the card, one until we ask the driver, and some margin.
+	CountDelay = 2500 * time.Millisecond
+	// maxDriverPeriod is more than the time between two queries of the driver.
+	maxDriverPeriod = 1500 * time.Millisecond
 	// checkHandle is not used for rules.
 	checkHandle = 1 << 31
 
@@ -70,7 +75,7 @@ type Card interface {
 	Remove(handle uint32) error
 	// Read returns the totals of the filters that the card drops with. One that
 	// is missing is gone or not counted, for example after a reset of the device.
-	Read() (map[uint32]Counts, error)
+	Read() (map[uint32]Sample, error)
 	// Check reports whether the card takes filters and counts what they drop.
 	Check() error
 	Close() error
@@ -107,12 +112,16 @@ type Config struct {
 	// Destinations keeps drops by destination for TakeDestinations, which then
 	// has to be called regularly.
 	Destinations bool
-	Logger       *logrus.Logger
+	// Delay is CountDelay, or 0 to return counts as they come in.
+	Delay time.Duration
+	// Now is time.Now if unset.
+	Now    func() time.Time
+	Logger *logrus.Logger
 }
 
 type filter struct {
 	match Match
-	last  Counts // totals at the last read
+	last  Sample // totals at the last read, or when it went in
 }
 
 type entry struct {
@@ -152,10 +161,15 @@ type Manager struct {
 	logged   map[string]time.Time
 
 	mu     sync.Mutex
-	counts map[string]Counts // of the active rules
-	totals [2]Counts         // IPv4 and IPv6, never reset
-	dests  map[netip.Addr]uint64
+	counts map[string]*ledger // of the active rules
+	totals [2]ledger          // IPv4 and IPv6, never reset
+	dests  map[netip.Addr]*destination
 	status Status
+}
+
+type destination struct {
+	ledger
+	taken uint64 // packets
 }
 
 // Status is what the metrics show.
@@ -189,6 +203,9 @@ var (
 // NewManager opens the card at once. If that fails it tries again later:
 // without the card, XDP drops as usual.
 func NewManager(cfg Config, now time.Time) *Manager {
+	if cfg.Now == nil {
+		cfg.Now = time.Now
+	}
 	m := &Manager{
 		cfg:     cfg,
 		now:     now,
@@ -199,8 +216,8 @@ func NewManager(cfg Config, now time.Time) *Manager {
 		unfit:   map[string]string{},
 		seen:    map[string]uint64{},
 		logged:  map[string]time.Time{},
-		counts:  map[string]Counts{},
-		dests:   map[netip.Addr]uint64{},
+		counts:  map[string]*ledger{},
+		dests:   map[netip.Addr]*destination{},
 		status:  Status{Errors: map[string]uint64{}},
 	}
 	m.open()
@@ -290,7 +307,7 @@ func sameRule(a, b *scrubrules.Rule) bool { return a.Dst == b.Dst && a.Body == b
 
 // Reading is what the card has counted.
 type Reading struct {
-	stats   map[uint32]Counts
+	stats   map[uint32]Sample
 	err     error
 	changes uint64
 	taken   bool
@@ -376,7 +393,7 @@ func (m *Manager) takeCheck(err error) {
 
 // apply adds up what the card dropped since the last read. Rules whose filters
 // are not all in the card are released.
-func (m *Manager) apply(now map[uint32]Counts, err error) {
+func (m *Manager) apply(now map[uint32]Sample, err error) {
 	m.changes++
 	if err != nil {
 		m.fail("read", err, "Cannot read the network card's drop counters")
@@ -389,27 +406,37 @@ func (m *Manager) apply(now map[uint32]Counts, err error) {
 	}
 	m.badReads = 0
 
-	known := map[uint32]bool{}
+	known, read := map[uint32]bool{}, m.cfg.Now()
 	var lost []string
 	m.mu.Lock()
 	for id, e := range m.entries {
-		var sum Counts
 		missing := false
+		counts := m.counts[id]
+		if counts == nil {
+			counts = &ledger{}
+			m.counts[id] = counts
+		}
+		var dest *destination
+		if m.cfg.Destinations && e.rule.Dst.IsSingleIP() {
+			if dest = m.dests[e.rule.Dst.Addr()]; dest == nil {
+				dest = &destination{}
+				m.dests[e.rule.Dst.Addr()] = dest
+			}
+		}
 		for handle, f := range e.filters {
 			known[handle] = true
 			total, ok := now[handle]
 			missing = missing || !ok
-			if ok {
-				sum.add(f.since(total))
+			if !ok {
+				continue
 			}
-		}
-		c := m.counts[id]
-		c.add(sum)
-		m.counts[id] = c
-		e.pending += sum.Packets
-		m.totals[family(e.rule.Dst)].add(sum)
-		if m.cfg.Destinations && e.rule.Dst.IsSingleIP() && sum.Packets > 0 {
-			m.dests[e.rule.Dst.Addr()] += sum.Packets
+			from, to, n := f.since(total, read)
+			e.pending += n.Packets
+			counts.add(from, to, n)
+			m.totals[family(e.rule.Dst)].add(from, to, n)
+			if dest != nil {
+				dest.add(from, to, n)
+			}
 		}
 		if missing {
 			lost = append(lost, id)
@@ -418,8 +445,17 @@ func (m *Manager) apply(now map[uint32]Counts, err error) {
 	for handle, f := range m.stuck {
 		known[handle] = true
 		if total, ok := now[handle]; ok {
-			m.totals[family(f.match.Dst)].add(f.since(total))
+			from, to, n := f.since(total, read)
+			m.totals[family(f.match.Dst)].add(from, to, n)
 		}
+	}
+	// Otherwise they grow for as long as nobody reads the counts.
+	old := read.Add(-m.cfg.Delay)
+	for _, l := range m.counts {
+		l.at(old)
+	}
+	for i := range m.totals {
+		m.totals[i].at(old)
 	}
 	m.mu.Unlock()
 
@@ -438,14 +474,28 @@ func (m *Manager) apply(now map[uint32]Counts, err error) {
 	m.remove(lost, "the card lost their filters")
 }
 
-// since returns what came on top of the last total.
-func (f *filter) since(total Counts) Counts {
-	if total.Packets < f.last.Packets || total.FrameBytes < f.last.FrameBytes {
-		f.last = Counts{} // the card started over
+// since returns what came on top of the last total, and when.
+func (f *filter) since(total Sample, now time.Time) (from, to time.Time, n Counts) {
+	last := f.last.Counts
+	if total.Packets < last.Packets || total.FrameBytes < last.FrameBytes {
+		last = Counts{} // the card started over
 	}
-	d := Counts{total.Packets - f.last.Packets, total.FrameBytes - f.last.FrameBytes}
+	from = f.last.At
+	n = Counts{total.Packets - last.Packets, total.FrameBytes - last.FrameBytes}
+	if n == (Counts{}) {
+		f.last.Counts = total.Counts // may have started over
+		// The driver asked not long ago and found nothing. What comes next is
+		// not older than that.
+		if t := now.Add(-maxDriverPeriod); t.After(from) {
+			f.last.At = t
+		}
+		return from, from, n
+	}
+	if total.At.Before(from) {
+		total.At = from
+	}
 	f.last = total
-	return d
+	return from, total.At, n
 }
 
 func family(dst netip.Prefix) int {
@@ -564,7 +614,7 @@ func (m *Manager) install(r *scrubrules.Rule, matches []Match) error {
 	m.changes++
 	e := &entry{rule: *r, filters: map[uint32]*filter{}}
 	for _, match := range matches {
-		handle, f := m.nextHandle(), &filter{match: match}
+		handle, f := m.nextHandle(), &filter{match: match, last: Sample{At: m.cfg.Now()}}
 		m.matches[match] = true
 		// Also if it fails: the kernel may have it and only the answer got lost.
 		e.filters[handle] = f
@@ -641,18 +691,34 @@ func (m *Manager) publish(skipped map[string]int) {
 	}
 }
 
-// Counts returns what the card dropped by rule since Forget.
+// Counts returns what the card dropped by rule since Forget, as of Delay ago.
 func (m *Manager) Counts() map[string]Counts {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return maps.Clone(m.counts)
+	t := m.cfg.Now().Add(-m.cfg.Delay)
+	out := make(map[string]Counts, len(m.counts))
+	for id, l := range m.counts {
+		out[id] = l.at(t)
+	}
+	return out
 }
 
-// Totals returns all the card dropped, by family (IPv4, IPv6).
+// Final returns all that the card reported for a rule, for its last count.
+func (m *Manager) Final(id string) Counts {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if l := m.counts[id]; l != nil {
+		return l.all()
+	}
+	return Counts{}
+}
+
+// Totals returns all the card dropped, by family (IPv4, IPv6), as of Delay ago.
 func (m *Manager) Totals() [2]Counts {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return m.totals
+	t := m.cfg.Now().Add(-m.cfg.Delay)
+	return [2]Counts{m.totals[0].at(t), m.totals[1].at(t)}
 }
 
 // TakeDestinations returns the packets dropped since its last call by rules for
@@ -661,8 +727,17 @@ func (m *Manager) Totals() [2]Counts {
 func (m *Manager) TakeDestinations() map[netip.Addr]uint64 {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	out := m.dests
-	m.dests = map[netip.Addr]uint64{}
+	t := m.cfg.Now().Add(-m.cfg.Delay)
+	out := map[netip.Addr]uint64{}
+	for addr, d := range m.dests {
+		if n := d.at(t).Packets; n > d.taken {
+			out[addr] = n - d.taken
+			d.taken = n
+		}
+		if len(d.lumps) == 0 {
+			delete(m.dests, addr) // all taken
+		}
+	}
 	return out
 }
 

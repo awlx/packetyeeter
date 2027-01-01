@@ -554,8 +554,13 @@ so that everything built on them goes on working. The part that the card dropped
 also reported on its own; see
 [operations.md](operations.md#drops-in-the-network-card).
 
-- Counts are up to a second old, and what a filter drops in its last second is
-  lost.
+- `mlx5` asks the card every 1.02 s, and the collector asks the driver every second.
+  Just adding that up makes the age of the counts vary by 2 s, so a rate over 10 s can
+  be 8% too low. The driver also says when it took the counts, to 10 ms. So each
+  increase is spread evenly over the time it was counted in, and read 2.5 s back, where
+  nothing is missing any more. Counts are then always equally old, and never more than
+  what the card reported.
+- What a filter drops in its last second is lost.
 - The card counts frames. For counts of IP bytes, 14 bytes of Ethernet header per
   packet are taken off.
 - A rule's counts go on when it moves between the card and XDP.
