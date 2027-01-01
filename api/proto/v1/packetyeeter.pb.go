@@ -2115,8 +2115,11 @@ type ScrubSettings struct {
 	SynCookieTtlSeconds *uint32         `protobuf:"varint,10,opt,name=syn_cookie_ttl_seconds,json=synCookieTtlSeconds,proto3,oneof" json:"syn_cookie_ttl_seconds,omitempty"` // above 0
 	Allowlist           *CidrList       `protobuf:"bytes,11,opt,name=allowlist,proto3" json:"allowlist,omitempty"`                                                           // replaces -allowlist; an empty list allows nothing
 	Policy              *PolicyList     `protobuf:"bytes,12,opt,name=policy,proto3" json:"policy,omitempty"`                                                                 // replaces -policy
-	unknownFields       protoimpl.UnknownFields
-	sizeCache           protoimpl.SizeCache
+	// Auto mode: SYNs per second to all destinations together, without those over
+	// syn_cookie_syn_pps, that start challenges for all of them. 0: off.
+	SynCookieTotalSynPps *uint32 `protobuf:"varint,13,opt,name=syn_cookie_total_syn_pps,json=synCookieTotalSynPps,proto3,oneof" json:"syn_cookie_total_syn_pps,omitempty"`
+	unknownFields        protoimpl.UnknownFields
+	sizeCache            protoimpl.SizeCache
 }
 
 func (x *ScrubSettings) Reset() {
@@ -2231,6 +2234,13 @@ func (x *ScrubSettings) GetPolicy() *PolicyList {
 		return x.Policy
 	}
 	return nil
+}
+
+func (x *ScrubSettings) GetSynCookieTotalSynPps() uint32 {
+	if x != nil && x.SynCookieTotalSynPps != nil {
+		return *x.SynCookieTotalSynPps
+	}
+	return 0
 }
 
 type CidrList struct {
@@ -4722,7 +4732,7 @@ const file_v1_packetyeeter_proto_rawDesc = "" +
 	"collectors\x12\x1d\n" +
 	"\n" +
 	"save_error\x18\x02 \x01(\tR\tsaveError\x123\n" +
-	"\x15connection_collectors\x18\x03 \x01(\rR\x14connectionCollectors\"\xac\a\n" +
+	"\x15connection_collectors\x18\x03 \x01(\rR\x14connectionCollectors\"\x86\b\n" +
 	"\rScrubSettings\x120\n" +
 	"\x12udp_pps_per_source\x18\x01 \x01(\rH\x00R\x0fudpPpsPerSource\x88\x01\x01\x122\n" +
 	"\x13icmp_pps_per_source\x18\x02 \x01(\rH\x01R\x10icmpPpsPerSource\x88\x01\x01\x12Q\n" +
@@ -4736,7 +4746,9 @@ const file_v1_packetyeeter_proto_rawDesc = "" +
 	"\x16syn_cookie_ttl_seconds\x18\n" +
 	" \x01(\rH\tR\x13synCookieTtlSeconds\x88\x01\x01\x127\n" +
 	"\tallowlist\x18\v \x01(\v2\x19.packetyeeter.v1.CidrListR\tallowlist\x123\n" +
-	"\x06policy\x18\f \x01(\v2\x1b.packetyeeter.v1.PolicyListR\x06policyB\x15\n" +
+	"\x06policy\x18\f \x01(\v2\x1b.packetyeeter.v1.PolicyListR\x06policy\x12;\n" +
+	"\x18syn_cookie_total_syn_pps\x18\r \x01(\rH\n" +
+	"R\x14synCookieTotalSynPps\x88\x01\x01B\x15\n" +
 	"\x13_udp_pps_per_sourceB\x16\n" +
 	"\x14_icmp_pps_per_sourceB\x14\n" +
 	"\x12_udp_fragment_modeB\x15\n" +
@@ -4746,7 +4758,8 @@ const file_v1_packetyeeter_proto_rawDesc = "" +
 	"\x11_syn_cookie_styleB\x15\n" +
 	"\x13_syn_cookie_syn_ppsB\x15\n" +
 	"\x13_syn_cookie_max_ppsB\x19\n" +
-	"\x17_syn_cookie_ttl_seconds\" \n" +
+	"\x17_syn_cookie_ttl_secondsB\x1b\n" +
+	"\x19_syn_cookie_total_syn_pps\" \n" +
 	"\bCidrList\x12\x14\n" +
 	"\x05cidrs\x18\x01 \x03(\tR\x05cidrs\"D\n" +
 	"\n" +

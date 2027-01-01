@@ -167,6 +167,7 @@ func (e *settingsEngine) applySynCookies(want *apiv1.ScrubSettings) error {
 		want.GetSynCookieStyle() == cur.GetSynCookieStyle() &&
 		want.GetSynCookieSynPps() == cur.GetSynCookieSynPps() &&
 		want.GetSynCookieMaxPps() == cur.GetSynCookieMaxPps() &&
+		want.GetSynCookieTotalSynPps() == cur.GetSynCookieTotalSynPps() &&
 		want.GetSynCookieTtlSeconds() == cur.GetSynCookieTtlSeconds() {
 		return nil
 	}
@@ -188,6 +189,7 @@ func (e *settingsEngine) applySynCookies(want *apiv1.ScrubSettings) error {
 	cur.SynCookieStyle = want.SynCookieStyle
 	cur.SynCookieSynPps = want.SynCookieSynPps
 	cur.SynCookieMaxPps = want.SynCookieMaxPps
+	cur.SynCookieTotalSynPps = want.SynCookieTotalSynPps
 	cur.SynCookieTtlSeconds = want.SynCookieTtlSeconds
 	return nil
 }
@@ -364,11 +366,12 @@ func prefixString(n *net.IPNet) string {
 
 func synCookieConfigFrom(s *apiv1.ScrubSettings) ebpf.SynCookieConfig {
 	cfg := ebpf.SynCookieConfig{
-		Mode:   ebpf.SynCookiesOff,
-		Style:  ebpf.SynCookieStyleOOS,
-		SynPPS: s.GetSynCookieSynPps(),
-		MaxPPS: s.GetSynCookieMaxPps(),
-		TTL:    time.Duration(s.GetSynCookieTtlSeconds()) * time.Second,
+		Mode:        ebpf.SynCookiesOff,
+		Style:       ebpf.SynCookieStyleOOS,
+		SynPPS:      s.GetSynCookieSynPps(),
+		MaxPPS:      s.GetSynCookieMaxPps(),
+		TotalSynPPS: s.GetSynCookieTotalSynPps(),
+		TTL:         time.Duration(s.GetSynCookieTtlSeconds()) * time.Second,
 	}
 	switch s.GetSynCookieMode() {
 	case apiv1.SynCookieMode_SYN_COOKIE_MODE_AUTO:
@@ -400,18 +403,19 @@ func (c *Collector) startupSettings() *apiv1.ScrubSettings {
 		style = apiv1.SynCookieStyle_SYN_COOKIE_STYLE_RESET
 	}
 	s := &apiv1.ScrubSettings{
-		UdpPpsPerSource:     proto.Uint32(ebpf.DefaultUDPSourcePPS),
-		IcmpPpsPerSource:    proto.Uint32(ebpf.DefaultICMPSourcePPS),
-		UdpFragmentMode:     frag.Enum(),
-		DropBadTcpFlags:     proto.Bool(true),
-		SlowPathPps:         proto.Uint32(c.Config.ScrubSlowPathPPS),
-		SynCookieMode:       mode.Enum(),
-		SynCookieStyle:      style.Enum(),
-		SynCookieSynPps:     proto.Uint32(c.Config.SynCookieSynPPS),
-		SynCookieMaxPps:     proto.Uint32(c.Config.SynCookieMaxPPS),
-		SynCookieTtlSeconds: proto.Uint32(uint32(c.Config.SynCookieTTL / time.Second)),
-		Allowlist:           &apiv1.CidrList{},
-		Policy:              &apiv1.PolicyList{},
+		UdpPpsPerSource:      proto.Uint32(ebpf.DefaultUDPSourcePPS),
+		IcmpPpsPerSource:     proto.Uint32(ebpf.DefaultICMPSourcePPS),
+		UdpFragmentMode:      frag.Enum(),
+		DropBadTcpFlags:      proto.Bool(true),
+		SlowPathPps:          proto.Uint32(c.Config.ScrubSlowPathPPS),
+		SynCookieMode:        mode.Enum(),
+		SynCookieStyle:       style.Enum(),
+		SynCookieSynPps:      proto.Uint32(c.Config.SynCookieSynPPS),
+		SynCookieMaxPps:      proto.Uint32(c.Config.SynCookieMaxPPS),
+		SynCookieTotalSynPps: proto.Uint32(c.Config.SynCookieTotalSynPPS),
+		SynCookieTtlSeconds:  proto.Uint32(uint32(c.Config.SynCookieTTL / time.Second)),
+		Allowlist:            &apiv1.CidrList{},
+		Policy:               &apiv1.PolicyList{},
 	}
 	allowed := map[string]bool{}
 	c.allowedNetsMu.RLock()

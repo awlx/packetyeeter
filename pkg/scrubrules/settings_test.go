@@ -27,18 +27,19 @@ func policy(kv ...any) *apiv1.PolicyList {
 
 func startup() *apiv1.ScrubSettings {
 	return &apiv1.ScrubSettings{
-		UdpPpsPerSource:     proto.Uint32(2500),
-		IcmpPpsPerSource:    proto.Uint32(100),
-		UdpFragmentMode:     apiv1.UdpFragmentMode_UDP_FRAGMENT_MODE_RATE.Enum(),
-		DropBadTcpFlags:     proto.Bool(true),
-		SlowPathPps:         proto.Uint32(100000),
-		SynCookieMode:       apiv1.SynCookieMode_SYN_COOKIE_MODE_AUTO.Enum(),
-		SynCookieStyle:      apiv1.SynCookieStyle_SYN_COOKIE_STYLE_OOS.Enum(),
-		SynCookieSynPps:     proto.Uint32(10000),
-		SynCookieMaxPps:     proto.Uint32(0),
-		SynCookieTtlSeconds: proto.Uint32(600),
-		Allowlist:           &apiv1.CidrList{Cidrs: []string{"10.0.0.0/8"}},
-		Policy:              policy("203.0.113.0/24", block, "198.51.100.0/24", block, "192.0.2.0/24", monitor),
+		UdpPpsPerSource:      proto.Uint32(2500),
+		IcmpPpsPerSource:     proto.Uint32(100),
+		UdpFragmentMode:      apiv1.UdpFragmentMode_UDP_FRAGMENT_MODE_RATE.Enum(),
+		DropBadTcpFlags:      proto.Bool(true),
+		SlowPathPps:          proto.Uint32(100000),
+		SynCookieMode:        apiv1.SynCookieMode_SYN_COOKIE_MODE_AUTO.Enum(),
+		SynCookieStyle:       apiv1.SynCookieStyle_SYN_COOKIE_STYLE_OOS.Enum(),
+		SynCookieSynPps:      proto.Uint32(10000),
+		SynCookieMaxPps:      proto.Uint32(0),
+		SynCookieTotalSynPps: proto.Uint32(0),
+		SynCookieTtlSeconds:  proto.Uint32(600),
+		Allowlist:            &apiv1.CidrList{Cidrs: []string{"10.0.0.0/8"}},
+		Policy:               policy("203.0.113.0/24", block, "198.51.100.0/24", block, "192.0.2.0/24", monitor),
 	}
 }
 
@@ -109,30 +110,32 @@ func TestUpdateSettings(t *testing.T) {
 
 func TestEffectiveSettings(t *testing.T) {
 	stricter := &apiv1.ScrubSettings{
-		UdpPpsPerSource:     proto.Uint32(10),
-		IcmpPpsPerSource:    proto.Uint32(1),
-		UdpFragmentMode:     apiv1.UdpFragmentMode_UDP_FRAGMENT_MODE_DROP.Enum(),
-		DropBadTcpFlags:     proto.Bool(true),
-		SlowPathPps:         proto.Uint32(10),
-		SynCookieMode:       apiv1.SynCookieMode_SYN_COOKIE_MODE_ON.Enum(),
-		SynCookieStyle:      apiv1.SynCookieStyle_SYN_COOKIE_STYLE_RESET.Enum(),
-		SynCookieSynPps:     proto.Uint32(10),
-		SynCookieMaxPps:     proto.Uint32(10),
-		SynCookieTtlSeconds: proto.Uint32(10),
-		Allowlist:           &apiv1.CidrList{},
-		Policy:              policy("203.0.113.0/24", block, "198.51.100.0/24", block, "192.0.2.0/24", block, "100.64.0.0/10", block),
+		UdpPpsPerSource:      proto.Uint32(10),
+		IcmpPpsPerSource:     proto.Uint32(1),
+		UdpFragmentMode:      apiv1.UdpFragmentMode_UDP_FRAGMENT_MODE_DROP.Enum(),
+		DropBadTcpFlags:      proto.Bool(true),
+		SlowPathPps:          proto.Uint32(10),
+		SynCookieMode:        apiv1.SynCookieMode_SYN_COOKIE_MODE_ON.Enum(),
+		SynCookieStyle:       apiv1.SynCookieStyle_SYN_COOKIE_STYLE_RESET.Enum(),
+		SynCookieSynPps:      proto.Uint32(10),
+		SynCookieMaxPps:      proto.Uint32(10),
+		SynCookieTotalSynPps: proto.Uint32(10),
+		SynCookieTtlSeconds:  proto.Uint32(10),
+		Allowlist:            &apiv1.CidrList{},
+		Policy:               policy("203.0.113.0/24", block, "198.51.100.0/24", block, "192.0.2.0/24", block, "100.64.0.0/10", block),
 	}
 	relaxed := &apiv1.ScrubSettings{
-		UdpPpsPerSource:     proto.Uint32(9000),
-		IcmpPpsPerSource:    proto.Uint32(900),
-		UdpFragmentMode:     apiv1.UdpFragmentMode_UDP_FRAGMENT_MODE_RATE.Enum(),
-		DropBadTcpFlags:     proto.Bool(false),
-		SlowPathPps:         proto.Uint32(0),
-		SynCookieMode:       apiv1.SynCookieMode_SYN_COOKIE_MODE_OFF.Enum(),
-		SynCookieSynPps:     proto.Uint32(90000),
-		SynCookieTtlSeconds: proto.Uint32(900),
-		Allowlist:           &apiv1.CidrList{Cidrs: []string{"10.0.0.0/8", "172.16.0.0/12"}},
-		Policy:              policy("192.0.2.0/24", monitor, "203.0.113.0/24", monitor),
+		UdpPpsPerSource:      proto.Uint32(9000),
+		IcmpPpsPerSource:     proto.Uint32(900),
+		UdpFragmentMode:      apiv1.UdpFragmentMode_UDP_FRAGMENT_MODE_RATE.Enum(),
+		DropBadTcpFlags:      proto.Bool(false),
+		SlowPathPps:          proto.Uint32(0),
+		SynCookieMode:        apiv1.SynCookieMode_SYN_COOKIE_MODE_OFF.Enum(),
+		SynCookieSynPps:      proto.Uint32(90000),
+		SynCookieTotalSynPps: proto.Uint32(0),
+		SynCookieTtlSeconds:  proto.Uint32(900),
+		Allowlist:            &apiv1.CidrList{Cidrs: []string{"10.0.0.0/8", "172.16.0.0/12"}},
+		Policy:               policy("192.0.2.0/24", monitor, "203.0.113.0/24", monitor),
 	}
 
 	assertSettings(t, EffectiveSettings(startup(), nil, false), startup())
@@ -149,6 +152,18 @@ func TestEffectiveSettings(t *testing.T) {
 	want = proto.Clone(relaxed).(*apiv1.ScrubSettings)
 	want.SynCookieStyle, want.SynCookieMaxPps = startup().SynCookieStyle, startup().SynCookieMaxPps
 	assertSettings(t, EffectiveSettings(startup(), relaxed, true), want)
+
+	// The total threshold: lower is stricter, and 0 never challenges.
+	total := func(startupPPS, override uint32) uint32 {
+		base := startup()
+		base.SynCookieTotalSynPps = proto.Uint32(startupPPS)
+		return EffectiveSettings(base, &apiv1.ScrubSettings{SynCookieTotalSynPps: proto.Uint32(override)}, true).GetSynCookieTotalSynPps()
+	}
+	for _, tc := range [][3]uint32{{1000, 10, 1000}, {1000, 2000, 2000}, {1000, 0, 0}, {0, 2000, 0}} {
+		if got := total(tc[0], tc[1]); got != tc[2] {
+			t.Errorf("total SYN threshold %d, override %d while relaxing: %d, want %d", tc[0], tc[1], got, tc[2])
+		}
+	}
 
 	// Any cap is stricter than an unlimited one.
 	base := startup()

@@ -34,6 +34,7 @@ func main() {
 		synCookies      = flag.String("scrub-syn-cookies", "off", "Scrub mode: answer SYNs from unverified sources with a SYN cookie instead of forwarding them: off, auto (only destinations over -scrub-syn-cookie-syn-pps) or on. Linux 6.0+")
 		synCookieStyle  = flag.String("scrub-syn-cookie-style", "oos", "Scrub mode: oos (out-of-sequence SYN-ACK; the client's RST verifies it and its SYN retry passes) or reset (valid SYN-ACK; the client's ACK verifies it and the node resets that connection)")
 		synCookiePPS    = flag.Uint("scrub-syn-cookie-syn-pps", collector.DefaultSynCookieSynPPS, "Scrub mode: SYNs per second to one destination, across all CPUs, that start challenges in -scrub-syn-cookies auto (held for 30s)")
+		synCookieTotal  = flag.Uint("scrub-syn-cookie-total-syn-pps", 0, "Scrub mode: SYNs per second to all destinations together, without those already over -scrub-syn-cookie-syn-pps, that start challenges for all of them in -scrub-syn-cookies auto (held for 30s), for floods spread over many destinations (0 = off)")
 		synCookieMax    = flag.Uint("scrub-syn-cookie-max-pps", 0, "Scrub mode: max SYN cookie challenges sent per second across all CPUs; unverified SYNs over it are dropped unanswered (0 = unlimited)")
 		synCookieTTL    = flag.Duration("scrub-syn-cookie-ttl", collector.DefaultSynCookieTTL, "Scrub mode: how long a source that answered a challenge stays verified")
 		handshakeLRU    = flag.String("scrub-handshake-lru", "auto", "Scrub mode: LRU lists of the handshake maps: auto (per-CPU, sized for the online CPUs; common when that needs over 1M entries), percpu or common")
@@ -145,11 +146,12 @@ func main() {
 		FingerprintInterval: *fpInterval,
 		FingerprintTop:      *fpTop,
 
-		SynCookies:      synCookieMode,
-		SynCookieStyle:  cookieStyle,
-		SynCookieSynPPS: uint32(min(*synCookiePPS, math.MaxUint32)),
-		SynCookieTTL:    *synCookieTTL,
-		SynCookieMaxPPS: uint32(min(*synCookieMax, math.MaxUint32)),
+		SynCookies:           synCookieMode,
+		SynCookieStyle:       cookieStyle,
+		SynCookieSynPPS:      uint32(min(*synCookiePPS, math.MaxUint32)),
+		SynCookieTotalSynPPS: uint32(min(*synCookieTotal, math.MaxUint32)),
+		SynCookieTTL:         *synCookieTTL,
+		SynCookieMaxPPS:      uint32(min(*synCookieMax, math.MaxUint32)),
 
 		ScrubHandshakeLRU: hsLRU,
 		ScrubConnections:  uint32(min(*connections, math.MaxUint32)),

@@ -96,11 +96,12 @@ func (b *reportBudget) admit(c *Collector, ip net.IP, sinceNS uint64) (verified,
 
 func (c *Collector) synCookieConfig() ebpf.SynCookieConfig {
 	return ebpf.SynCookieConfig{
-		Mode:   c.Config.SynCookies,
-		Style:  c.Config.SynCookieStyle,
-		SynPPS: c.Config.SynCookieSynPPS,
-		TTL:    c.Config.SynCookieTTL,
-		MaxPPS: c.Config.SynCookieMaxPPS,
+		Mode:        c.Config.SynCookies,
+		Style:       c.Config.SynCookieStyle,
+		SynPPS:      c.Config.SynCookieSynPPS,
+		TTL:         c.Config.SynCookieTTL,
+		MaxPPS:      c.Config.SynCookieMaxPPS,
+		TotalSynPPS: c.Config.SynCookieTotalSynPPS,
 	}
 }
 
@@ -138,6 +139,9 @@ func validateModeConfig(cfg Config) (warnings []string, err error) {
 		}
 		if cfg.SynCookieSynPPS != 0 && cfg.SynCookieSynPPS != DefaultSynCookieSynPPS {
 			warnings = append(warnings, "-scrub-syn-cookie-syn-pps has no effect in host mode")
+		}
+		if cfg.SynCookieTotalSynPPS != 0 {
+			warnings = append(warnings, "-scrub-syn-cookie-total-syn-pps has no effect in host mode")
 		}
 		if cfg.SynCookieMaxPPS != 0 {
 			warnings = append(warnings, "-scrub-syn-cookie-max-pps has no effect in host mode")

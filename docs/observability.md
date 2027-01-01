@@ -523,6 +523,9 @@ With `-scrub-syn-cookies` on or auto (see
   - `error`: the kernel could not generate a cookie; the SYN was forwarded.
     Should stay 0.
   - `activated`: auto mode started challenging a destination slot.
+  - `activated_all`: auto mode started challenging all destinations of both
+    families, because of `-scrub-syn-cookie-total-syn-pps`; counted under the
+    family of the SYN that went over it.
   - `suppressed`: SYN from an unverified source over
     `-scrub-syn-cookie-max-pps`; dropped without a challenge (forwarded and
     counted instead of `dry_run` in `-dry-run`).

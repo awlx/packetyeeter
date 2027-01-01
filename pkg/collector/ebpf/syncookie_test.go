@@ -26,11 +26,11 @@ func TestParseSynCookieFlags(t *testing.T) {
 }
 
 func TestSynCookieConfigValues(t *testing.T) {
-	got, err := synCookieConfigValues(SynCookieConfig{Mode: SynCookiesAuto, Style: SynCookieStyleReset, SynPPS: 10000, TTL: 90 * time.Second, MaxPPS: 20000}, 8)
+	got, err := synCookieConfigValues(SynCookieConfig{Mode: SynCookiesAuto, Style: SynCookieStyleReset, SynPPS: 10000, TotalSynPPS: 400000, TTL: 90 * time.Second, MaxPPS: 20000}, 8)
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := map[uint32]uint32{configKeySCMode: scModeAuto, configKeySCSynPPS: 1250, configKeySCTTL: 90, configKeySCStyle: scStyleReset, configKeySCMaxPPS: 20000}
+	want := map[uint32]uint32{configKeySCMode: scModeAuto, configKeySCSynPPS: 1250, configKeySCTotalPPS: 50000, configKeySCTTL: 90, configKeySCStyle: scStyleReset, configKeySCMaxPPS: 20000}
 	for k, v := range want {
 		if got[k] != v {
 			t.Errorf("config_map[%d] = %d, want %d", k, got[k], v)
@@ -39,6 +39,12 @@ func TestSynCookieConfigValues(t *testing.T) {
 	// A per-CPU share never rounds down to 0.
 	if got, err := synCookieConfigValues(SynCookieConfig{Mode: SynCookiesAuto, SynPPS: 3, TTL: time.Minute}, 8); err != nil || got[configKeySCSynPPS] != 1 {
 		t.Errorf("3 pps over 8 CPUs: %d, %v; want 1", got[configKeySCSynPPS], err)
+	}
+	for total, want := range map[uint32]uint32{0: 0, 3: 1} {
+		got, err := synCookieConfigValues(SynCookieConfig{Mode: SynCookiesAuto, SynPPS: 1, TotalSynPPS: total, TTL: time.Minute}, 8)
+		if v, ok := got[configKeySCTotalPPS]; err != nil || !ok || v != want {
+			t.Errorf("total of %d pps over 8 CPUs: %d, %v; want %d", total, v, err, want)
+		}
 	}
 	if got, err := synCookieConfigValues(SynCookieConfig{Mode: SynCookiesOn, TTL: time.Minute}, 8); err != nil ||
 		got[configKeySCMode] != scModeOn || got[configKeySCStyle] != scStyleOOS || got[configKeySCMaxPPS] != 0 {

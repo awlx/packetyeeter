@@ -65,7 +65,8 @@ BLOCK_DURATION=300s
 # verified with a SYN cookie instead of forwarding them, so spoofed-source SYN
 # floods do not reach the server. Without them the analyzer blocks no address
 # on this node's evidence, since any packet could be spoofed. auto only challenges destinations over
-# -scrub-syn-cookie-syn-pps; try it with -dry-run first. See
+# -scrub-syn-cookie-syn-pps, and with -scrub-syn-cookie-total-syn-pps above 0
+# all of them when they get more than that together; try it with -dry-run first. See
 # docs/operations.md#syn-cookies. -scrub-syn-cookie-max-pps bounds the
 # challenges sent back out (0 = unlimited).
 # EXTRA_ARGS=-mode scrub -inside-if eth1 -scrub-syn-cookies auto -scrub-syn-cookie-style oos -scrub-syn-cookie-syn-pps 10000 -scrub-syn-cookie-ttl 10m -scrub-syn-cookie-max-pps 0
