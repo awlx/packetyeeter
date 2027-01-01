@@ -159,6 +159,9 @@ func validateModeConfig(cfg Config) (warnings []string, err error) {
 		if cfg.ScrubHandshakeMinSYNs != 0 {
 			warnings = append(warnings, "-scrub-handshake-min-syns has no effect in host mode")
 		}
+		if cfg.FingerprintExactTotals {
+			warnings = append(warnings, "-fingerprint-exact-totals has no effect in host mode")
+		}
 		if cfg.ScrubRouteCache {
 			warnings = append(warnings, "-scrub-route-cache has no effect in host mode")
 		}

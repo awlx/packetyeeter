@@ -10,6 +10,8 @@
 # collector's defaults and with these two flags. It also runs
 # TestScrubHandshakeSample, TestScrubHandshakeGate, TestScrubTuneHandshakes and
 # TestScrubRouteCache, which need the same network setup.
+# With YEET_REGRESS_EXACT_TOTALS=1 set, the working tree runs with
+# -fingerprint-exact-totals throughout.
 # Both sides run through BPF_PROG_TEST_RUN, so no traffic generator is needed
 # and nothing outside a private network namespace is touched. The speed numbers
 # compare two builds on one machine; they are not capacity figures.

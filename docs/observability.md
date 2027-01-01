@@ -450,14 +450,20 @@ time:
 - `packetyeeter_scrub_rules_active{family}` (gauge): rules installed, `ipv4`
   or `ipv6`.
 - `packetyeeter_scrub_fingerprint_buckets` (gauge): fingerprint buckets read
-  in the last `-fingerprint-interval`, before the caps.
+  in the last `-fingerprint-interval`, before the caps, including those
+  [with less detail](operations.md#fingerprints). Those that only hold a total
+  are neither sent nor counted as capped.
 - `packetyeeter_scrub_fingerprint_overflow_total` (counter): packets not
   fingerprinted because the map was full (a new bucket that did not fit), or,
   rarely, because the insert lost a bucket-lock race or a bucket reached 2^32
   packets on one CPU within an interval. A full map or a
   timed-out bucket lock stops new buckets on that CPU until the next interval;
   existing buckets keep counting. A rising rate is expected under spoofed-source floods; the sent top buckets
-  then reflect the earliest traffic of each interval.
+  then reflect the earliest traffic of each interval. With
+  [`-fingerprint-exact-totals`](operations.md#fingerprints) it stays near zero
+  unless a flood is spread over more than about 16,000 destination addresses
+  (8,000 if some of the packets to each are dropped). While it rises then, totals
+  of any destination can be too low.
 - `packetyeeter_scrub_fingerprint_capped_total{kind}` (counter): buckets
   (`kind="bucket"`) and destinations (`kind="destination"`) not sent because of
   `-fingerprint-top` or the 256-destination cap per interval. Buckets of cut

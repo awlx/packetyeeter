@@ -336,6 +336,30 @@ func TestDestinationTotalsDoesNotGuessSampling(t *testing.T) {
 	}
 }
 
+// Packets counted with less detail belong to the totals, but only those without
+// their source network are reported as a bucket.
+func TestFingerprintsWithLessDetail(t *testing.T) {
+	full, noSource, total := fpFor("192.0.2.1", 53, 10), fpFor("192.0.2.1", 53, 500), fpFor("192.0.2.1", 0, 3000)
+	copy(full.Key.SrcNet[:], net.ParseIP("198.51.100.0").To4())
+	noSource.Detail, noSource.Key.Dropped, noSource.Syns = ebpf.FingerprintNoSource, 1, 400
+	total.Detail, total.Key.Dropped = ebpf.FingerprintTotal, 1
+	fps := []ebpf.Fingerprint{full, noSource, total, fpFor("192.0.2.2", 53, 2000)}
+
+	got := destinationTotals(fps, 0, time.Second, 10)
+	if len(got) != 2 || got[0].Packets != 3510 || got[0].DroppedPackets != 3500 || got[0].SynPackets != 400 || got[1].Packets != 2000 {
+		t.Errorf("totals = %v, want every bucket counted", got)
+	}
+
+	// The total makes the flooded destination the busiest.
+	kept, cut := selectTopFingerprints(fps, 32, 1)
+	if len(kept) != 2 || kept[0] != noSource || kept[1] != full || cut != (fingerprintCut{buckets: 1, destinations: 1}) {
+		t.Errorf("kept %+v, cut %+v; want the two buckets of the flooded destination", kept, cut)
+	}
+	if s := fingerprintSignal("x", noSource, time.Second, time.Now(), 0).Fingerprint; len(s.SrcNet) != 0 || s.DstPort != 53 || s.Unestablished {
+		t.Errorf("fingerprint = %v, want no source network", s)
+	}
+}
+
 // Rates that cover more than their interval must not look like a flood.
 func TestFlushSkipsTotalsAfterFailure(t *testing.T) {
 	store := &fakeFPStore{}
@@ -369,6 +393,26 @@ func TestFingerprinterOverflowIsPerInterval(t *testing.T) {
 	for _, want := range []uint64{5, 0} {
 		if got, err := f.overflow(); err != nil || got != want {
 			t.Errorf("overflow = %d, %v; want %d", got, err, want)
+		}
+	}
+}
+
+// The overflow is split among the destinations seen only while the totals are
+// estimates.
+func TestFlushOverflowWithExactTotals(t *testing.T) {
+	for exact, want := range map[bool]uint64{false: 101, true: 1} {
+		store := &fakeFPStore{missed: 100}
+		c := &Collector{signalQueue: make(chan *apiv1.Signal, 100), Logger: logrus.New(), Config: Config{FingerprintTop: 32, FingerprintExactTotals: exact}}
+		c.fingerprints = newFingerprinter(store)
+		c.fingerprints.sleep = func(time.Duration) {}
+		c.connected.Store(true)
+		if err := c.fingerprints.start(); err != nil {
+			t.Fatal(err)
+		}
+		store.packet(fpFor("192.0.2.1", 1, 1))
+		c.flushFingerprints()
+		if d := (<-c.signalQueue).ScrubDestination; d.GetPackets() != want {
+			t.Errorf("exact totals %v: %v, want %d packets", exact, d, want)
 		}
 	}
 }

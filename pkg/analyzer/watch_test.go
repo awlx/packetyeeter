@@ -346,8 +346,12 @@ func TestFingerprintSignalsArePublishedNotScored(t *testing.T) {
 	v6 := validFingerprint()
 	v6.DstIp = net.ParseIP("2001:db8::5").To16()
 	v6.SrcNet = net.ParseIP("2001:db8::").To16()
+	allSources := validFingerprint()
+	allSources.SrcNet = nil
+	unestablished := validFingerprint()
+	unestablished.SrcNet, unestablished.DstPort, unestablished.Unestablished = nil, 0, true
 
-	signals := make([]*apiv1.Signal, 0, len(invalid)+2)
+	signals := make([]*apiv1.Signal, 0, len(invalid)+4)
 	for _, fp := range invalid {
 		signals = append(signals, &apiv1.Signal{Type: apiv1.SignalType_SIGNAL_SCRUB_FINGERPRINT, Fingerprint: fp})
 	}
@@ -355,6 +359,8 @@ func TestFingerprintSignalsArePublishedNotScored(t *testing.T) {
 	signals = append(signals,
 		&apiv1.Signal{Type: apiv1.SignalType_SIGNAL_SCRUB_FINGERPRINT, Ip: srcIP, Weight: 100, Fingerprint: validFingerprint()},
 		&apiv1.Signal{Type: apiv1.SignalType_SIGNAL_SCRUB_FINGERPRINT, Fingerprint: v6},
+		&apiv1.Signal{Type: apiv1.SignalType_SIGNAL_SCRUB_FINGERPRINT, Fingerprint: allSources},
+		&apiv1.Signal{Type: apiv1.SignalType_SIGNAL_SCRUB_FINGERPRINT, Fingerprint: unestablished},
 	)
 
 	invalidBefore := testutil.ToFloat64(metrics.WatchInvalidFingerprintsTotal)
@@ -363,10 +369,13 @@ func TestFingerprintSignalsArePublishedNotScored(t *testing.T) {
 		t.Fatalf("StreamSignals: %v", err)
 	}
 
-	for _, want := range []int{4, 16} {
+	for _, want := range []struct {
+		dst, src      int // address lengths
+		unestablished bool
+	}{{4, 4, false}, {16, 16, false}, {4, 0, false}, {4, 0, true}} {
 		fp := w.next(t).GetFingerprint()
-		if fp == nil || len(fp.DstIp) != want {
-			t.Fatalf("expected a %d-byte fingerprint, got %v", want, fp)
+		if fp == nil || len(fp.DstIp) != want.dst || len(fp.SrcNet) != want.src || fp.Unestablished != want.unestablished {
+			t.Fatalf("got %v, want %+v", fp, want)
 		}
 		if fp.CollectorId == "spoofed" || !strings.HasPrefix(fp.CollectorId, "unknown#") {
 			t.Fatalf("collector_id = %q, want the analyzer's stream id", fp.CollectorId)
@@ -377,8 +386,8 @@ func TestFingerprintSignalsArePublishedNotScored(t *testing.T) {
 	if got := testutil.ToFloat64(metrics.WatchInvalidFingerprintsTotal) - invalidBefore; got != float64(len(invalid)) {
 		t.Fatalf("invalid fingerprints counted = %v, want %d", got, len(invalid))
 	}
-	if got := testutil.ToFloat64(metrics.WatchPublishedTotal.WithLabelValues(watchKindFingerprint)) - publishedBefore; got != 2 {
-		t.Fatalf("published fingerprints = %v, want 2", got)
+	if got := testutil.ToFloat64(metrics.WatchPublishedTotal.WithLabelValues(watchKindFingerprint)) - publishedBefore; got != 4 {
+		t.Fatalf("published fingerprints = %v, want 4", got)
 	}
 	if score := a.Reputation.GetScore(srcIP.String(), reputation.TypeIP); score != 0 {
 		t.Fatalf("fingerprint changed reputation: %v", score)

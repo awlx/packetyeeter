@@ -1135,7 +1135,8 @@ one. The analyzer checks every 10 seconds, on totals over the last
   the prefix instead.
 - It needs collectors of this release with `-fingerprint-interval` above 0 and
   different host names. While a
-  flood fills the fingerprint map, the totals are estimates.
+  flood fills the fingerprint map, the totals are estimates, unless the collector
+  runs with [`-fingerprint-exact-totals`](#fingerprints).
 - `packetyeeter_auto_tune_destinations` shows how many destinations are tuned.
 
 ### Connection tracking
@@ -1372,7 +1373,8 @@ Each `Decision` is one of:
   reputation, also when the stream is disabled. `collector_id` is always
   replaced with the analyzer's id for the collector stream (`peer#n`), since
   the field is set by the client. Malformed fingerprints (`dst_ip` and
-  `src_net` not both 4 or both 16 bytes, buckets, protocol or port out of
+  `src_net` not both 4 or both 16 bytes, except that `src_net` may be empty for
+  [all sources together](#fingerprints), buckets, protocol or port out of
   range, `interval_seconds` outside 1-3600) are dropped and counted in
   `packetyeeter_watch_invalid_fingerprints_total`.
 
@@ -1486,7 +1488,7 @@ verdict: in `-dry-run` nothing is dropped, and slow-path packets over
 matched and summed as for `pkt_len` in [Runtime rules](#runtime-rules).
 
 Every `-fingerprint-interval` (default `10s`) the collector switches XDP to a
-second map, reads and clears the first, and sends the busiest
+second set of maps, reads and clears the first, and sends the busiest
 `-fingerprint-top` (default 32) buckets of each of the 256 busiest
 destinations to the analyzer as `SIGNAL_SCRUB_FINGERPRINT`, one signal per
 bucket with packets, bytes and the interval length. Fingerprints only enter a
@@ -1498,17 +1500,38 @@ drops and SYNs of each of those destinations in total
 fingerprinting off, including the per-packet work in XDP. Both flags only
 apply in scrub mode.
 
-Cost: one hash lookup per packet (an insert for a new bucket), less with
-[sampling](#sampling). The two maps
-hold 65,536 buckets each and preallocate their per-CPU counters, about 2 MiB
-per CPU in total (nothing with `-fingerprint-interval 0`).
+With spoofed sources, every random source /24 is a new bucket, so a flood fills
+the 65,536 buckets within the interval. Existing buckets keep counting, but by
+default further new ones are not counted, and
+`packetyeeter_scrub_fingerprint_overflow_total` rises. The top buckets then
+reflect the traffic shapes seen first in the interval, and the totals per
+destination are estimates.
 
-Limitation: with spoofed sources, every random source /24 is a new bucket, so
-a flood fills the map within the interval. Further new buckets are then not
-counted (`packetyeeter_scrub_fingerprint_overflow_total` rises) while existing
-ones keep counting, so the top buckets reflect the traffic shapes seen first in
-the interval. The destination and the per-destination totals of sent buckets
-remain useful; the source networks do not.
+With `-fingerprint-exact-totals` (off by default) every packet without a bucket
+is counted once with less detail instead:
+
+1. Without its source network, in one of 16,384 further buckets. These are sent
+   like all others, with `src_net` empty. An analyzer older than the collector
+   drops them as malformed, so upgrade the analyzer first. A controller on
+   `WatchDecisions` must accept them too.
+2. If the flood fills those too, for example with random destination ports, only
+   per destination and verdict, for up to 16,384 of these. Such packets are in
+   the totals of their destination but in no fingerprint, so the fingerprints of a
+   destination can add up to less than its totals.
+
+The totals then stay right, also with all sources and ports random (apart from the
+error of [sampling](#sampling)). Packets are only lost, and counted in
+`packetyeeter_scrub_fingerprint_overflow_total`, when a flood is spread over so
+many destination addresses that they fill the last map as well. While that counter
+rises, totals can be too low. Rarely, two fingerprints of one interval differ only
+in packets and bytes. Add them up.
+
+Cost: one hash lookup per packet (an insert for a new bucket), less with
+[sampling](#sampling). The maps preallocate their per-CPU counters, about 2 MiB
+per CPU in total (nothing with `-fingerprint-interval 0`).
+`-fingerprint-exact-totals` takes 1 MiB per CPU more, and up to two more lookups
+for packets counted with less detail: with random sources and ports 110
+to 300 ns per packet on cloud VMs.
 
 ### SYN cookies
 

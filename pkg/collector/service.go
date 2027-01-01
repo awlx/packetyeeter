@@ -122,6 +122,9 @@ type Config struct {
 	// as quiet. Only one in 16 handshakes of quiet sources is tracked, and not
 	// scaled up. 0 tracks all.
 	ScrubHandshakeMinSYNs uint32
+	// FingerprintExactTotals counts packets that find the fingerprint map
+	// full with less detail, so that the totals per destination stay right.
+	FingerprintExactTotals bool
 	// ScrubRouteCache lets xdp_scrub reuse a destination's route for up to
 	// 67 ms instead of looking it up for every packet.
 	ScrubRouteCache bool
@@ -352,6 +355,8 @@ func (c *Collector) Start(ctx context.Context) error {
 		HandshakeMaxAge:       c.handshakeTimeout() + c.Config.PollInterval,
 
 		RouteCache: c.Config.ScrubRouteCache,
+
+		FingerprintExactTotals: c.Config.FingerprintExactTotals,
 	})
 	if err := c.Loader.Load(); err != nil {
 		return fmt.Errorf("failed to load eBPF: %w", err)

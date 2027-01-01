@@ -3861,18 +3861,22 @@ func (x *HealthResponse) GetComponents() map[string]string {
 // ScrubFingerprint counts the packets a scrub collector saw for one
 // destination and traffic shape over one interval.
 type ScrubFingerprint struct {
-	state           protoimpl.MessageState `protogen:"open.v1"`
-	CollectorId     string                 `protobuf:"bytes,1,opt,name=collector_id,json=collectorId,proto3" json:"collector_id,omitempty"`
-	DstIp           []byte                 `protobuf:"bytes,2,opt,name=dst_ip,json=dstIp,proto3" json:"dst_ip,omitempty"`
-	Protocol        uint32                 `protobuf:"varint,3,opt,name=protocol,proto3" json:"protocol,omitempty"`
-	DstPort         uint32                 `protobuf:"varint,4,opt,name=dst_port,json=dstPort,proto3" json:"dst_port,omitempty"`          // 0 when not TCP/UDP
-	SizeBucket      uint32                 `protobuf:"varint,5,opt,name=size_bucket,json=sizeBucket,proto3" json:"size_bucket,omitempty"` // IP total length: 0 <128, 1 <256, 2 <512, 3 <1024, 4 >=1024
-	TtlBucket       uint32                 `protobuf:"varint,6,opt,name=ttl_bucket,json=ttlBucket,proto3" json:"ttl_bucket,omitempty"`    // TTL / 32 (0-7)
-	SrcNet          []byte                 `protobuf:"bytes,7,opt,name=src_net,json=srcNet,proto3" json:"src_net,omitempty"`              // source /24 or /48 network address
-	Dropped         bool                   `protobuf:"varint,8,opt,name=dropped,proto3" json:"dropped,omitempty"`
-	Packets         uint64                 `protobuf:"varint,9,opt,name=packets,proto3" json:"packets,omitempty"`
-	IntervalSeconds uint32                 `protobuf:"varint,10,opt,name=interval_seconds,json=intervalSeconds,proto3" json:"interval_seconds,omitempty"`
-	Bytes           uint64                 `protobuf:"varint,11,opt,name=bytes,proto3" json:"bytes,omitempty"`
+	state       protoimpl.MessageState `protogen:"open.v1"`
+	CollectorId string                 `protobuf:"bytes,1,opt,name=collector_id,json=collectorId,proto3" json:"collector_id,omitempty"`
+	DstIp       []byte                 `protobuf:"bytes,2,opt,name=dst_ip,json=dstIp,proto3" json:"dst_ip,omitempty"`
+	Protocol    uint32                 `protobuf:"varint,3,opt,name=protocol,proto3" json:"protocol,omitempty"`
+	DstPort     uint32                 `protobuf:"varint,4,opt,name=dst_port,json=dstPort,proto3" json:"dst_port,omitempty"`          // 0 when not TCP/UDP
+	SizeBucket  uint32                 `protobuf:"varint,5,opt,name=size_bucket,json=sizeBucket,proto3" json:"size_bucket,omitempty"` // IP total length: 0 <128, 1 <256, 2 <512, 3 <1024, 4 >=1024
+	TtlBucket   uint32                 `protobuf:"varint,6,opt,name=ttl_bucket,json=ttlBucket,proto3" json:"ttl_bucket,omitempty"`    // TTL / 32 (0-7)
+	// Source /24 or /48 network address. Empty for packets counted for all sources
+	// together: those of no known connection (see unestablished), and with
+	// -fingerprint-exact-totals those of new senders once a flood has filled the
+	// fingerprint map.
+	SrcNet          []byte `protobuf:"bytes,7,opt,name=src_net,json=srcNet,proto3" json:"src_net,omitempty"`
+	Dropped         bool   `protobuf:"varint,8,opt,name=dropped,proto3" json:"dropped,omitempty"`
+	Packets         uint64 `protobuf:"varint,9,opt,name=packets,proto3" json:"packets,omitempty"`
+	IntervalSeconds uint32 `protobuf:"varint,10,opt,name=interval_seconds,json=intervalSeconds,proto3" json:"interval_seconds,omitempty"`
+	Bytes           uint64 `protobuf:"varint,11,opt,name=bytes,proto3" json:"bytes,omitempty"`
 	// A *_UNESTABLISHED rule matched: the packets belong to no known connection.
 	// With dropped = false they were only counted.
 	// They are counted per destination: src_net is empty and dst_port 0.
@@ -3997,7 +4001,9 @@ func (x *ScrubFingerprint) GetUnestablished() bool {
 
 // ScrubDestination is what a scrub collector saw for one destination over one
 // interval, all buckets together. During a flood that fills the fingerprint map
-// the numbers are estimates.
+// the numbers are estimates, unless the collector runs with
+// -fingerprint-exact-totals; they then include packets that no ScrubFingerprint
+// reports.
 type ScrubDestination struct {
 	state          protoimpl.MessageState `protogen:"open.v1"`
 	DstIp          []byte                 `protobuf:"bytes,1,opt,name=dst_ip,json=dstIp,proto3" json:"dst_ip,omitempty"`

@@ -93,6 +93,11 @@ BLOCK_DURATION=300s
 # all. See docs/operations.md#sampling.
 # EXTRA_ARGS=-mode scrub -inside-if eth1 -scrub-handshake-min-syns 24 -fingerprint-drop-sample 16
 #
+# Scrub mode, exact totals: keep the packet, drop and SYN totals per destination
+# right in floods from random sources, for some more time per packet in such
+# floods. Upgrade the analyzer first. See docs/operations.md#fingerprints.
+# EXTRA_ARGS=-mode scrub -inside-if eth1 -fingerprint-exact-totals
+#
 # Scrub mode, route cache: reuse a destination's route for up to 67 ms instead
 # of looking it up for every packet. Not for nodes with source-based routing or
 # several stateful next hops. See docs/operations.md#route-cache.

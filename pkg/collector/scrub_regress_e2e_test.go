@@ -75,6 +75,11 @@ func (e regressEnv) load(t *testing.T, cookies bool) *pyebpf.Loader {
 			}
 		}
 	}
+	if os.Getenv("YEET_REGRESS_EXACT_TOTALS") != "" {
+		if f := reflect.ValueOf(&cfg).Elem().FieldByName("FingerprintExactTotals"); f.IsValid() {
+			f.SetBool(true)
+		}
+	}
 	if os.Getenv("YEET_REGRESS_ROUTE_CACHE") != "" {
 		f := reflect.ValueOf(&cfg).Elem().FieldByName("RouteCache")
 		if !f.IsValid() {
@@ -375,6 +380,7 @@ type speedCase struct {
 	name             string
 	cpus             int
 	srcMask, dstMask uint32
+	portMask         uint32
 	pkt              []byte
 	warm             int // packets before measuring, to fill LRU maps
 	control          bool
@@ -425,6 +431,10 @@ func speedCases() []speedCase {
 		{name: "clean-udp-blocklist", cpus: 1, srcMask: pool, dstMask: dsts, pkt: udp, seed: block("12.0.0.1")},
 		{name: "clean-tcp-ack", cpus: 1, srcMask: pool, dstMask: dsts, pkt: tcp(tcpACK)},
 		{name: "udp-flood", cpus: 4, srcMask: flood, pkt: udp, warm: 3500000},
+		// More pairs of source network and destination than the fingerprint map holds;
+		// random ports also fill the next one.
+		{name: "udp-flood-64-dsts", cpus: 4, srcMask: flood, dstMask: 0x3f, pkt: udp, warm: 3500000},
+		{name: "udp-flood-64-dsts-ports", cpus: 4, srcMask: flood, dstMask: 0x3f, portMask: 0xffff, pkt: udp, warm: 3500000},
 		{name: "syn-flood", cpus: 4, srcMask: flood, pkt: tcp(tcpSYN), warm: 800000},
 		{name: "32-rules-miss-port", cpus: 1, srcMask: pool, pkt: udp, seed: func(t *testing.T, m *pyebpf.Maps) { speedRules(t, m, missPort, 32) }},
 		{name: "32-rules-miss-source", cpus: 1, pkt: udp, seed: func(t *testing.T, m *pyebpf.Maps) { speedRules(t, m, missSource, 32) }},
@@ -468,7 +478,7 @@ func TestScrubRegressSpeed(t *testing.T) {
 			if c.control {
 				noCall = 1
 			}
-			for name, v := range map[string]uint32{"src_base": 11 << 24, "src_mask": c.srcMask, "dst_base": 0xc6120000, "dst_mask": c.dstMask, "no_call": noCall} {
+			for name, v := range map[string]uint32{"src_base": 11 << 24, "src_mask": c.srcMask, "dst_base": 0xc6120000, "dst_mask": c.dstMask, "port_mask": c.portMask, "no_call": noCall} {
 				if err := spec.Variables[name].Set(v); err != nil {
 					t.Fatal(err)
 				}

@@ -16,8 +16,8 @@ func TestFingerprintLayout(t *testing.T) {
 	if got := binary.Size(FingerprintKey{}); got != 32 {
 		t.Errorf("fp_key size = %d, want 32", got)
 	}
-	if got := binary.Size(fpOverflow{}); got != 16 {
-		t.Errorf("fp_overflow size = %d, want 16", got)
+	if got := binary.Size(fpOverflow{}); got != 24 {
+		t.Errorf("fp_overflow size = %d, want 24", got)
 	}
 	src, err := os.ReadFile("c/protector.bpf.c")
 	if err != nil {
@@ -25,6 +25,8 @@ func TestFingerprintLayout(t *testing.T) {
 	}
 	for _, want := range []string{
 		fmt.Sprintf("#define FP_MAP_SIZE %d\n", FingerprintMapSize),
+		fmt.Sprintf("#define FP_REST_SIZE %d\n", FingerprintRestSize),
+		fmt.Sprintf("#define FP_LEVELS %d\n", fingerprintLevels),
 		fmt.Sprintf("#define CONFIG_KEY_FINGERPRINT %d\n", configKeyFingerprint),
 	} {
 		if !strings.Contains(string(src), want) {
@@ -164,7 +166,7 @@ func TestDrainFingerprintsWithoutBatchOps(t *testing.T) {
 		m.order = append(m.order, k)
 	}
 
-	got, err := drainFingerprints(m, 2)
+	got, err := drainFingerprints(m, newDrainBuffer(2))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -184,7 +186,7 @@ func TestDrainFingerprintsIterErrorDeletesWhatWasRead(t *testing.T) {
 		m.order = append(m.order, k)
 	}
 
-	got, err := drainFingerprints(m, 1)
+	got, err := drainFingerprints(m, newDrainBuffer(1))
 	if err == nil {
 		t.Fatal("iteration error not returned")
 	}
@@ -193,7 +195,7 @@ func TestDrainFingerprintsIterErrorDeletesWhatWasRead(t *testing.T) {
 	}
 
 	m.failAt = 0
-	got, err = drainFingerprints(m, 1)
+	got, err = drainFingerprints(m, newDrainBuffer(1))
 	if err != nil || len(got) != 1 || len(m.entries) != 0 {
 		t.Fatalf("retry: %d fps, err %v, %d left; want the rest drained", len(got), err, len(m.entries))
 	}
