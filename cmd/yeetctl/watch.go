@@ -151,6 +151,31 @@ func formatDecision(now time.Time, d *apiv1.Decision) string {
 		kv("packets", f.GetPackets())
 		kv("bytes", f.GetBytes())
 		kv("interval", time.Duration(f.GetIntervalSeconds())*time.Second)
+	case *apiv1.Decision_RuleCounters:
+		c := k.RuleCounters
+		b.WriteString(" rule_counters")
+		kv("collector", c.GetCollectorId())
+		if c.GetNode() != "" {
+			kv("node", c.GetNode())
+		}
+		if c.GetRemoved() {
+			kv("removed", true)
+		}
+		if c.GetDryRun() {
+			kv("dry_run", true)
+		}
+		kv("rules", len(c.GetRules()))
+		var t counterTotals
+		for _, r := range c.GetRules() {
+			t.matched += r.GetMatchedPackets()
+			t.matchedBytes += r.GetMatchedBytes()
+			t.dropped += r.GetDroppedPackets()
+			t.droppedBytes += r.GetDroppedBytes()
+		}
+		kv("matched_packets", t.matched)
+		kv("matched_bytes", t.matchedBytes)
+		kv("dropped_packets", t.dropped)
+		kv("dropped_bytes", t.droppedBytes)
 	default:
 		b.WriteString(" unknown")
 	}

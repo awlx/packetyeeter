@@ -29,7 +29,7 @@ func main() {
 		readyzAnalyzer  = flag.Duration("readyz-analyzer-grace", collector.DefaultReadyzAnalyzerGrace, "Scrub mode: >0 makes /readyz require the analyzer stream, staying ready this long after it breaks; 0 = analyzer only reported as degraded")
 		hsTimeout       = flag.Duration("handshake-timeout", collector.DefaultHandshakeTimeout, "How long a SYN may go without the client's ACK before it is reported as an incomplete handshake")
 		slowPathPPS     = flag.Uint("scrub-slow-path-pps", collector.DefaultScrubSlowPathPPS, "Scrub mode: max packets/s handed to the kernel slow path across all CPUs, excess dropped (0 = unlimited)")
-		fpInterval      = flag.Duration("fingerprint-interval", collector.DefaultFingerprintInterval, "Scrub mode: how often per-destination traffic fingerprints are sent to the analyzer (0 = off)")
+		fpInterval      = flag.Duration("fingerprint-interval", collector.DefaultFingerprintInterval, "Scrub mode: how often per-destination traffic fingerprints and rule counters are sent to the analyzer (0 = no fingerprints, rule counters every 10s)")
 		fpTop           = flag.Int("fingerprint-top", collector.DefaultFingerprintTop, "Scrub mode: fingerprint buckets sent per destination and interval, busiest first")
 		synCookies      = flag.String("scrub-syn-cookies", "off", "Scrub mode: answer SYNs from unverified sources with a SYN cookie instead of forwarding them: off, auto (only destinations over -scrub-syn-cookie-syn-pps) or on. Linux 6.0+")
 		synCookieStyle  = flag.String("scrub-syn-cookie-style", "oos", "Scrub mode: oos (out-of-sequence SYN-ACK; the client's RST verifies it and its SYN retry passes) or reset (valid SYN-ACK; the client's ACK verifies it and the node resets that connection)")

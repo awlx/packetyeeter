@@ -1,11 +1,13 @@
 package collector
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"maps"
 	"net/netip"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -15,12 +17,15 @@ import (
 	"PacketYeeter/pkg/scrubrules"
 
 	"github.com/sirupsen/logrus"
+	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
 // ruleMaps is the kernel side of the rule engine, faked in tests.
 type ruleMaps interface {
 	PutRuleBody(slot uint16, rule *ebpf.ScrubRule) error
 	ResetRuleBucket(slot uint16) error
+	ResetRuleCounter(slot uint16, action uint8) error
+	ReadRuleCounter(slot uint16) (ebpf.RuleCounter, error)
 	SwapRules(v6 bool, entries map[netip.Prefix]ebpf.RuleEntry) error
 }
 
@@ -29,14 +34,29 @@ type ruleMaps interface {
 const slotGrace = time.Second
 
 type installedRule struct {
-	slot uint16
-	body ebpf.ScrubRule
+	slot  uint16
+	dst   netip.Prefix // not in body, which the trie entry of dst refers to
+	body  ebpf.ScrubRule
+	since time.Time // when the slot, and so its counter, was taken
 }
 
 type retiredSlot struct {
-	slot uint16
-	at   time.Time
+	slot  uint16
+	at    time.Time
+	id    string // the rule that had it; empty if it was never committed
+	since time.Time
 }
+
+// ruleCount is what one rule matched and dropped since it was installed.
+type ruleCount struct {
+	id    string
+	since time.Time
+	ebpf.RuleCounter
+}
+
+// maxRemovedCounts bounds the last counts kept for a report that cannot be
+// sent; the oldest go first.
+const maxRemovedCounts = 2 * ebpf.RulesMax
 
 // ruleEngine owns the scrub-mode runtime rules: it applies deltas
 // all-or-nothing, expires rules, and keeps the kernel tries in sync.
@@ -48,6 +68,8 @@ type ruleEngine struct {
 	installed map[string]installedRule
 	free      []uint16
 	retired   []retiredSlot
+	removed   []ruleCount // last counts of rules that are gone
+	countErr  error       // why some are missing there
 
 	// Read by metrics scrapes, which must not wait for a rebuild.
 	activeV4, activeV6 atomic.Int64
@@ -174,7 +196,8 @@ func (e *ruleEngine) install(next map[string]*scrubrules.Rule, now time.Time) er
 		return err
 	}
 
-	// Unchanged rules keep their slot, and with it their rate-limit window.
+	// Unchanged rules keep their slot, and with it their rate-limit window and
+	// their counter.
 	slots := make(map[string]uint16, len(next))
 	var fresh []uint16
 	rollback := func() { e.free = append(e.free, fresh...) }
@@ -182,7 +205,7 @@ func (e *ruleEngine) install(next map[string]*scrubrules.Rule, now time.Time) er
 		if r.IsTune() {
 			continue
 		}
-		if cur, ok := e.installed[id]; ok && cur.body == r.Body {
+		if cur, ok := e.installed[id]; ok && cur.dst == r.Dst && cur.body == r.Body {
 			slots[id] = cur.slot
 			continue
 		}
@@ -200,6 +223,10 @@ func (e *ruleEngine) install(next map[string]*scrubrules.Rule, now time.Time) er
 		if err := e.maps.ResetRuleBucket(slot); err != nil {
 			rollback()
 			return fmt.Errorf("reset rate limit of rule %q: %w", id, err)
+		}
+		if err := e.maps.ResetRuleCounter(slot, r.Body.Action); err != nil {
+			rollback()
+			return fmt.Errorf("reset counter of rule %q: %w", id, err)
 		}
 		slots[id] = slot
 	}
@@ -247,11 +274,15 @@ func (e *ruleEngine) commit(next map[string]*scrubrules.Rule, slots map[string]u
 		if r.IsTune() {
 			continue
 		}
-		installed[id] = installedRule{slot: slots[id], body: r.Body}
+		ir := installedRule{slot: slots[id], dst: r.Dst, body: r.Body, since: now}
+		if cur, ok := e.installed[id]; ok && cur.slot == ir.slot {
+			ir.since = cur.since
+		}
+		installed[id] = ir
 	}
 	for id, cur := range e.installed {
 		if n, ok := installed[id]; !ok || n.slot != cur.slot {
-			e.retired = append(e.retired, retiredSlot{slot: cur.slot, at: now})
+			e.retired = append(e.retired, retiredSlot{slot: cur.slot, at: now, id: id, since: cur.since})
 		}
 	}
 	e.installed = installed
@@ -264,13 +295,58 @@ func (e *ruleEngine) commit(next map[string]*scrubrules.Rule, slots map[string]u
 func (e *ruleEngine) releaseRetired(now time.Time) {
 	kept := e.retired[:0]
 	for _, r := range e.retired {
-		if now.Sub(r.at) >= slotGrace {
-			e.free = append(e.free, r.slot)
-		} else {
+		if now.Sub(r.at) < slotGrace {
 			kept = append(kept, r)
+			continue
 		}
+		// No packet uses the slot any more, so this is its last count.
+		if r.id != "" {
+			if n, err := e.maps.ReadRuleCounter(r.slot); err != nil {
+				e.countErr = fmt.Errorf("last count of rule %q: %w", r.id, err)
+			} else {
+				e.addRemoved(ruleCount{id: r.id, since: r.since, RuleCounter: n})
+			}
+		}
+		e.free = append(e.free, r.slot)
 	}
 	e.retired = kept
+}
+
+func (e *ruleEngine) addRemoved(counts ...ruleCount) {
+	e.removed = append(e.removed, counts...)
+	if over := len(e.removed) - maxRemovedCounts; over > 0 {
+		e.removed = slices.Delete(e.removed, 0, over)
+	}
+}
+
+// Counters returns the counts of the installed rules, sorted by id, and the last
+// counts of the rules removed since the previous call. With an error active is
+// nil, or a last count is missing in removed.
+func (e *ruleEngine) Counters() (active, removed []ruleCount, err error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	err, e.countErr = e.countErr, nil
+	active = make([]ruleCount, 0, len(e.installed))
+	for _, id := range slices.Sorted(maps.Keys(e.installed)) {
+		ir := e.installed[id]
+		n, readErr := e.maps.ReadRuleCounter(ir.slot)
+		if readErr != nil {
+			active, err = nil, errors.Join(err, fmt.Errorf("count of rule %q: %w", id, readErr))
+			break
+		}
+		active = append(active, ruleCount{id: id, since: ir.since, RuleCounter: n})
+	}
+	removed, e.removed = e.removed, nil
+	return active, removed, err
+}
+
+// keepRemoved takes back last counts that could not be sent.
+func (e *ruleEngine) keepRemoved(counts []ruleCount) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	newer := e.removed
+	e.removed = nil
+	e.addRemoved(append(counts, newer...)...)
 }
 
 func slotEntries(entries map[netip.Prefix][]*scrubrules.Rule, slots map[string]uint16) map[netip.Prefix]ebpf.RuleEntry {
@@ -299,6 +375,7 @@ func (c *Collector) applyRuleCommand(cmd *apiv1.Command) {
 	c.applySettings(cmd.GetSettings())
 	c.applyRules(cmd.GetRules(), cmd.GetSettings().GetRelaxOnly())
 	c.sendScrubStatus()
+	c.reportRuleCounters()
 }
 
 // applyRules installs the rules after the settings, which decide whether a TUNE
@@ -338,10 +415,14 @@ func (c *Collector) runRuleExpiry() {
 	defer c.wg.Done()
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
+	report := time.NewTicker(cmp.Or(c.Config.FingerprintInterval, DefaultFingerprintInterval))
+	defer report.Stop()
 	for {
 		select {
 		case <-c.ctx.Done():
 			return
+		case <-report.C:
+			c.reportRuleCounters()
 		case now := <-ticker.C:
 			expired, err := c.rules.Expire(now)
 			if err != nil {
@@ -351,5 +432,95 @@ func (c *Collector) runRuleExpiry() {
 				c.Logger.WithField("rules", expired).Info("Removed expired rules")
 			}
 		}
+	}
+}
+
+// ruleReportQueue is how many counter reports wait for the sender. They have a
+// queue of their own because detection signals push the oldest ones out of a full
+// signalQueue, and last counts are read only once.
+const ruleReportQueue = 8
+
+// maxRemovedSignalBytes keeps signals with removed rules, whose ids can be
+// long, far below the analyzer's 4 MiB receive limit. The installed rules fit in
+// one signal: their ids came in one message, under a limit of 3 MiB.
+const maxRemovedSignalBytes = 1 << 20
+
+// reportRuleCounters sends the analyzer the exact counts of every rule, and the
+// last ones of rules that are gone.
+func (c *Collector) reportRuleCounters() {
+	// The sender discards signals while disconnected.
+	if !c.connected.Load() {
+		return
+	}
+	// One report at a time, so that the counts arrive in the order they were read.
+	c.ruleReportMu.Lock()
+	defer c.ruleReportMu.Unlock()
+	active, removed, err := c.rules.Counters()
+	if err != nil {
+		c.Logger.WithError(err).Warn("Failed to read rule counters")
+	}
+	for len(removed) > 0 {
+		n, size := 1, len(removed[0].id)+128
+		for ; n < len(removed); n++ {
+			if size += len(removed[n].id) + 128; size > maxRemovedSignalBytes {
+				break
+			}
+		}
+		if !c.offerRuleReport(c.ruleCounterSignal(removed[:n], true)) {
+			c.rules.keepRemoved(removed)
+			break
+		}
+		removed = removed[n:]
+	}
+	if active == nil {
+		return // an empty list would say that there are no rules
+	}
+	// An empty list once, to say that the last rules are gone.
+	if (len(active) > 0 || c.ruleCountersSent) && c.offerRuleReport(c.ruleCounterSignal(active, false)) {
+		c.ruleCountersSent = len(active) > 0
+	}
+}
+
+func (c *Collector) offerRuleReport(sig *apiv1.Signal) bool {
+	select {
+	case c.ruleReports <- sig:
+		return true
+	default:
+		return false
+	}
+}
+
+func (c *Collector) ruleCounterSignal(counts []ruleCount, removed bool) *apiv1.Signal {
+	now := time.Now()
+	msg := &apiv1.ScrubRuleCounters{
+		CountedAt: timestamppb.New(now),
+		DryRun:    c.Config.DryRun,
+		Removed:   removed,
+		Rules:     make([]*apiv1.RuleCounters, 0, len(counts)),
+	}
+	for _, n := range counts {
+		// The analyzer puts the scope, which has no slash, in front of the id.
+		scope, id, ok := strings.Cut(n.id, "/")
+		if !ok {
+			scope, id = "", n.id
+		}
+		msg.Rules = append(msg.Rules, &apiv1.RuleCounters{
+			Scope:          scope,
+			RuleId:         id,
+			Since:          timestamppb.New(n.since),
+			MatchedPackets: n.Packets,
+			MatchedBytes:   n.Bytes,
+			DroppedPackets: n.DroppedPackets,
+			DroppedBytes:   n.DroppedBytes,
+		})
+	}
+	return &apiv1.Signal{
+		Id:        fmt.Sprintf("rule-counters-%d", now.UnixNano()),
+		Timestamp: msg.CountedAt,
+		Type:      apiv1.SignalType_SIGNAL_SCRUB_RULE_COUNTERS,
+		Source:    apiv1.SignalSource_SOURCE_EBPF,
+		// Ip stays empty: older analyzers drop such signals instead of
+		// scoring them.
+		RuleCounters: msg,
 	}
 }

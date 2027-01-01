@@ -79,7 +79,8 @@ type AnalyzerServiceClient interface {
 	// overrides so collectors return to their startup flags.
 	UpdateScrubSettings(ctx context.Context, in *UpdateScrubSettingsRequest, opts ...grpc.CallOption) (*UpdateScrubSettingsResponse, error)
 	// Stream of what the analyzer decides and sees, for a controller: every
-	// command sent to collectors, campaign observations and scrub fingerprints.
+	// command sent to collectors, campaign observations, scrub fingerprints and
+	// rule counters.
 	WatchDecisions(ctx context.Context, in *WatchRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[Decision], error)
 }
 
@@ -295,7 +296,8 @@ type AnalyzerServiceServer interface {
 	// overrides so collectors return to their startup flags.
 	UpdateScrubSettings(context.Context, *UpdateScrubSettingsRequest) (*UpdateScrubSettingsResponse, error)
 	// Stream of what the analyzer decides and sees, for a controller: every
-	// command sent to collectors, campaign observations and scrub fingerprints.
+	// command sent to collectors, campaign observations, scrub fingerprints and
+	// rule counters.
 	WatchDecisions(*WatchRequest, grpc.ServerStreamingServer[Decision]) error
 	mustEmbedUnimplementedAnalyzerServiceServer()
 }

@@ -209,6 +209,7 @@ one `bpf_ktime_get_ns` and one devmap redirect:
 | `udp_rates` | shared LRU, atomic add; skipped for sources that sent little in the last second |
 | fingerprint | per-CPU hash |
 | `scrub_stats` | per-CPU array |
+| `rule_counters` | per-CPU array, only when a rule matches |
 
 With `-scrub-route-cache`, a per-CPU array lookup replaces `bpf_fib_lookup` for
 most packets.

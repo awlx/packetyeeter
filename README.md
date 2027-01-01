@@ -207,7 +207,7 @@ sudo ./packetyeeter-collector -i eth0 -analyzer-addr 127.0.0.1:9090
 | `-readyz-drain` | `5s` | Scrub mode: how long `/readyz` reports not ready on shutdown before XDP detaches. The control plane keeps running meanwhile. |
 | `-handshake-timeout` | `3s` | How long a SYN may go without the client's ACK before it is reported to the analyzer as an incomplete handshake. Applies in both modes. |
 | `-scrub-slow-path-pps` | `100000` | Scrub mode: max packets/s handed to the kernel slow path across all CPUs; excess is dropped (counted in monitor mode). `0` = unlimited. |
-| `-fingerprint-interval` | `10s` | Scrub mode: how often per-destination traffic fingerprints are sent to the analyzer. `0` turns fingerprinting off, including its per-packet XDP work. |
+| `-fingerprint-interval` | `10s` | Scrub mode: how often per-destination traffic fingerprints and [rule counters](docs/operations.md#rule-counters) are sent to the analyzer. `0` turns fingerprinting off, including its per-packet XDP work; rule counters are then sent every 10 s. |
 | `-fingerprint-top` | `32` | Scrub mode: fingerprint buckets sent per destination and interval, busiest first (for at most 256 destinations). |
 | `-scrub-syn-cookies` | `off` | Scrub mode: answer SYNs from unverified sources with a SYN cookie instead of forwarding them; `auto` only for destinations over `-scrub-syn-cookie-syn-pps`, `on` for all. Linux 6.0+. Without it the analyzer blocks no address on scrub evidence. See [SYN cookies](docs/operations.md#syn-cookies). |
 | `-scrub-syn-cookie-style` | `oos` | Scrub mode: `oos` (out-of-sequence SYN-ACK; the client's RST verifies it and its SYN retransmission passes) or `reset` (valid SYN-ACK; the client's ACK verifies it, the node resets that first connection). |
@@ -304,7 +304,7 @@ sudo ./packetyeeter-collector -i eth0 -analyzer-addr 127.0.0.1:9090
 | `-sustained-release-factor-percent` | `100` | Percentage of the thresholds a held client must stay above (on requests, resources and sections) to remain held. |
 | `-sustained-reputation-factor` | `4` | Multiplier applied to the request and byte floors for verified good-reputation clients. Resource and section floors are unaffected. |
 | `-dry-run` | `false` | Log detections but do not send BLOCK commands (Monitor Mode). Also suppresses sustained-download blocks. |
-| `-enable-watch-api` | `false` | Serve the `WatchDecisions` stream (commands sent, campaign observations, scrub fingerprints) for a controller on the gRPC listener. The listener is unauthenticated unless mTLS (`-tls-client-ca`) is configured; restrict `WatchDecisions` with `-control-client-names`. See [decision stream](docs/operations.md#decision-stream-for-controllers) and [TLS and mTLS](docs/operations.md#tls-and-mtls). |
+| `-enable-watch-api` | `false` | Serve the `WatchDecisions` stream (commands sent, campaign observations, scrub fingerprints, rule counters) for a controller on the gRPC listener. The listener is unauthenticated unless mTLS (`-tls-client-ca`) is configured; restrict `WatchDecisions` with `-control-client-names`. See [decision stream](docs/operations.md#decision-stream-for-controllers) and [TLS and mTLS](docs/operations.md#tls-and-mtls). |
 | `-watch-max-subscribers` | `16` | Maximum concurrent `WatchDecisions` subscribers; more are refused with `RESOURCE_EXHAUSTED`. |
 | `-watch-buffer-size` | `10000` | Per-subscriber decision buffer. When full, the oldest decision is dropped and counted. |
 | `-v` | `false` | Verbose logging. |
@@ -390,7 +390,7 @@ Run `yeetexplorer` for an interactive terminal view.
 yeetctl health -analyzer-addr analyzer:9090           # Health and enforcement mode
 yeetctl rules push -analyzer-addr analyzer:9090 -dry-run rules.json
 yeetctl rules push -analyzer-addr analyzer:9090 rules.json
-yeetctl rules list -analyzer-addr analyzer:9090       # Also: rules upsert and rules remove
+yeetctl rules list -analyzer-addr analyzer:9090       # Also: -counters for per-rule counts; rules upsert and rules remove
 yeetctl settings get -analyzer-addr analyzer:9090     # Built-in filters and settings update
 sudo yeetctl rules diff rules.json                    # Compare with the analyzer -rule-state-dir
 yeetctl watch -analyzer-addr analyzer:9090 -json      # Stream decisions as NDJSON

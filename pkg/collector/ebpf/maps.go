@@ -35,7 +35,7 @@ type Maps struct {
 	LocalAddrsV6        *ebpf.Map
 	ScrubRules          *ebpf.Map // Rule bodies by slot
 	RuleBuckets         *ebpf.Map // Per-slot rate-limit windows
-	RuleMatchCounts     *ebpf.Map // Per-CPU rule matches by action
+	RuleCounterSlots    *ebpf.Map // Per-CPU packets and bytes by rule slot
 	RulesV4             *ebpf.Map // Map-in-map: two IPv4 rule tries, one live
 	RulesV6             *ebpf.Map
 	RuleHostsV4         *ebpf.Map // The same for rules on single addresses
@@ -67,4 +67,11 @@ type Maps struct {
 	rulesChallenge [2]atomic.Bool
 
 	ruleSummaries [RuleSlots]ruleSummary // of the bodies in ScrubRules
+
+	// Guards the two below, and rule_counters while a slot changes hands.
+	ruleCountMu sync.Mutex
+	// The action whose packets each slot counts, 0 if none yet, and the matches
+	// by action of the rules that had a slot before.
+	ruleCountActions [RuleSlots]uint8
+	ruleMatchesPast  [RuleActionCountUnestablished + 1]uint64
 }

@@ -222,7 +222,7 @@ TLS="-analyzer-addr analyzer.example:9090 -analyzer-tls-ca /etc/packetyeeter/tls
 yeetctl health $TLS            # add -json for the HealthResponse
 yeetctl rules push $TLS -dry-run rules.json
 yeetctl rules push $TLS rules.json
-yeetctl rules list $TLS                       # -scope and -json too
+yeetctl rules list $TLS                       # -scope, -counters and -json too
 yeetctl rules upsert $TLS one-rule.json       # leaves the scope's other rules
 yeetctl rules remove $TLS -scope controller-1 rule-a rule-b
 yeetctl settings get $TLS
@@ -257,7 +257,10 @@ yeetctl watch $TLS -json | jq .
   because the analyzer no longer sends them. It exits 0 when the scope matches,
   1 when it differs, 2 on errors; `-json` prints the difference as JSON.
 - `rules list` prints the unexpired rules the analyzer holds. `-scope X -json`
-  prints that scope as a `RuleSet` that `rules push` accepts.
+  prints that scope as a `RuleSet` that `rules push` accepts. `-counters` adds
+  what each rule matched and dropped, summed over the scrub collectors; with
+  `-json` it prints the whole `ListRulesResponse`, with the
+  [counters](#rule-counters) of each collector.
 - `rules upsert <file|->` reads the same file as `rules push`, but adds or
   replaces only the rules in it. `rules remove -scope X <id>...` removes
   single rules. Both change everything or nothing.
@@ -270,9 +273,11 @@ yeetctl watch $TLS -json | jq .
   `-dry-run` validates and prints the request without connecting. See
   [Built-in filter settings](#built-in-filter-settings).
 - `watch` streams `WatchDecisions` until Ctrl-C (exit 0), one line per
-  decision: receive time, kind (`command`, `campaign`, `fingerprint`) and
-  fields. `-json` prints each `Decision` as one line of protobuf JSON
-  (NDJSON); `bytes` fields such as `ip` are base64 there. `-subscriber` sets
+  decision: receive time, kind (`command`, `campaign`, `fingerprint`,
+  `rule_counters`) and fields; for `rule_counters` these are totals over all
+  rules, and `-json` has each rule. `-json` prints each `Decision` as one line of
+  protobuf JSON (NDJSON); `bytes` fields such as `ip` are base64 there.
+  `-subscriber` sets
   the name the analyzer logs (default `yeetctl@<hostname>`). Each `watch` uses
   one of the analyzer's `-watch-max-subscribers` slots, and there is no
   replay or reconnect: the command exits 1 when the stream ends with an error
@@ -966,6 +971,54 @@ counts and logs rule drops but forwards. A per-source `-policy` `monitor` entry
 does not exempt a source from rules. Traffic to the node's own, multicast and
 link-local addresses is never matched against rules.
 
+#### Rule counters
+
+Scrub collectors count exactly, without sampling, what each rule matches and
+drops, in packets and bytes (IP total length, as in `pkt_len`). They send the
+counters every `-fingerprint-interval` (every 10 s if that is 0) and after each
+rule set from the analyzer. `yeetctl rules list -counters` shows the last ones,
+`WatchDecisions` streams them.
+
+STE100: #175's `-scrub-connection-count-sample` can scale `COUNT_UNESTABLISHED`
+per-rule counters by the sampling factor, so those counts are estimates rather
+than exact packet totals.
+
+- *Matched* are the packets the rule decided about. A packet that an earlier rule
+  decided is not among them, nor may be one from a blocked source if more than 4
+  rules cover the destination, because the source is then checked first.
+  `COUNT_UNESTABLISHED` rules match without deciding, so a packet they count can
+  also be counted by a later rule.
+- *Dropped* are the packets this rule dropped. For `RATE_LIMIT` that is what
+  exceeded the limit. Packets that a later check drops, such as the per-source
+  limits, are not included. With the collector's `-dry-run` the count stays 0 and
+  the report has `dry_run` set.
+- `TUNE` rules match nothing and have no counters. While the analyzer is not
+  enforcing, collectors do not hold `DROP` and `RATE_LIMIT` rules, so these have
+  none either.
+
+A rule's counters go on when other rules change, or when only its `expires_at` or
+`priority` does. If its destination, other conditions, action or rate change, they
+start again at 0 with a new `since`, as they do when the collector restarts. A
+second or more after a rule is gone or was changed, its last counts are sent once
+with `removed` set. For a changed rule they arrive after the first report with the
+new `since`, so a controller must tell counts apart by collector, scope, rule id
+and `since`, and not take `removed` to mean that no rule has that id any more.
+Last counts are lost if the connection to the analyzer breaks at that moment, if
+the collector stays disconnected while more than 8192 rules go, or if a
+controller is too slow for its buffer.
+
+Each collector counts for itself. `node` is its host name; `collector_id` changes
+when it reconnects.
+
+`ListRules` with `include_counters` returns about 100 bytes per rule and collector
+on top of the rules. gRPC clients refuse more than 4 MiB unless told otherwise, so
+with thousands of rules raise that limit (`grpc.MaxCallRecvMsgSize` in Go) or ask
+for one `scope`. A collector is missing there while the last counters of all
+collectors together would take more than 64 MiB.
+
+The counters take 512 KiB of kernel memory per possible CPU, allocated at start in
+scrub mode.
+
 #### Rules and the allowlist
 
 `DROP` and `DROP_UNESTABLISHED` rules also apply to allowlisted sources: a scrub
@@ -1220,7 +1273,8 @@ and only for destinations with such a rule; dropping a flood packet costs less
 than forwarding it. Measured on kernel 6.12 with veth pairs, not yet on a
 hardware NIC. Its e2e tests also pass on 5.15 and, without SYN cookies, on 6.1.
 
-Rollout: push `COUNT_UNESTABLISHED`, compare
+Rollout: push `COUNT_UNESTABLISHED`, compare its
+[counter](#rule-counters),
 `packetyeeter_scrub_connection_packets_total{event="unestablished"}` or the
 fingerprints with `unestablished` set with the size of the attack, then
 replace the rule with `DROP_UNESTABLISHED`. These fingerprints are counted per
@@ -1377,13 +1431,21 @@ Each `Decision` is one of:
   [all sources together](#fingerprints), buckets, protocol or port out of
   range, `interval_seconds` outside 1-3600) are dropped and counted in
   `packetyeeter_watch_invalid_fingerprints_total`.
+- `rule_counters`: what each rule of a scrub collector matched and dropped since
+  `since`, see [Rule counters](#rule-counters). With `removed` false it lists all
+  rules the collector holds, and an unsent older report of the same collector is
+  removed, so a slow controller gets only the latest. With `removed` true it
+  has the last counts of rules that are gone or were changed. Reports with invalid
+  timestamps, more dropped than matched or a rule listed twice are dropped. `collector_id` and `node` are set
+  by the analyzer. Reports from collectors that are not sent rules
+  (`-scrub-client-names`) are ignored.
 
 Buffering and ordering: each subscriber has its own buffer of
 `-watch-buffer-size` (10000) decisions. Publishing never waits for a
 subscriber, so a slow controller cannot slow signal processing or command
 delivery. When a subscriber's buffer is full, its oldest decision is dropped
 and counted in `packetyeeter_watch_dropped_total`; other subscribers are
-unaffected. Each subscriber receives decisions in publish order, and all
+unaffected. New `rule_counters` are dropped too while 64 MiB of them wait. Each subscriber receives decisions in publish order, and all
 subscribers see the same order. There is no replay: a controller sees only
 what is published while it is connected, and on reconnect should rebuild its
 view from new decisions.

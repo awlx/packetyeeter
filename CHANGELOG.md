@@ -20,6 +20,25 @@
   `WatchDecisions`.
 - See [docs/operations.md](docs/operations.md#fingerprints).
 
+## 2026-12-31 - Exact counters for each scrub rule
+
+- Scrub collectors count packets and bytes per runtime rule, matched and dropped,
+  without sampling. For `RATE_LIMIT` rules the dropped count is what the limit
+  took away, not what it looked at. With the collector's `-dry-run` it stays 0.
+- `WatchDecisions` has a new decision, `rule_counters`, every
+  `-fingerprint-interval` and after each rule change, with a last count for rules
+  that are gone.
+- `ListRules` returns the last counters per collector if asked with
+  `include_counters`; `yeetctl rules list -counters` shows them.
+- `packetyeeter_scrub_rule_matches_total` counts the same as before, but is now
+  added up from the counters of the rules. There is no metric per rule, because
+  rule ids come and go.
+- XDP keeps one counter per matching packet, as before, now per rule instead of
+  per action. A flood dropped by a rule took between 2 ns less and 10 ns more per
+  packet in tests, which is within their noise. The counters take 512 KiB of kernel memory per possible CPU.
+- Older analyzers ignore the new signal, and older collectors send none. See
+  [docs/operations.md](docs/operations.md#rule-counters).
+
 ## 2026-12-30 - Image builds check the eBPF stack size
 
 - New `make bpf-stack-test` checks that the XDP programs fit the 512 bytes of
