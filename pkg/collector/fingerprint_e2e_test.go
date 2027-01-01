@@ -492,8 +492,10 @@ func TestScrubFingerprintExactTotalsWithCountSample(t *testing.T) {
 			}
 			var sizes [2]uint64
 			for i := range packets {
-				// Two sizes, so that one of them only finds room in the totals.
-				seg := tcpSeg{src: fam.src, dst: fam.dst, sport: uint16(rand.Uint32()), dport: 443, flags: tcpACK, seq: rand.Uint32(), ack: rand.Uint32(), payload: make([]byte, i%2*600)}
+				// Two sizes, so that one of them only finds room in the totals. Each
+				// port once: of two packets with random numbers, the second can look
+				// like the next one of a connection (1 in 15000), which is then known.
+				seg := tcpSeg{src: fam.src, dst: fam.dst, sport: uint16(i), dport: 443, flags: tcpACK, seq: rand.Uint32(), ack: rand.Uint32(), payload: make([]byte, i%2*600)}
 				frame := seg.frame()
 				sizes[i%2] = uint64(len(frame) - 14)
 				if v, _ := run(t, prog, frame); v == xdpDrop {
