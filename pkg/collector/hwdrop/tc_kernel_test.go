@@ -240,6 +240,74 @@ func TestKernelFiltersMatchExactly(t *testing.T) {
 	}
 }
 
+func TestKernelRemoveQdisc(t *testing.T) {
+	w := newWire(t)
+	link, err := netlink.LinkByIndex(w.card.ifindex)
+	if err != nil {
+		t.Fatal(err)
+	}
+	name := link.Attrs().Name
+	has := func() bool {
+		qdiscs, err := netlink.QdiscList(link)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, q := range qdiscs {
+			if q.Type() == "clsact" {
+				return true
+			}
+		}
+		return false
+	}
+	remove := func(want bool, what string) {
+		t.Helper()
+		if err := RemoveQdisc(name); err != nil {
+			t.Errorf("%s: %v", what, err)
+		}
+		if has() != want {
+			t.Fatalf("%s: qdisc there: %v", what, !want)
+		}
+	}
+	// Ours still has a filter, then one of someone else in the other direction.
+	if err := w.card.Install(1, Match{Dst: netip.MustParsePrefix("192.0.2.1/32"), AnyProto: true}); err != nil {
+		t.Fatal(err)
+	}
+	remove(true, "with our filter")
+	if err := w.card.Remove(1); err != nil {
+		t.Fatal(err)
+	}
+	egress := &netlink.MatchAll{FilterAttrs: netlink.FilterAttrs{LinkIndex: w.card.ifindex, Parent: netlink.HANDLE_MIN_EGRESS, Priority: 7, Protocol: unix.ETH_P_ALL}}
+	if err := netlink.FilterAdd(egress); err != nil {
+		t.Logf("no matchall here, flower instead: %v", err)
+		flower := &netlink.Flower{FilterAttrs: egress.FilterAttrs, EthType: unix.ETH_P_IP}
+		if err := netlink.FilterAdd(flower); err != nil {
+			t.Fatal(err)
+		}
+		remove(true, "with an egress filter of someone else")
+		if err := netlink.FilterDel(flower); err != nil {
+			t.Fatal(err)
+		}
+	} else {
+		remove(true, "with an egress filter of someone else")
+		if err := netlink.FilterDel(egress); err != nil {
+			t.Fatal(err)
+		}
+	}
+	remove(false, "empty")
+	remove(false, "twice")
+	// One that was there before us stays.
+	if err := netlink.QdiscAdd(&netlink.GenericQdisc{QdiscAttrs: netlink.QdiscAttrs{
+		LinkIndex: w.card.ifindex, Handle: netlink.MakeHandle(0xffff, 0), Parent: netlink.HANDLE_CLSACT}, QdiscType: "clsact"}); err != nil {
+		t.Fatal(err)
+	}
+	again, err := openTC(name, !w.hw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	again.Close()
+	remove(true, "added by someone else")
+}
+
 func TestKernelOwnership(t *testing.T) {
 	w := newWire(t)
 	m := Match{Dst: netip.MustParsePrefix("192.0.2.1/32"), AnyProto: true}

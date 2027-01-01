@@ -199,6 +199,9 @@ func (c *Collector) stopHardwareDrops() {
 	if err := c.hw.Close(); err != nil {
 		c.Logger.WithError(err).Errorf("The network card may still drop packets; see: tc filter show dev %s ingress", c.Config.Interface)
 	}
+	if err := hwdrop.RemoveQdisc(c.Config.Interface); err != nil {
+		c.Logger.WithError(err).Warnf("Failed to remove the empty clsact qdisc from %s; it does no harm", c.Config.Interface)
+	}
 }
 
 // addHardwareDrops adds what the card dropped to the totals of each destination,

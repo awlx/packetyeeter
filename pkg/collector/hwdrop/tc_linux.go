@@ -20,6 +20,7 @@ import (
 
 const (
 	ingressParent = 0xffff<<16 | 0xfff2 // clsact ingress
+	egressParent  = 0xffff<<16 | 0xfff3
 
 	flagInHW         = 1 << 2 // TCA_CLS_FLAGS_IN_HW
 	keyFlagFragment  = 1 << 0 // TCA_FLOWER_KEY_FLAGS_IS_FRAGMENT
@@ -173,9 +174,56 @@ func (c *tcCard) addQdisc() error {
 		},
 		QdiscType: "clsact",
 	})
-	if err != nil && !errors.Is(err, unix.EEXIST) {
+	if errors.Is(err, unix.EEXIST) {
+		return nil
+	}
+	if err != nil {
 		return fmt.Errorf("add clsact qdisc: %w", err)
 	}
+	addedQdisc.Store(c.ifindex, true)
+	return nil
+}
+
+// addedQdisc has the interfaces on which this process added the clsact qdisc.
+var addedQdisc sync.Map
+
+// RemoveQdisc removes the clsact qdisc from iface if this process added it and
+// nobody has filters there. It is for the end only, and not for each time that the
+// card is given up: the kernel stops sending on all queues of the port for a
+// moment when a qdisc comes or goes.
+func RemoveQdisc(iface string) error {
+	link, err := netlink.LinkByName(iface)
+	if err != nil {
+		return err
+	}
+	index := link.Attrs().Index
+	if _, ok := addedQdisc.Load(index); !ok {
+		return nil
+	}
+	qdiscs, err := netlink.QdiscList(link)
+	if err != nil {
+		return fmt.Errorf("list qdiscs: %w", err)
+	}
+	for _, q := range qdiscs {
+		if q.Type() != "clsact" || q.Attrs().IngressBlock != nil {
+			continue
+		}
+		for _, parent := range []uint32{ingressParent, egressParent} {
+			req := nl.NewNetlinkRequest(unix.RTM_GETTFILTER, unix.NLM_F_DUMP)
+			req.AddData(&nl.TcMsg{Family: nl.FAMILY_ALL, Ifindex: int32(index), Parent: parent})
+			filters, err := req.Execute(unix.NETLINK_ROUTE, unix.RTM_NEWTFILTER)
+			if err != nil {
+				return fmt.Errorf("list tc filters: %w", err)
+			}
+			if len(filters) > 0 {
+				return nil
+			}
+		}
+		if err := netlink.QdiscDel(q); err != nil {
+			return fmt.Errorf("remove clsact qdisc: %w", err)
+		}
+	}
+	addedQdisc.Delete(index)
 	return nil
 }
 

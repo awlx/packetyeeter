@@ -1609,7 +1609,11 @@ feature. To check: `grep MLX5_CLS_ACT /boot/config-$(uname -r)`.
 The collector does not turn the offload on by itself. Without it,
 `packetyeeter_scrub_hw_up` is 0 and the log says why. The collector uses ingress
 priority 1 of tc on the outside port and does nothing if someone else has filters
-there. `-dry-run` installs none.
+there. `-dry-run` installs none. When it stops, it also removes the `clsact` qdisc if
+the same run added it and nobody has filters there. The port stops sending for a moment
+then, as it does when the qdisc is added. After a crash the empty qdisc stays, which
+does no harm: `tc qdisc del dev <outside> clsact` removes it with all filters in it, so
+look for those first (`tc filter show dev <outside> ingress`, and `egress`).
 
 Every rule that fits moves into the card, up to 64 filters a second and 1024 in all;
 most rules need one. The senders of its packets are then unknown, also in small
