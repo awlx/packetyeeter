@@ -456,7 +456,9 @@ time:
 - With `-scrub-hw-predrop`, see
   [drops in the network card](operations.md#drops-in-the-network-card):
   - `packetyeeter_scrub_hw_up` (gauge): 1 while the network card can be used, 0
-    while XDP has to drop everything (the log says why).
+    while XDP has to drop everything (the log says why). A card that refuses every
+    new rule can still be 1, so also watch `reason="refused"` below and
+    `packetyeeter_scrub_hw_errors_total{op="install"}`.
   - `packetyeeter_scrub_hw_packets_total{family}` and
     `packetyeeter_scrub_hw_bytes_total{family}` (counters): dropped in the card.
     They are already part of `packetyeeter_scrub_packets_total{verdict="drop"}`,

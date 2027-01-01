@@ -565,6 +565,19 @@ filters are all of protocol `all`, with the EtherType as a match. Each filter
 carries a cookie, and the collector only ever removes filters with it. If priority 1
 is used by someone else, the feature stays off.
 
+`mlx5` creates its table for tc filters with the first filter and deletes it with the
+last one. Both times the card switches to another root table, through which all received
+packets go. To keep that out of a flood, one filter stays in from start to stop, except
+after the card was given up: for 30 seconds, or until no stuck filter is left (see below).
+It matches no packet that should ever arrive (destination `0.0.0.0` and protocol 253, for
+experiments), and it lets through what it matches. It has the same fields as a rule for
+an address and a protocol, because `mlx5` searches filters with the same fields together,
+but only for the first four combinations. Counted with the 7.0 driver, a rule that comes
+or goes then costs three firmware commands, instead of seven each for the first and the
+last. An idle card is only looked at in the driver's
+memory. The price is that packets pass the table also while no rule is in the card, and
+that the driver asks for its counters every second.
+
 ### Counting
 
 The card's counts are read once a second and added to the counts that XDP keeps,
@@ -587,10 +600,11 @@ also reported on its own; see
 
 | What happens | Result |
 | --- | --- |
-| Card, driver or `hw-tc-offload` missing, or the card does not count | noticed at start and every 30 seconds while the card is idle, with a filter that matches nothing; XDP drops, tried again every 30 seconds |
-| The card refuses a rule, or has no room | XDP drops; tried again after 30 seconds |
-| Device reset, filters gone or no longer counted | noticed at the next read; the rule can move in again after 30 seconds |
-| Counters unreadable three times in a row | all rules leave the card for 30 seconds |
+| Card, driver or `hw-tc-offload` missing, or the card does not count | noticed at start; XDP drops, tried again every 30 seconds |
+| The idle card loses its filters, for example in a reset | noticed within about 30 seconds or before the next rule goes in, by the filter that stays in; the card is then opened again at once |
+| The card refuses a rule, or has no room | XDP drops; tried again after 30 seconds. `packetyeeter_scrub_hw_up` stays 1, see `packetyeeter_scrub_hw_skipped_rules` |
+| Device reset, filters gone or no longer counted | noticed at the next read; the card is opened again after 30 seconds, and the rules move back in. If the interface itself was replaced, as by `devlink dev reload`, XDP is gone from it too, and the collector has to be restarted |
+| Counters or filters unreadable three times in a row | all rules leave the card for 30 seconds |
 | Filter cannot be removed | it goes on dropping; logged, `packetyeeter_scrub_hw_stuck_filters` is above 0, tried again every second, and if the card was given up, after 1, 2, 4 seconds and so on up to 30. Changes that it would overrule are refused at first, and no further rule goes into the card |
 | Card or driver hangs | a rule change that takes a filter out waits for it, and so does a stop; other changes, and the end of rules that expire, only wait while the collector reads or moves filters or opens the card again |
 | Collector stops | filters are removed first |
@@ -616,8 +630,10 @@ also reported on its own; see
   dropped what both matched.
 - Frames with a VLAN tag on that card (firmware 16.35.1012), 1,000 of each kind to an
   address with a `DROP` rule, sent once: the card dropped all without a tag, and none with an
-  802.1Q or 802.1ad tag. XDP dropped those, all 1,000 of each. The build also had another
-  change that is not in this version.
+  802.1Q or 802.1ad tag. XDP dropped those, all 1,000 of each.
+- The filter that stays in, on that card: 20 cycles in which rules went in and out and then
+  stayed out, in a flood of 10.9 Mpps. Without it, the card's root table changed 240
+  times. With it, only once at the start and once at the stop.
 - **Not on a real card:** longer runs, many filters, IPv6 floods at line rate, TCP or
   fragmented floods, how long filters take to go in, a rule that leaves the card during
   a flood, and a killed collector.

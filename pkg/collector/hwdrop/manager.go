@@ -45,8 +45,8 @@ const (
 	CountDelay = 2500 * time.Millisecond
 	// maxDriverPeriod is more than the time between two queries of the driver.
 	maxDriverPeriod = 1500 * time.Millisecond
-	// checkHandle is not used for rules.
-	checkHandle = 1 << 31
+	// anchorHandle is not used for rules, see tcCard.prepare.
+	anchorHandle = 1 << 31
 
 	// tcPref is the only priority that older mlx5 cards take, which cannot
 	// chain flow tables. A priority holds filters of one protocol, so both
@@ -56,6 +56,13 @@ const (
 
 // ErrForeignFilter means that someone else uses the priority we need.
 var ErrForeignFilter = fmt.Errorf("ingress priority %d is used by other tc filters", tcPref)
+
+// errLost means that the card no longer has what Open put into it.
+var errLost = errors.New("the card has lost its filters or does not count what they match")
+
+// errPutBack means that what Open put into the card is gone and could not be
+// put back. The counts are good.
+var errPutBack = errors.New("cannot put back the filter that stays in the card")
 
 // Counts are packets and their bytes. Cards count whole frames.
 type Counts struct {
@@ -79,14 +86,17 @@ type Card interface {
 	Remove(handle uint32) error
 	// Read returns the totals of the filters that the card drops with. One that
 	// is missing is gone or not counted, for example after a reset of the device.
+	// With errPutBack the totals are valid.
 	Read() (map[uint32]Sample, error)
-	// Check reports whether the card takes filters and counts what they drop.
+	// Check returns errLost if the card no longer has what Open put into it. It
+	// runs for as long as the card is idle, so it must not change anything there.
 	Check() error
+	// Close also takes out what Open put in.
 	Close() error
 }
 
-// LeftoverError is returned by Config.Open and Card.Check if filters of an
-// earlier run, or the one of Check, could not be removed. They still drop.
+// LeftoverError is returned by Config.Open if filters of an earlier run could
+// not be removed. They still drop.
 type LeftoverError struct {
 	Filters int
 	Err     error
@@ -271,7 +281,9 @@ func (m *Manager) closeCard() {
 	clear(m.stuck)
 	clear(m.matches)
 	if err := m.card.Close(); err != nil {
-		m.cfg.Logger.WithError(err).Warn("Failed to close the network card")
+		m.cfg.Logger.WithError(err).Warn("Failed to close the network card. A filter that drops nothing may be left in it until the next start")
+	} else if m.leftover == 0 {
+		m.cfg.Logger.Info("Closed the network card, no filter of ours is left in it")
 	}
 	m.card, m.openWait = nil, 0
 	m.nextOpen = m.now.Add(retryAfter)
@@ -408,6 +420,9 @@ func (m *Manager) Tick(now time.Time, r Reading, active []*scrubrules.Rule, loca
 
 	if r.checked && m.card != nil {
 		m.takeCheck(r.err)
+		if errors.Is(r.err, errLost) {
+			m.nextOpen = m.now // someone may just have deleted our filter
+		}
 	}
 	m.open()
 	// Outdated if a rule change has read the counters since.
@@ -449,16 +464,20 @@ func (m *Manager) Tick(now time.Time, r Reading, active []*scrubrules.Rule, loca
 	m.publish(skipped)
 }
 
-// takeCheck closes the card if Check failed.
+// takeCheck closes the card if Check found it empty. That it could not look may
+// pass, as in apply.
 func (m *Manager) takeCheck(err error) {
 	m.checked = m.now
-	if err != nil {
-		m.fail("open", err, "The network card takes no filters; XDP drops for all rules")
+	switch {
+	case err == nil:
+		m.badReads = 0
+	case errors.Is(err, errLost):
+		m.fail("open", err, "The network card does not work as before; XDP drops for all rules")
 		m.closeCard()
-		var left *LeftoverError
-		if errors.As(err, &left) {
-			m.leftover += left.Filters
-			m.nextOpen = m.now
+	default:
+		m.fail("read", err, "Cannot look at the filters in the network card")
+		if m.badReads++; m.badReads >= maxBadReads {
+			m.closeCard()
 		}
 	}
 }
@@ -467,6 +486,10 @@ func (m *Manager) takeCheck(err error) {
 // are not all in the card are released.
 func (m *Manager) apply(now map[uint32]Sample, err error) {
 	m.changes++
+	if errors.Is(err, errPutBack) {
+		m.fail("install", err, "The network card switches its root table when rules come and go. Trying again every second")
+		err = nil
+	}
 	if err != nil {
 		m.fail("read", err, "Cannot read the network card's drop counters")
 		// Drops that nobody can see look like the end of an attack. A single
@@ -544,6 +567,9 @@ func (m *Manager) apply(now map[uint32]Sample, err error) {
 		m.fail("read", fmt.Errorf("%d rules, one is %q", len(lost), lost[0]), "The network card lost filters or does not count them; XDP drops for these rules")
 	}
 	m.remove(lost, "the card lost their filters")
+	if len(lost) > 0 {
+		m.takeCheck(m.card.Check()) // if all is gone, start over
+	}
 }
 
 // since returns what came on top of the last total, and when.
@@ -663,12 +689,20 @@ func (m *Manager) moveIn(active []*scrubrules.Rule, rates map[string]float64) ma
 			continue
 		}
 		tried += len(matches)
+		// Before the first rule: without the filter of Open, mlx5 switches its root
+		// table for it, and again for each replacement.
+		if len(m.entries) == 0 && errors.Is(m.card.Check(), errLost) {
+			m.takeCheck(errLost)
+			m.nextOpen = m.now
+			if m.open(); m.card == nil {
+				return skipped
+			}
+		}
 		if err := m.install(r, matches); err != nil {
 			m.fail("install", fmt.Errorf("rule %q: %w", r.ID, err), "The network card did not take a rule; XDP keeps dropping for it")
 			m.retry[r.ID] = m.now.Add(retryAfter)
 			skipped[SkipRefused]++
-			// With rules in the card, their counters tell whether it works. It
-			// may just be full, and then Check would fail as well.
+			// With rules in the card, their counters tell whether it works.
 			if len(m.entries) == 0 {
 				m.takeCheck(m.card.Check())
 			}
@@ -699,9 +733,9 @@ func (m *Manager) install(r *scrubrules.Rule, matches []Match) error {
 	return nil
 }
 
-// nextHandle returns a handle from 1 to checkHandle-1 that was not used lately.
+// nextHandle returns a handle from 1 to anchorHandle-1 that was not used lately.
 func (m *Manager) nextHandle() uint32 {
-	if m.handle++; m.handle >= checkHandle {
+	if m.handle++; m.handle >= anchorHandle {
 		m.handle = 1
 	}
 	return m.handle

@@ -100,58 +100,67 @@ func (c *tcCard) prepare() error {
 	if foreign {
 		return &CleanError{ErrForeignFilter}
 	}
+	// mlx5 creates its table for filters with the first one and deletes it with the
+	// last. Each time, the card switches all packets it receives to another root
+	// table. So that this does not happen whenever rules come and go in a flood,
+	// one filter stays in for as long as the card is open.
+	if err := c.install(anchorHandle, anchor); err != nil {
+		err = fmt.Errorf("the card takes no filters (needs ethtool -K <interface> hw-tc-offload on, and a kernel with CONFIG_MLX5_CLS_ACT): %w", err)
+		return &CleanError{errors.Join(err, c.remove(anchorHandle))} // only the answer may be lost
+	}
 	if err := c.Check(); err != nil {
-		var left *LeftoverError
-		if errors.As(err, &left) {
-			return err
-		}
-		return &CleanError{err}
+		return &CleanError{errors.Join(err, c.remove(anchorHandle))}
 	}
 	return nil
 }
 
-// removeAll returns how many of the filters it removed, and a LeftoverError if
-// not all.
+// anchor is for an address that no packet can be sent to and a protocol for
+// experiments. What matches all the same goes on to XDP like other packets, see add.
+// mlx5 searches filters with the same fields together, but does so only for the
+// first 4 combinations, so this one is as in rules for an address and a protocol.
+var anchor = Match{Dst: netip.MustParsePrefix("0.0.0.0/32"), Proto: 253}
+
+// removeAll returns how many filters it removed that drop packets, and a
+// LeftoverError if any of those are left.
 func (c *tcCard) removeAll(found map[uint32]tcFilter) (int, error) {
 	var last error
-	left := 0
+	removed, left := 0, 0
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	for handle := range found {
 		c.ours[handle] = true
+		if handle == anchorHandle {
+			continue
+		}
 		if err := c.remove(handle); err != nil {
 			last = err
 			left++
+		} else {
+			removed++
 		}
 	}
 	if left > 0 {
-		return len(found) - left, &LeftoverError{Filters: left, Err: last}
+		return removed, &LeftoverError{Filters: left, Err: last}
 	}
-	return len(found), nil
+	if _, ok := found[anchorHandle]; ok {
+		if err := c.remove(anchorHandle); err != nil {
+			return removed, &CleanError{fmt.Errorf("remove a filter that drops nothing: %w", err)}
+		}
+	}
+	return removed, nil
 }
 
-// Check puts a filter into the card that no packet should ever match, for the
-// discard prefix of RFC 6666 and a protocol for experiments.
+// Check looks for the anchor. The driver answers from memory, so the card is not
+// involved. After a reset of the card the driver no longer knows the filter.
 func (c *tcCard) Check() error {
-	c.mu.Lock() // to the end, so that Close cannot leave the filter behind
+	c.mu.Lock()
 	defer c.mu.Unlock()
-	m := Match{Dst: netip.MustParsePrefix("100::/128"), Proto: 253}
-	if err := c.install(checkHandle, m); err != nil {
-		// The kernel may have it, and only the answer got lost.
-		if rerr := c.remove(checkHandle); rerr != nil {
-			return &LeftoverError{Filters: 1, Err: errors.Join(err, rerr)}
-		}
-		return fmt.Errorf("the card takes no filters (needs ethtool -K <interface> hw-tc-offload on, and a kernel with CONFIG_MLX5_CLS_ACT): %w", err)
-	}
 	counted, err := c.read()
-	if rerr := c.remove(checkHandle); rerr != nil {
-		return &LeftoverError{Filters: 1, Err: errors.Join(err, rerr)}
-	}
 	if err != nil {
 		return fmt.Errorf("list tc filters: %w", err)
 	}
-	if _, ok := counted[checkHandle]; !ok {
-		return errors.New("the card does not count what its filters drop")
+	if _, ok := counted[anchorHandle]; !ok {
+		return errLost
 	}
 	return nil
 }
@@ -179,7 +188,11 @@ func RemoveStale(iface string) (int, error) {
 func (c *tcCard) Close() error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	err := c.remove(anchorHandle)
 	c.sock.Socket.Close()
+	if err != nil {
+		return fmt.Errorf("remove the filter that drops nothing: %w", err)
+	}
 	return nil
 }
 
@@ -299,7 +312,11 @@ func (c *tcCard) add(handle uint32, m Match) error {
 	act := o.AddRtAttr(nl.TCA_FLOWER_ACT, nil).AddRtAttr(1, nil)
 	act.AddRtAttr(nl.TCA_ACT_KIND, nl.ZeroTerminated("gact"))
 	gact := make([]byte, 20) // struct tc_gact: index, capab, action, refcnt, bindcnt
-	binary.NativeEndian.PutUint32(gact[8:], uint32(netlink.TC_ACT_SHOT))
+	action := netlink.TC_ACT_SHOT
+	if handle == anchorHandle {
+		action = netlink.TC_ACT_OK
+	}
+	binary.NativeEndian.PutUint32(gact[8:], uint32(action))
 	act.AddRtAttr(nl.TCA_ACT_OPTIONS, nil).AddRtAttr(nl.TCA_GACT_PARMS, gact)
 	act.AddRtAttr(nl.TCA_ACT_COOKIE, tcCookie)
 	req.AddData(o)
@@ -394,12 +411,28 @@ type tcFilter struct {
 	age     time.Duration // since the driver saw the counts change
 	inHW    bool
 	counted bool // the driver answered with counts
+	drops   bool
 }
 
 func (c *tcCard) Read() (map[uint32]Sample, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return c.read()
+	out, err := c.read()
+	if _, ok := out[anchorHandle]; !ok && len(out) > 0 {
+		// Someone deleted it. While others are in, putting it back does not
+		// switch the root table. If it fails, the next read tries again.
+		rerr := c.remove(anchorHandle)
+		if rerr == nil {
+			rerr = c.add(anchorHandle, anchor)
+		}
+		if rerr != nil {
+			err = fmt.Errorf("%w: %w", errPutBack, rerr)
+		} else {
+			c.ours[anchorHandle] = true
+		}
+	}
+	delete(out, anchorHandle)
+	return out, err
 }
 
 func (c *tcCard) read() (map[uint32]Sample, error) {
@@ -514,6 +547,9 @@ func parseFilter(b []byte) (f tcFilter, handle uint32, ours bool, err error) {
 	gact, err := act.nested(nl.TCA_ACT_OPTIONS)
 	if err != nil {
 		return f, 0, false, err
+	}
+	if v := gact[nl.TCA_GACT_PARMS]; len(v) >= 12 { // struct tc_gact, as in add
+		f.drops = int32(binary.NativeEndian.Uint32(v[8:])) == int32(netlink.TC_ACT_SHOT)
 	}
 	// struct tcf_t: install, lastuse and others, as the age in 1/100 s. mlx5 sets
 	// lastuse when its own query of the card brings new counts.

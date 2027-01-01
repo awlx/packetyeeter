@@ -364,6 +364,19 @@ func TestHardwareFromStartToStop(t *testing.T) {
 	}
 }
 
+func TestHardwareAfterAFailedStart(t *testing.T) {
+	b := newHWBench(t)
+	mustApply(t, b.rules, upsert(testRule("a", "192.0.2.1/32", 5)), ruleT0)
+	b.tick()
+	b.Config.Interface, b.Config.SocketPath = "no-such-port", t.TempDir()+"/missing/socket"
+	if err := b.startManagement(); err == nil {
+		t.Fatal("no error")
+	}
+	if len(b.card.filters) != 0 || !b.card.closed {
+		t.Errorf("filters %v, closed %v", b.card.filters, b.card.closed)
+	}
+}
+
 func TestHardwareDropsAreInTheRuleCounters(t *testing.T) {
 	b := newHWBench(t)
 	mustApply(t, b.rules, upsert(testRule("a", "192.0.2.1/32", 5)), ruleT0)

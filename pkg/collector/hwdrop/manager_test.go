@@ -2,6 +2,7 @@ package hwdrop
 
 import (
 	"errors"
+	"fmt"
 	"io"
 	"net/netip"
 	"sync/atomic"
@@ -26,6 +27,8 @@ type fakeCard struct {
 	now           func() time.Time
 	sample        func() Sample // instead of stats
 	opened, reads int
+	checks        int
+	onOpen        func()
 }
 
 func (c *fakeCard) Install(h uint32, m Match) error {
@@ -43,12 +46,9 @@ func (c *fakeCard) Install(h uint32, m Match) error {
 	return nil
 }
 
-// Check needs room for a filter, as with a real card.
 func (c *fakeCard) Check() error {
-	if c.failCheck != nil {
-		return c.failCheck
-	}
-	return errors.Join(c.Install(checkHandle, Match{}), c.Remove(checkHandle))
+	c.checks++
+	return c.failCheck
 }
 
 func (c *fakeCard) Remove(h uint32) error {
@@ -77,6 +77,9 @@ func (c *fakeCard) Close() error { return nil }
 // open is what OpenTC does: it removes what an earlier run left.
 func (c *fakeCard) open() (Card, error) {
 	c.opened++
+	if c.onOpen != nil {
+		c.onOpen()
+	}
 	if n := len(c.filters); n > 0 && c.failRemove != nil {
 		return nil, &LeftoverError{Filters: n, Err: c.failRemove}
 	}
@@ -324,22 +327,6 @@ func TestCloseTriesLeftoversOnceMore(t *testing.T) {
 	}
 }
 
-func TestCheckLeavesAFilter(t *testing.T) {
-	b := newBench(t, 0)
-	b.card.failCheck = &LeftoverError{Filters: 1, Err: errors.New("busy")}
-	b.advance(retryAfter)
-	b.tick()
-	b.tick()
-	if s := b.Status(); s.Up || s.Stuck != 1 {
-		t.Errorf("status %+v", s)
-	}
-	b.card.failCheck = nil
-	b.tick()
-	if s := b.Status(); !s.Up || s.Stuck != 0 {
-		t.Errorf("not tried again at once: %+v", s)
-	}
-}
-
 func TestInstallFailures(t *testing.T) {
 	b := newBench(t, 0)
 	b.card.installLimit = 1
@@ -373,12 +360,12 @@ func TestInstallFailures(t *testing.T) {
 
 func TestCardThatTakesNothingIsGivenUp(t *testing.T) {
 	b := newBench(t, 0)
-	b.card.installLimit, b.card.failInstall, b.card.failCheck = 0, errors.New("off"), errors.New("off")
+	b.card.installLimit, b.card.failInstall, b.card.failCheck = 0, errors.New("off"), errLost
 	for i := range 40 {
 		b.rules = append(b.rules, parseRule(t, drop(string(rune('A'+i)), netip.PrefixFrom(netip.AddrFrom4([4]byte{192, 0, 2, byte(i)}), 32).String())))
 	}
 	b.tick()
-	if s := b.Status(); s.Up || b.card.installs != 1 {
+	if s := b.Status(); s.Up || b.card.installs != 0 {
 		t.Fatalf("%d installs, %+v", b.card.installs, s)
 	}
 	b.card.failInstall, b.card.failCheck = nil, nil
@@ -390,12 +377,96 @@ func TestCardThatTakesNothingIsGivenUp(t *testing.T) {
 
 	// Also noticed while no rule is busy.
 	b = newBench(t, 1000)
-	b.card.failCheck = errors.New("off")
+	b.card.failCheck = errLost
 	b.now = b.now.Add(retryAfter)
 	b.tick()
 	b.tick()
 	if b.Status().Up {
 		t.Error("an idle card that takes nothing is up")
+	}
+}
+
+// Filters that come and go make mlx5 rebuild its receive steering under load.
+func TestIdleCardIsLeftAlone(t *testing.T) {
+	b := newBench(t, 0)
+	b.rules = []*scrubrules.Rule{parseRule(t, drop("a", "192.0.2.1/32"))}
+	b.tick()
+	b.want(t, 1, "in")
+	b.rules = nil
+	b.Retain(nil, nil)
+	b.want(t, 0, "out")
+	for range 300 {
+		b.tick()
+	}
+	if b.card.installs != 1 || b.card.opened != 1 || b.card.checks < 5 || !b.Status().Up {
+		t.Errorf("%d installs, opened %d times, %d checks, %+v", b.card.installs, b.card.opened, b.card.checks, b.Status())
+	}
+}
+
+// A rule that goes in without the filter of Open would be alone there.
+func TestFirstRuleNeedsWhatOpenPutIn(t *testing.T) {
+	b := newBench(t, 0)
+	b.tick()
+	b.card.onOpen = func() { b.card.failCheck = nil }
+	b.card.failCheck = errLost
+	b.rules = []*scrubrules.Rule{parseRule(t, drop("a", "192.0.2.1/32"))}
+	b.tick()
+	if b.want(t, 1, "opened again first"); b.card.opened != 2 {
+		t.Errorf("opened %d times", b.card.opened)
+	}
+}
+
+// Not being able to look says nothing about the filters.
+func TestFailedCheckIsTriedAgain(t *testing.T) {
+	b := newBench(t, 0)
+	b.card.failCheck = errors.New("interrupted")
+	for b.card.checks < maxBadReads-1 {
+		b.tick()
+	}
+	b.tick()
+	if !b.Status().Up {
+		t.Fatalf("given up after %d checks", b.card.checks)
+	}
+	for range 40 {
+		b.tick()
+	}
+	if b.card.checks != maxBadReads || b.Status().Up {
+		t.Errorf("%d checks, %+v", b.card.checks, b.Status())
+	}
+}
+
+func TestCountsAreGoodWithoutTheFilterOfOpen(t *testing.T) {
+	b := newBench(t, 0)
+	b.rules = []*scrubrules.Rule{parseRule(t, drop("a", "192.0.2.1/32"))}
+	b.tick()
+	b.card.failRead = fmt.Errorf("%w: full", errPutBack)
+	for range 2 * maxBadReads {
+		b.card.drop("192.0.2.1/32", 10)
+		b.tick()
+	}
+	b.want(t, 1, "still in")
+	if s := b.Status(); s.Errors["install"] == 0 || s.Errors["read"] != 0 || b.Counts()["a"].Packets != 20*maxBadReads {
+		t.Errorf("%+v, %v", s, b.Counts())
+	}
+}
+
+// What Open put in is gone too then, and has to come back before the rules do.
+func TestResetCardIsOpenedAgain(t *testing.T) {
+	b := newBench(t, 0)
+	b.rules = []*scrubrules.Rule{parseRule(t, drop("a", "192.0.2.1/32"))}
+	b.tick()
+	clear(b.card.stats)
+	b.card.failCheck = errLost
+	b.tick()
+	if b.want(t, 0, "reset"); b.Status().Up {
+		t.Error("still up")
+	}
+	b.card.failCheck = nil
+	b.now = b.now.Add(retryAfter)
+	b.tick()
+	b.want(t, 1, "again")
+	if b.card.opened != 2 {
+		t.Errorf("opened %d times", b.card.opened)
 	}
 }
 
@@ -466,7 +537,7 @@ func TestLeftoversGoneButCardUnusable(t *testing.T) {
 	if s := b.Status(); s.Stuck != 1 {
 		t.Fatalf("status %+v", s)
 	}
-	b.card.failRemove, b.card.failCheck = nil, errors.New("off")
+	b.card.failRemove, b.card.failCheck = nil, errLost
 	b.tick()
 	opened := b.card.opened
 	b.tick()
@@ -493,6 +564,56 @@ func TestLostFilters(t *testing.T) {
 	b.tick()
 	if n := b.Counts()["a"].Packets; n != 10 {
 		t.Errorf("counted %d, want 10", n)
+	}
+}
+
+func TestCardLostWhileARuleGoesIn(t *testing.T) {
+	b := newBench(t, 0, drop("a", "192.0.2.1/32"))
+	b.rules = []*scrubrules.Rule{parseRule(t, drop("b", "192.0.2.2/32"))}
+	b.Retain(nil, nil)
+	b.card.refuse = func(Match) bool { b.card.failCheck = errLost; return true }
+	b.tick()
+	if b.Status().Up {
+		t.Error("a card that is lost is still up")
+	}
+}
+
+func TestIdleCardThatLostItsFilterIsOpenedAtOnce(t *testing.T) {
+	b := newBench(t, 0)
+	b.card.failCheck = errLost
+	b.card.onOpen = func() { b.card.failCheck = nil }
+	b.card.opened = 0
+	for range 40 {
+		if b.tick(); b.card.opened > 0 {
+			break
+		}
+	}
+	b.rules = []*scrubrules.Rule{parseRule(t, drop("a", "192.0.2.1/32"))}
+	b.tick()
+	b.want(t, 1, "the next rule")
+}
+
+func TestBadChecksAreCountedInARow(t *testing.T) {
+	b := newBench(t, 0)
+	check := func(err error) {
+		b.card.failCheck = err
+		checks := b.card.checks
+		for range 40 {
+			if b.tick(); b.card.checks > checks {
+				return
+			}
+		}
+		t.Fatal("no check")
+	}
+	no := errors.New("no")
+	for _, err := range []error{no, no, nil, no, no} {
+		check(err)
+	}
+	if !b.Status().Up {
+		t.Error("given up after two failures in a row")
+	}
+	if check(no); b.Status().Up {
+		t.Error("still up after three")
 	}
 }
 
