@@ -217,7 +217,7 @@ func (l *Loader) Load() error {
 			return fmt.Errorf("enable SYN cookies: %w", err)
 		}
 	} else {
-		for _, name := range []string{"syncookie_verified_v4", "syncookie_verified_v6", "syncookie_syn_rate", "syncookie_active"} {
+		for _, name := range []string{"syncookie_verified_v4", "syncookie_verified_v6", "syncookie_seen", "syncookie_syn_rate", "syncookie_active"} {
 			if m, ok := spec.Maps[name]; ok {
 				m.MaxEntries = 1
 			}

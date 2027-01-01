@@ -3227,6 +3227,22 @@ struct {
     __type(value, __u64);
 } syncookie_verified_v6 SEC(".maps");
 
+// Which sources may be in the maps above, as a hashed set of bits. A lookup
+// there is a likely cache miss, and a flood from random sources would make one
+// per SYN to find nothing. Here a clear bit answers for it: such a source was
+// not verified. A set bit proves nothing, as sources share bits.
+//
+// Each word holds 32 bits and, in its high half, the second it was last set in.
+// If that is longer ago than the TTL, all its sources have expired: its bits no
+// longer count, and the next source to set one clears the others.
+#define SC_SEEN_BITS 22
+struct {
+    __uint(type, BPF_MAP_TYPE_ARRAY);
+    __uint(max_entries, 1 << (SC_SEEN_BITS - 5));
+    __type(key, __u32);
+    __type(value, __u64);
+} syncookie_seen SEC(".maps");
+
 struct sc_rate {
     __u64 window;
     __u64 count;
@@ -3353,13 +3369,44 @@ static __always_inline int sc_over_cap(__u64 now) {
     return __sync_val_compare_and_swap(tat, old, base + interval) != old;
 }
 
+// Returns the source's word in syncookie_seen and sets bit to its bit there.
+static __always_inline __u64 *sc_seen(struct rule_pkt *p, __u64 *bit) {
+    __u32 h = hash_v6(scrub_hash_keys[0], 1, (struct in6_addr *)p->src) >> (64 - SC_SEEN_BITS);
+    *bit = 1ULL << (h & 31);
+    h >>= 5;
+    return bpf_map_lookup_elem(&syncookie_seen, &h);
+}
+
+static __always_inline void sc_set_seen(struct rule_pkt *p, __u64 now) {
+    __u64 bit;
+    __u64 *word = sc_seen(p, &bit);
+    if (!word)
+        return;
+    __u64 sec = now / SC_SEC_NS;
+    __u64 old = *(volatile __u64 *)word;
+    __u64 keep = sec > (old >> 32) + sc_cfg(CONFIG_KEY_SC_TTL) ? 0 : old & 0xFFFFFFFF;
+    if (sec < old >> 32) // now was read before another CPU's
+        sec = old >> 32;
+    // If another CPU was faster, the word is fresh and only lacks this bit.
+    if (__sync_val_compare_and_swap(word, old, sec << 32 | keep | bit) != old)
+        __sync_fetch_and_or(word, bit);
+}
+
 static __always_inline int sc_verified(struct rule_pkt *p, __u64 now) {
+    __u64 bit;
+    __u64 *word = sc_seen(p, &bit);
+    if (word) {
+        __u64 w = *(volatile __u64 *)word;
+        if (!(w & bit) || now / SC_SEC_NS > (w >> 32) + sc_cfg(CONFIG_KEY_SC_TTL))
+            return 0;
+    }
     __u64 *t;
     if (p->v6)
         t = bpf_map_lookup_elem(&syncookie_verified_v6, p->src);
     else
         t = bpf_map_lookup_elem(&syncookie_verified_v4, &p->src[0]);
-    return t && now - *t < (__u64)sc_cfg(CONFIG_KEY_SC_TTL) * SC_SEC_NS;
+    // Signed: another CPU may have verified the source after now was read.
+    return t && (__s64)(now - *t) < (__s64)sc_cfg(CONFIG_KEY_SC_TTL) * (__s64)SC_SEC_NS;
 }
 
 // The flags of an answer to an OOS challenge.
@@ -3373,14 +3420,18 @@ static __always_inline int sc_awaits_rst(struct rule_pkt *p, __u64 now) {
            sc_active(p, 0, now) && !sc_verified(p, now);
 }
 
-static __always_inline __u16 sc_csum_fold(__s64 sum) {
-    __u32 s = (__u32)sum;
-    s = (s & 0xFFFF) + (s >> 16);
-    s = (s & 0xFFFF) + (s >> 16);
-    return (__u16)~s;
+// The headers of a reply are short and fully known, so adding their 32-bit words
+// up here is cheaper than calling bpf_csum_diff. sum must not have wrapped.
+static __always_inline __u16 sc_csum_fold(__u64 sum) {
+    sum = (sum & 0xFFFFFFFF) + (sum >> 32);
+    sum = (sum & 0xFFFF) + (sum >> 16);
+    sum = (sum & 0xFFFF) + (sum >> 16);
+    sum = (sum & 0xFFFF) + (sum >> 16);
+    return (__u16)~sum;
 }
 
-static __always_inline void sc_reply_tcp(struct tcphdr *tcp, __u32 seq, __u32 ack_seq, __u8 flags) {
+// addrs is the sum of both addresses.
+static __always_inline void sc_reply_tcp(struct tcphdr *tcp, __u32 seq, __u32 ack_seq, __u8 flags, __u64 addrs) {
     __be16 port = tcp->source;
     tcp->source = tcp->dest;
     tcp->dest = port;
@@ -3389,8 +3440,12 @@ static __always_inline void sc_reply_tcp(struct tcphdr *tcp, __u32 seq, __u32 ac
     ((__u8 *)tcp)[12] = 5 << 4;
     ((__u8 *)tcp)[13] = flags;
     tcp->window = 0;
-    tcp->check = 0;
     tcp->urg_ptr = 0;
+    // The fields left out are 0. The first term is the pseudo header's protocol
+    // and length.
+    tcp->check = sc_csum_fold(addrs + bpf_htonl((IPPROTO_TCP << 16) | sizeof(*tcp)) +
+                              *(__be32 *)&tcp->source + tcp->seq + tcp->ack_seq +
+                              bpf_htonl(5U << 28 | (__u32)flags << 16));
 }
 
 static __always_inline void sc_swap_eth(struct ethhdr *eth) {
@@ -3411,13 +3466,12 @@ static __always_inline void sc_reply_v4(struct ethhdr *eth, struct iphdr *ip, st
     ip->id = 0;
     ip->frag_off = bpf_htons(0x4000); // DF
     ip->ttl = 64;
-    ip->check = 0;
-    ip->check = sc_csum_fold(bpf_csum_diff(0, 0, (__be32 *)ip, sizeof(*ip), 0));
+    __u64 addrs = (__u64)ip->saddr + ip->daddr;
+    // Version and length, DF, TTL and protocol: the other fields are 0.
+    ip->check = sc_csum_fold(addrs + bpf_htonl(0x45000000 | (sizeof(*ip) + sizeof(*tcp))) +
+                             bpf_htonl(0x4000) + bpf_htonl(64 << 24 | IPPROTO_TCP << 16));
 
-    sc_reply_tcp(tcp, seq, ack_seq, flags);
-    __be32 pseudo[3] = { ip->saddr, ip->daddr, bpf_htonl((IPPROTO_TCP << 16) | sizeof(*tcp)) };
-    __s64 sum = bpf_csum_diff(0, 0, pseudo, sizeof(pseudo), 0);
-    tcp->check = sc_csum_fold(bpf_csum_diff(0, 0, (__be32 *)tcp, sizeof(*tcp), (__u32)sum));
+    sc_reply_tcp(tcp, seq, ack_seq, flags, addrs);
 }
 
 static __always_inline void sc_reply_v6(struct ethhdr *eth, struct ipv6hdr *ip6, struct tcphdr *tcp,
@@ -3431,11 +3485,9 @@ static __always_inline void sc_reply_v6(struct ethhdr *eth, struct ipv6hdr *ip6,
     ip6->nexthdr = IPPROTO_TCP;
     ip6->hop_limit = 64;
 
-    sc_reply_tcp(tcp, seq, ack_seq, flags);
-    __be32 pseudo[2] = { bpf_htonl(sizeof(*tcp)), bpf_htonl(IPPROTO_TCP) };
-    __s64 sum = bpf_csum_diff(0, 0, (__be32 *)&ip6->saddr, 2 * sizeof(struct in6_addr), 0);
-    sum = bpf_csum_diff(0, 0, pseudo, sizeof(pseudo), (__u32)sum);
-    tcp->check = sc_csum_fold(bpf_csum_diff(0, 0, (__be32 *)tcp, sizeof(*tcp), (__u32)sum));
+    __u32 *s = ip6->saddr.in6_u.u6_addr32, *d = ip6->daddr.in6_u.u6_addr32;
+    __u64 addrs = (__u64)s[0] + s[1] + s[2] + s[3] + d[0] + d[1] + d[2] + d[3];
+    sc_reply_tcp(tcp, seq, ack_seq, flags, addrs);
 }
 
 // The cookie covers addresses, ports and, in RESET style, the client's ISN.
@@ -3518,6 +3570,7 @@ static __always_inline int sc_handle(struct rule_pkt *p, struct ethhdr *eth, voi
         bpf_map_update_elem(&syncookie_verified_v6, p->src, &now, BPF_ANY);
     else
         bpf_map_update_elem(&syncookie_verified_v4, &p->src[0], &now, BPF_ANY);
+    sc_set_seen(p, now);
     sc_count(v6, SC_EV_VALID);
     if (style == SC_STYLE_OOS)
         return SC_DROP;
@@ -3528,11 +3581,11 @@ static __always_inline int sc_handle(struct rule_pkt *p, struct ethhdr *eth, voi
 
 // Returns SC_CONTINUE, SC_DROP, or the length of the reply frame the caller
 // transmits (the caller trims the frame, which invalidates packet pointers).
-// simple: TCP directly follows a 20-byte IPv4 or a 40-byte IPv6 header and
+// p->simple: TCP directly follows a 20-byte IPv4 or a 40-byte IPv6 header and
 // the packet is not a fragment; only such SYNs can be answered. Global so
 // the verifier checks it once.
 __attribute__((noinline)) int scrub_syncookie(struct xdp_md *ctx, struct rule_pkt *p, __u32 l3_off,
-                                              int simple, int is_monitor) {
+                                              __u64 now, int is_monitor) {
     if (!scrub_syncookies || !ctx || !p)
         return SC_CONTINUE;
     __u8 flags = p->tcp_flags;
@@ -3547,7 +3600,6 @@ __attribute__((noinline)) int scrub_syncookie(struct xdp_md *ctx, struct rule_pk
         return SC_CONTINUE;
 
     __u32 family = p->v6 ? 1 : 0;
-    __u64 now = bpf_ktime_get_ns();
     if (!sc_active(p, syn, now))
         return SC_CONTINUE;
     if (sc_verified(p, now)) {
@@ -3561,7 +3613,7 @@ __attribute__((noinline)) int scrub_syncookie(struct xdp_md *ctx, struct rule_pk
             sc_count(family, sc_over_cap(now) ? SC_EV_SUPPRESSED : SC_EV_DRY_RUN);
         return SC_CONTINUE;
     }
-    if (!simple) {
+    if (!p->simple) {
         if (!syn)
             return SC_CONTINUE;
         sc_count(family, SC_EV_UNSUPPORTED);
@@ -3694,7 +3746,7 @@ static __always_inline int scrub_ipv4(struct xdp_md *ctx, struct ethhdr *eth, vo
                 check_l4_v4(ctx, ip, data_end, saddr, now, is_monitor, 1) == CHECK_DROP)
                 return scrub_drop(ctx, &rp, SCRUB_FAMILY_V4, 1);
             if (scrub_syncookies && rv != RULE_VERDICT_PASS && rp.has_tcp) {
-                int sc = scrub_syncookie(ctx, &rp, l3_off, rp.simple, is_monitor);
+                int sc = scrub_syncookie(ctx, &rp, l3_off, now, is_monitor);
                 if (sc == SC_DROP)
                     return scrub_drop(ctx, &rp, SCRUB_FAMILY_V4, 1);
                 if (sc > 0)
@@ -3807,7 +3859,7 @@ static __always_inline int scrub_ipv6(struct xdp_md *ctx, struct ethhdr *eth, vo
                     return scrub_drop(ctx, &rp, SCRUB_FAMILY_V6, 1);
             }
             if (scrub_syncookies && rv != RULE_VERDICT_PASS && rp.has_tcp) {
-                int sc = scrub_syncookie(ctx, &rp, l3_off, rp.simple, is_monitor);
+                int sc = scrub_syncookie(ctx, &rp, l3_off, now, is_monitor);
                 if (sc == SC_DROP)
                     return scrub_drop(ctx, &rp, SCRUB_FAMILY_V6, 1);
                 if (sc > 0)
