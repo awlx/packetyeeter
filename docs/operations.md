@@ -1707,7 +1707,13 @@ choose differently for one prefix, see
   too (see below). SYNs to a destination that is challenged because of its own
   rate do not count, so a flood on a single address leaves the others alone.
   Set it well above the SYN rate of the whole node at its busiest and above
-  `-scrub-syn-cookie-syn-pps`. It is split over CPUs in the same way. For
+  `-scrub-syn-cookie-syn-pps`. It is split over CPUs in the same way: each CPU
+  compares its own SYNs with an even share (of all CPUs the kernel may bring
+  online, also those without an RX queue). A total above the threshold always
+  puts at least one CPU over its share, so uneven load cannot hide a flood. It
+  can only start challenges sooner, at the earliest at threshold / CPUs if one
+  CPU gets all SYNs. So set the threshold above the SYN rate of the
+  busiest CPU at peak times the number of CPUs. For
   prefixes that are attacked like this often, `on` in a `TUNE` rule is the
   alternative.
 
@@ -1770,12 +1776,22 @@ entries per family (about 42 MiB together), plus 128 KiB per possible CPU for
 the auto-mode rates. With `-scrub-syn-cookies off` the verifier removes the
 code and the maps shrink to one entry.
 
-Rollout: run `-dry-run -scrub-syn-cookies auto` first. Nothing is answered or
-dropped; `packetyeeter_scrub_syncookie_total{event="dry_run"}` shows what
-would have been challenged, which helps choose `-scrub-syn-cookie-syn-pps`
-and `-scrub-syn-cookie-total-syn-pps` above normal peaks: outside attacks,
-`event="activated"` and `event="activated_all"` should not rise. Then enable it
-on one node.
+Rollout:
+
+1. Run `-dry-run -scrub-syn-cookies auto` on one node. Nothing is answered or
+   dropped, and the thresholds work as they will later. In
+   `packetyeeter_scrub_syncookie_total`, watch `event="activated"`
+   (`-scrub-syn-cookie-syn-pps`) and `event="activated_all"`
+   (`-scrub-syn-cookie-total-syn-pps`): outside attacks neither should rise, or
+   the threshold is below a normal peak. `event="dry_run"` counts the SYNs that
+   would have been challenged (`suppressed` those over the challenge cap). It
+   also counts clients that would have verified themselves, because without
+   challenges nobody can answer. `challenge`, `valid` and `passed` stay 0.
+2. Remove `-dry-run` on that node. `event="challenge"` now takes the place of
+   `dry_run`. While challenges are active, `valid` shows clients that answer and
+   `passed` their SYNs that are forwarded. If `challenge` rises without `valid`
+   outside an attack, answers do not come back: check the caveats above.
+   `activated` and `activated_all` mean the same as before.
 
 Labs on veth pairs: a veth only delivers XDP_TX frames promptly when its peer
 runs an XDP program; `make e2e-scrub-test` attaches one to the client side.

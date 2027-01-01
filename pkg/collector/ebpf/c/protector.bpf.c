@@ -3277,6 +3277,7 @@ static __always_inline int sc_slot_active(__u32 slot, int syn, __u32 limit, __u3
     __u64 *until = bpf_map_lookup_elem(&syncookie_active, &slot);
     if (!until)
         return 0;
+    __u64 end = *(volatile __u64 *)until;
     if (syn) {
         struct sc_rate *r = bpf_map_lookup_elem(&syncookie_syn_rate, &slot);
         if (r) {
@@ -3286,14 +3287,17 @@ static __always_inline int sc_slot_active(__u32 slot, int syn, __u32 limit, __u3
                 r->count = 0;
             }
             // Extended at most once a second, since every CPU writes the slot.
-            if (++r->count > limit && *until + SC_SEC_NS < now + SC_HOLD_NS) {
-                if (*until <= now)
+            // Of several CPUs at once only one does, so each start counts once;
+            // the others read what it wrote.
+            if (++r->count > limit && end + SC_SEC_NS < now + SC_HOLD_NS) {
+                __u64 old = __sync_val_compare_and_swap(until, end, now + SC_HOLD_NS);
+                if (old == end && end <= now)
                     sc_count(family, ev);
-                *until = now + SC_HOLD_NS;
+                end = old == end ? now + SC_HOLD_NS : old;
             }
         }
     }
-    return *until > now;
+    return end > now;
 }
 
 static __always_inline int sc_active(struct rule_pkt *p, int syn, __u64 now) {

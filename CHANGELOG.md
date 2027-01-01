@@ -11,6 +11,8 @@
 - It can be changed at runtime as the setting `syn_cookie_total_syn_pps`. Older
   collectors ignore it.
 - New event `activated_all` in `packetyeeter_scrub_syncookie_total`.
+- Each start of challenges now counts once in `activated`. Before, CPUs that went
+  over the threshold at the same moment could each count it.
 - Try it with `-dry-run` first. See
   [docs/operations.md](docs/operations.md#syn-cookies).
 
