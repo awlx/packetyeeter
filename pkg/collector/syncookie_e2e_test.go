@@ -496,6 +496,72 @@ func TestScrubSynCookieAuto(t *testing.T) {
 	}
 }
 
+// A flood with few SYNs for each destination challenges all of them, and one
+// that its own threshold already stops does not.
+func TestScrubSynCookieAutoTotal(t *testing.T) {
+	pinCPU(t)
+	cpus, err := cebpf.PossibleCPU()
+	if err != nil {
+		t.Fatal(err)
+	}
+	const perDst, total = 2, 20
+	for _, f := range scFamilies {
+		cfg := ebpf.SynCookieConfig{Mode: ebpf.SynCookiesAuto, TTL: time.Minute, SynPPS: uint32(perDst * cpus), TotalSynPPS: uint32(total * cpus)}
+		m, prog := loadSynCookieScrub(t, cfg)
+		v6 := f.client.Is6()
+		// The time window is one second; stay inside one.
+		for time.Now().Nanosecond() > 300e6 {
+			time.Sleep(10 * time.Millisecond)
+		}
+		syn := tcpSeg{src: f.attacker, dst: f.dst, sport: 1, dport: 80, seq: 1, flags: tcpSYN}
+		for i := range 3 * total {
+			syn.sport = uint16(1000 + i)
+			if ret, _ := run(t, prog, syn.frame()); (ret == xdpTX) != (i >= perDst) {
+				t.Fatalf("%s: SYN %d to one destination verdict %d", f.name, i, ret)
+			}
+		}
+		challenged := uint64(3*total - perDst)
+		wantEvents(t, m, v6, map[string]uint64{"activated": 1, "challenge": challenged})
+
+		for i := range total { // perDst of them count already
+			syn.dst = syn.dst.Next()
+			if ret, _ := run(t, prog, syn.frame()); (ret == xdpTX) != (i >= total-perDst) {
+				t.Fatalf("%s: SYN to destination %d verdict %d", f.name, i, ret)
+			}
+		}
+		challenged += perDst
+		wantEvents(t, m, v6, map[string]uint64{"activated": 1, "activated_all": 1, "challenge": challenged})
+
+		// A client can verify itself at a destination with no SYNs so far.
+		client := tcpSeg{src: f.client, dst: syn.dst.Next(), sport: 3000, dport: 80, seq: 1, flags: tcpSYN}
+		_, ack, _ := runTX(t, prog, client)
+		rst := client
+		rst.seq, rst.flags = ack, tcpRST
+		if ret, _ := run(t, prog, rst.frame()); ret != xdpDrop || !verified(t, m, f.client) {
+			t.Fatalf("%s: answer verdict %d, verified %v", f.name, ret, verified(t, m, f.client))
+		}
+		if ret, _ := run(t, prog, client.frame()); ret == xdpDrop || ret == xdpTX {
+			t.Fatalf("%s: SYN from a verified source verdict %d", f.name, ret)
+		}
+
+		// A threshold of 0 ends the challenges at once, except where a
+		// destination is over its own.
+		cfg.TotalSynPPS = 0
+		if err := m.SetSynCookies(cfg); err != nil {
+			t.Fatal(err)
+		}
+		syn.dst = client.dst
+		for range total {
+			syn.dst = syn.dst.Next()
+			if ret, _ := run(t, prog, syn.frame()); ret == xdpDrop || ret == xdpTX {
+				t.Fatalf("%s: SYN challenged without a total threshold: %d", f.name, ret)
+			}
+		}
+		syn.dst = f.dst
+		runTX(t, prog, syn)
+	}
+}
+
 func TestScrubSynCookieCap(t *testing.T) {
 	// 10/s with a 100 ms burst admits two back to back; the steps below take
 	// far less than the 100 ms that frees the next slot.

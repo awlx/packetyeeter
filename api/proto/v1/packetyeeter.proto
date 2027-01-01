@@ -410,6 +410,9 @@ message ScrubSettings {
   optional uint32 syn_cookie_ttl_seconds = 10; // above 0
   CidrList allowlist = 11; // replaces -allowlist; an empty list allows nothing
   PolicyList policy = 12;  // replaces -policy
+  // Auto mode: SYNs per second to all destinations together, without those over
+  // syn_cookie_syn_pps, that start challenges for all of them. 0: off.
+  optional uint32 syn_cookie_total_syn_pps = 13;
 }
 
 message CidrList {

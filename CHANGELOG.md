@@ -1,5 +1,19 @@
 # PacketYeeter Changelog
 
+## 2027-01-01 - SYN cookies for floods spread over many destinations
+
+- New collector flag `-scrub-syn-cookie-total-syn-pps` (default `0`, off): with
+  `-scrub-syn-cookies auto`, all destinations are challenged for 30 s when they
+  get more than this many SYNs per second together. Until now a flood over
+  thousands of addresses, with too few SYNs for each to pass
+  `-scrub-syn-cookie-syn-pps`, was forwarded whole. SYNs to destinations over
+  that threshold do not count.
+- It can be changed at runtime as the setting `syn_cookie_total_syn_pps`. Older
+  collectors ignore it.
+- New event `activated_all` in `packetyeeter_scrub_syncookie_total`.
+- Try it with `-dry-run` first. See
+  [docs/operations.md](docs/operations.md#syn-cookies).
+
 ## 2026-12-31 - Exact scrub totals in floods from random sources
 
 - New `-fingerprint-exact-totals`, off by default. Once a flood has filled the

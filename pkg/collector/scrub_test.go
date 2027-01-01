@@ -64,7 +64,8 @@ func TestValidateModeConfig(t *testing.T) {
 			c.SynCookieSynPPS = 5
 			c.SynCookieTTL = time.Second
 			c.SynCookieMaxPPS = 100
-		}, true, 4},
+			c.SynCookieTotalSynPPS = 100
+		}, true, 5},
 		"host with connections": {func(c *Config) { host(c); c.ScrubConnections = 262144 }, false, 0},
 		"connections":           {func(c *Config) { c.ScrubConnections = 262144 }, true, 0},
 		"too few connections":   {func(c *Config) { c.ScrubConnections = 10 }, false, 0},

@@ -1254,7 +1254,7 @@ nothing changes until a client sets something:
 | `udp_fragment_mode` | `-udp-frag-mode` | `RATE` or `DROP`. |
 | `drop_bad_tcp_flags` | `true` | SYN+FIN, Xmas and NULL packets. No flag. |
 | `slow_path_pps` | `-scrub-slow-path-pps` | `0` = unlimited. |
-| `syn_cookie_mode`, `syn_cookie_style`, `syn_cookie_syn_pps`, `syn_cookie_max_pps`, `syn_cookie_ttl_seconds` | `-scrub-syn-cookie*` | See [SYN cookies](#syn-cookies). |
+| `syn_cookie_mode`, `syn_cookie_style`, `syn_cookie_syn_pps`, `syn_cookie_total_syn_pps`, `syn_cookie_max_pps`, `syn_cookie_ttl_seconds` | `-scrub-syn-cookie*` | See [SYN cookies](#syn-cookies). |
 | `allowlist` | `-allowlist` | Up to 1024 prefixes per address family. `DROP` rules still apply, see [Rules and the allowlist](#rules-and-the-allowlist). |
 | `policy` | `-policy` | Source prefixes to `BLOCK` or `MONITOR`; up to 1024 per address family. |
 
@@ -1586,8 +1586,17 @@ choose differently for one prefix, see
   their share sooner; RSS spreads a random-source flood evenly. Destinations
   are hashed into 8192 slots, so an address sharing a slot with an attacked
   one is challenged too. A flood spread thinly over many destinations
-  (carpet bombing) may stay below the threshold everywhere: use `on` for such
-  prefixes.
+  (carpet bombing) may stay below the threshold everywhere. For these, set
+  `-scrub-syn-cookie-total-syn-pps` (default `0`, off): over this many SYNs per
+  second to all destinations in `auto` together, IPv4 and IPv6, all of them are
+  challenged for 30 s, extended while the total stays above. That includes
+  destinations that are not attacked, so their new clients connect more slowly
+  too (see below). SYNs to a destination that is challenged because of its own
+  rate do not count, so a flood on a single address leaves the others alone.
+  Set it well above the SYN rate of the whole node at its busiest and above
+  `-scrub-syn-cookie-syn-pps`. It is split over CPUs in the same way. For
+  prefixes that are attacked like this often, `on` in a `TUNE` rule is the
+  alternative.
 
 What is challenged: plain SYNs to forwarded destinations, after runtime rules
 and the per-source checks. Allowlisted sources, sources matched by a `pass`
@@ -1651,7 +1660,9 @@ code and the maps shrink to one entry.
 Rollout: run `-dry-run -scrub-syn-cookies auto` first. Nothing is answered or
 dropped; `packetyeeter_scrub_syncookie_total{event="dry_run"}` shows what
 would have been challenged, which helps choose `-scrub-syn-cookie-syn-pps`
-above normal peaks. Then enable it on one node.
+and `-scrub-syn-cookie-total-syn-pps` above normal peaks: outside attacks,
+`event="activated"` and `event="activated_all"` should not rise. Then enable it
+on one node.
 
 Labs on veth pairs: a veth only delivers XDP_TX frames promptly when its peer
 runs an XDP program; `make e2e-scrub-test` attaches one to the client side.

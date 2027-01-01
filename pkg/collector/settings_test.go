@@ -61,7 +61,7 @@ func (f *fakeSettingsMaps) SetUDPFragMode(v uint32) error      { return f.call("
 func (f *fakeSettingsMaps) SetBadFlagsCheck(v bool) error      { return f.call("flags %v", v) }
 func (f *fakeSettingsMaps) SetScrubSlowPathPPS(v uint32) error { return f.call("slow %d", v) }
 func (f *fakeSettingsMaps) SetSynCookies(c ebpf.SynCookieConfig) error {
-	return f.call("cookies %s %s %d %d %s", c.Mode, c.Style, c.SynPPS, c.MaxPPS, c.TTL)
+	return f.call("cookies %s %s %d %d %d %s", c.Mode, c.Style, c.SynPPS, c.TotalSynPPS, c.MaxPPS, c.TTL)
 }
 func (f *fakeSettingsMaps) DisableSynCookies(ebpf.SynCookieConfig) error {
 	return f.call("cookies off")
@@ -137,7 +137,7 @@ func TestSettingsApplyAndRevert(t *testing.T) {
 	if changed, errs := applyOverrides(e, over); !changed || errs != nil {
 		t.Fatalf("changed=%v errs=%v", changed, errs)
 	}
-	wantCalls(t, f, "udp 500", "icmp 50", "frag 1", "flags false", "slow 0", "cookies on oos 10000 0 10m0s",
+	wantCalls(t, f, "udp 500", "icmp 50", "frag 1", "flags false", "slow 0", "cookies on oos 10000 0 0 10m0s",
 		"+allow 192.0.2.0/24",
 		"+policy 2001:db8::/32=block", "+policy 203.0.113.0/24=monitor",
 		"-allow 10.0.0.0/8")
@@ -155,7 +155,7 @@ func TestSettingsApplyAndRevert(t *testing.T) {
 	if changed, errs := e.Apply(nil); !changed || errs != nil {
 		t.Fatalf("revert: changed=%v errs=%v", changed, errs)
 	}
-	wantCalls(t, f, "udp 2500", "icmp 100", "frag 0", "flags true", "slow 100000", "cookies auto oos 10000 0 10m0s",
+	wantCalls(t, f, "udp 2500", "icmp 100", "frag 0", "flags true", "slow 100000", "cookies auto oos 10000 0 0 10m0s",
 		"+allow 10.0.0.0/8",
 		"+policy 203.0.113.0/24=block", "-policy 2001:db8::/32",
 		"-allow 192.0.2.0/24")
@@ -205,6 +205,20 @@ func TestSettingsSynCookies(t *testing.T) {
 		t.Fatal(errs)
 	}
 	wantCalls(t, f, "cookies off")
+
+	// The total threshold alone, as pushed during an attack, and back to 0.
+	e, f = testSettings(t)
+	for _, tc := range []struct {
+		pps  uint32
+		call string
+	}{{400000, "cookies auto oos 10000 400000 0 10m0s"}, {0, "cookies auto oos 10000 0 0 10m0s"}} {
+		f.log = nil
+		_, errs := applyOverrides(e, &apiv1.ScrubSettings{SynCookieTotalSynPps: proto.Uint32(tc.pps)})
+		if eff, _ := e.snapshot(); errs != nil || eff.GetSynCookieTotalSynPps() != tc.pps {
+			t.Fatalf("total of %d pps not in force: %v", tc.pps, errs)
+		}
+		wantCalls(t, f, tc.call)
+	}
 
 	// Started with off: the program has no SYN cookie code to turn on.
 	e, f = testSettings(t, func(c *Config) { c.SynCookies = ebpf.SynCookiesOff })

@@ -201,6 +201,7 @@ func dropStricter(startup, o *apiv1.ScrubSettings) {
 	higher(&o.IcmpPpsPerSource, startup.GetIcmpPpsPerSource(), false)
 	higher(&o.SlowPathPps, startup.GetSlowPathPps(), true)
 	higher(&o.SynCookieSynPps, startup.GetSynCookieSynPps(), false)
+	higher(&o.SynCookieTotalSynPps, startup.GetSynCookieTotalSynPps(), true)
 	// A SYN over the challenge cap is dropped, so a higher cap passes more.
 	higher(&o.SynCookieMaxPps, startup.GetSynCookieMaxPps(), true)
 	higher(&o.SynCookieTtlSeconds, startup.GetSynCookieTtlSeconds(), false)

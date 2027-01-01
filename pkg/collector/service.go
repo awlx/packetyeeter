@@ -92,11 +92,12 @@ type Config struct {
 
 	// SynCookies makes xdp_scrub answer SYNs from unverified sources with a
 	// SYN cookie instead of forwarding them (zero value: off).
-	SynCookies      ebpf.SynCookieMode
-	SynCookieStyle  ebpf.SynCookieStyle
-	SynCookieSynPPS uint32        // auto mode: per-destination SYNs/s that start challenges
-	SynCookieTTL    time.Duration // how long a source stays verified
-	SynCookieMaxPPS uint32        // challenges per second across all CPUs, 0 = unlimited
+	SynCookies           ebpf.SynCookieMode
+	SynCookieStyle       ebpf.SynCookieStyle
+	SynCookieSynPPS      uint32        // auto mode: per-destination SYNs/s that start challenges
+	SynCookieTTL         time.Duration // how long a source stays verified
+	SynCookieTotalSynPPS uint32        // auto mode: SYNs/s to all quiet destinations together that challenge all, 0 = off
+	SynCookieMaxPPS      uint32        // challenges per second across all CPUs, 0 = unlimited
 
 	// ScrubHandshakeLRU picks per-CPU or common LRU lists for the scrub
 	// handshake maps (zero value: auto).
@@ -441,12 +442,13 @@ func (c *Collector) Start(ctx context.Context) error {
 				return fmt.Errorf("failed to configure -scrub-syn-cookies: %w", err)
 			}
 			c.Logger.WithFields(logrus.Fields{
-				"mode":    c.Config.SynCookies,
-				"style":   c.Config.SynCookieStyle,
-				"syn_pps": c.Config.SynCookieSynPPS,
-				"ttl":     c.Config.SynCookieTTL,
-				"max_pps": c.Config.SynCookieMaxPPS,
-				"dry_run": c.Config.DryRun,
+				"mode":          c.Config.SynCookies,
+				"style":         c.Config.SynCookieStyle,
+				"syn_pps":       c.Config.SynCookieSynPPS,
+				"ttl":           c.Config.SynCookieTTL,
+				"total_syn_pps": c.Config.SynCookieTotalSynPPS,
+				"max_pps":       c.Config.SynCookieMaxPPS,
+				"dry_run":       c.Config.DryRun,
 			}).Info("SYN cookie challenges enabled")
 		}
 		if !c.synCookiesEnabled() || c.Config.DryRun {
