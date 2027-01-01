@@ -34,6 +34,36 @@
   `WatchDecisions`.
 - See [docs/operations.md](docs/operations.md#fingerprints).
 
+## 2026-12-31 - Exact counters for each scrub rule
+
+- Scrub collectors count packets and bytes per runtime rule, matched and dropped,
+  without sampling. For `RATE_LIMIT` rules the dropped count is what the limit
+  took away, not what it looked at. With the collector's `-dry-run` it stays 0.
+- `WatchDecisions` has a new decision, `rule_counters`, every
+  `-fingerprint-interval` and after each rule change, with a last count for rules
+  that are gone.
+- `ListRules` returns the last counters per collector if asked with
+  `include_counters`; `yeetctl rules list -counters` shows them.
+- `packetyeeter_scrub_rule_matches_total` counts the same as before, but is now
+  added up from the counters of the rules. There is no metric per rule, because
+  rule ids come and go.
+- XDP keeps one counter per matching packet, as before, now per rule instead of
+  per action. A flood dropped by a rule took between 2 ns less and 10 ns more per
+  packet in tests, which is within their noise. The counters take 512 KiB of kernel memory per possible CPU.
+- Older analyzers ignore the new signal, and older collectors send none. See
+  [docs/operations.md](docs/operations.md#rule-counters).
+
+## 2026-12-31 - Cheaper counting of ACK floods in scrub mode
+
+- New collector flag `-scrub-connection-count-sample N`, off by default (`1`):
+  for destinations whose `UNESTABLISHED` rules only count, one in N packets is
+  judged and the counts are scaled up. With 16, the program time per packet of a
+  counted ACK flood fell from 563 to 386 ns on a 25G NIC (10.9 Mpps, 8 cores).
+  Connections are learned more slowly, so more of them lose one packet when the
+  rule changes to `DROP_UNESTABLISHED`.
+- The documentation says what counting costs and how long to count before
+  dropping. See [docs/operations.md](docs/operations.md#cost-of-counting).
+
 ## 2026-12-30 - Image builds check the eBPF stack size
 
 - New `make bpf-stack-test` checks that the XDP programs fit the 512 bytes of

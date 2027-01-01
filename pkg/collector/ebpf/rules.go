@@ -21,7 +21,7 @@ const (
 	RuleMaxSources = 8
 )
 
-// Rule actions, indexed like the rule_matches map.
+// Rule actions.
 const (
 	RuleActionDrop      = 1
 	RuleActionRateLimit = 2
@@ -189,11 +189,17 @@ func (d tuneDefaults) encode(t RuleTuning) (ruleTune, error) {
 	return out, nil
 }
 
+// Mirrors of RULE_CONNS_*.
+const (
+	ruleConnsAny  = 1 // an UNESTABLISHED rule
+	ruleConnsDrop = 2 // one that drops
+)
+
 // ruleList mirrors struct rule_list.
 type ruleList struct {
 	Count   uint16
 	HasPass uint8
-	Conns   uint8 // 1: one of the rules is an UNESTABLISHED one
+	Conns   uint8 // ruleConns* bits
 	Tune    ruleTune
 	Slots   [RulesPerDst]uint16
 	Summary [RulesPerDst]ruleSummary
@@ -209,7 +215,7 @@ type ruleSummary struct {
 	Proto                uint8
 	ProtoAny             uint8
 	Pass                 uint8 // userspace only; padding in C
-	Conns                uint8 // userspace only; an UNESTABLISHED rule
+	Conns                uint8 // userspace only; ruleConns* bits
 }
 
 func summarizeRule(r *ScrubRule) ruleSummary {
@@ -231,8 +237,11 @@ func summarizeRule(r *ScrubRule) ruleSummary {
 	if r.Action == RuleActionPass {
 		s.Pass = 1
 	}
-	if r.Action == RuleActionDropUnestablished || r.Action == RuleActionCountUnestablished {
-		s.Conns = 1
+	switch r.Action {
+	case RuleActionCountUnestablished:
+		s.Conns = ruleConnsAny
+	case RuleActionDropUnestablished:
+		s.Conns = ruleConnsAny | ruleConnsDrop
 	}
 	return s
 }
@@ -277,6 +286,68 @@ func (m *Maps) ResetRuleBucket(slot uint16) error {
 		return errors.New("rule_buckets map not loaded")
 	}
 	return m.RuleBuckets.Put(uint32(slot), ruleBucket{})
+}
+
+// RuleCounter mirrors struct rule_counter. Bytes are IP lengths.
+type RuleCounter struct {
+	Packets        uint64 // matched, dropped or not
+	Bytes          uint64
+	DroppedPackets uint64
+	DroppedBytes   uint64
+}
+
+// ResetRuleCounter makes a slot count from zero, for a rule with this action.
+func (m *Maps) ResetRuleCounter(slot uint16, action uint8) error {
+	if m.RuleCounterSlots == nil {
+		return errors.New("rule_counters map not loaded")
+	}
+	if int(slot) >= RuleSlots || int(action) >= len(m.ruleMatchesPast) {
+		return fmt.Errorf("rule slot %d or action %d out of range", slot, action)
+	}
+	cpus, err := ebpf.PossibleCPU()
+	if err != nil {
+		return err
+	}
+	m.ruleCountMu.Lock()
+	defer m.ruleCountMu.Unlock()
+	var past RuleCounter
+	if m.ruleCountActions[slot] != 0 {
+		if past, err = m.ReadRuleCounter(slot); err != nil {
+			return err
+		}
+	}
+	if err := m.RuleCounterSlots.Put(uint32(slot), make([]RuleCounter, cpus)); err != nil {
+		return err
+	}
+	m.ruleMatchesPast[m.ruleCountActions[slot]] += past.Packets
+	m.ruleCountActions[slot] = action
+	return nil
+}
+
+// ReadRuleCounter returns the counts of one slot summed over CPUs.
+func (m *Maps) ReadRuleCounter(slot uint16) (RuleCounter, error) {
+	if m.RuleCounterSlots == nil {
+		return RuleCounter{}, errors.New("rule_counters map not loaded")
+	}
+	var perCPU []RuleCounter
+	if err := m.RuleCounterSlots.Lookup(uint32(slot), &perCPU); err != nil {
+		return RuleCounter{}, fmt.Errorf("read rule_counters[%d]: %w", slot, err)
+	}
+	return sumRuleCounters(perCPU), nil
+}
+
+func sumRuleCounters(perCPU []RuleCounter) RuleCounter {
+	var sum RuleCounter
+	for _, c := range perCPU {
+		sum.Packets += c.Packets
+		sum.Bytes += c.Bytes
+		sum.DroppedPackets += c.DroppedPackets
+		sum.DroppedBytes += c.DroppedBytes
+	}
+	// A packet counted during the read can be in the later fields only.
+	sum.Packets = max(sum.Packets, sum.DroppedPackets)
+	sum.Bytes = max(sum.Bytes, sum.DroppedBytes)
+	return sum
 }
 
 // SwapRules replaces the rules of one family. It fills the set of tables XDP
@@ -334,9 +405,7 @@ func (m *Maps) SwapRules(v6 bool, entries map[netip.Prefix]RuleEntry) error {
 			if list.Summary[i].Pass != 0 {
 				list.HasPass = 1
 			}
-			if list.Summary[i].Conns != 0 {
-				list.Conns = 1
-			}
+			list.Conns |= list.Summary[i].Conns
 		}
 		if prefix.IsSingleIP() {
 			err = table.Put(prefix.Addr().AsSlice(), list)
@@ -387,20 +456,26 @@ func lpmKey(p netip.Prefix) any {
 	return lpmKeyV6{Prefixlen: uint32(p.Bits()), Data: p.Addr().As16()}
 }
 
-// RuleMatches returns per-action match counts summed over CPUs.
+// RuleMatches returns how many packets matched a rule since start, by action.
 func (m *Maps) RuleMatches() (map[uint8]uint64, error) {
-	if m.RuleMatchCounts == nil {
-		return nil, errors.New("rule_matches map not loaded")
+	if m.RuleCounterSlots == nil {
+		return nil, errors.New("rule_counters map not loaded")
 	}
+	m.ruleCountMu.Lock()
+	defer m.ruleCountMu.Unlock()
 	out := make(map[uint8]uint64, len(RuleActionNames))
 	for action := range RuleActionNames {
-		var perCPU []uint64
-		if err := m.RuleMatchCounts.Lookup(uint32(action), &perCPU); err != nil {
-			return nil, fmt.Errorf("read rule_matches[%d]: %w", action, err)
+		out[action] = m.ruleMatchesPast[action]
+	}
+	for slot, action := range m.ruleCountActions {
+		if action == 0 {
+			continue
 		}
-		for _, v := range perCPU {
-			out[action] += v
+		n, err := m.ReadRuleCounter(uint16(slot))
+		if err != nil {
+			return nil, err
 		}
+		out[action] += n.Packets
 	}
 	return out, nil
 }

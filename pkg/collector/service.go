@@ -111,6 +111,11 @@ type Config struct {
 	// during which connections that were already open are still learned.
 	ScrubConnectionFloodPPS uint32
 
+	// ScrubConnectionCountSample makes COUNT_UNESTABLISHED rules judge one in
+	// that many packets, unless a DROP_UNESTABLISHED rule is for the same
+	// destination; counts are scaled back up. A power of two; 0 or 1 is all.
+	ScrubConnectionCountSample uint32
+
 	// ScrubHandshakeSample and FingerprintSample make xdp_scrub track one in
 	// that many handshakes and count one in that many packets in the
 	// fingerprints; reports are scaled back up. Powers of two; 0 or 1 is all.
@@ -168,6 +173,7 @@ type Collector struct {
 
 	// Signal queue (ring buffer)
 	signalQueue chan *apiv1.Signal
+	ruleReports chan *apiv1.Signal // see ruleReportQueue
 
 	dropLogMu    sync.Mutex
 	dropLogLast  time.Time
@@ -221,6 +227,10 @@ type Collector struct {
 	// lastRuleError is why the last rule set was rejected, empty once one
 	// applied. Only the command goroutine touches it.
 	lastRuleError string
+	// ruleReportMu serialises reportRuleCounters and guards ruleCountersSent:
+	// the last report had rules.
+	ruleReportMu     sync.Mutex
+	ruleCountersSent bool
 	// tuneProblems are the TUNE options of the installed rules that this node
 	// could not follow; same goroutine.
 	tuneProblems    []string
@@ -268,7 +278,8 @@ func New(cfg Config, logger *logrus.Logger) (*Collector, error) {
 		reconnectCh:        make(chan struct{}, 1),
 		analyzerReady:      newAnalyzerReadiness(cfg.ReadyzAnalyzerGrace),
 		signalQueue:        make(chan *apiv1.Signal, max(cfg.SignalQueueSize, 10000)), // Ring buffer default 10k
-		synCacheTTL:        60 * time.Second,                                          // TTL for SYN timestamp cache
+		ruleReports:        make(chan *apiv1.Signal, ruleReportQueue),
+		synCacheTTL:        60 * time.Second, // TTL for SYN timestamp cache
 		synCacheEnabled:    cfg.Mode != ebpf.ModeScrub,
 		prevICMPRates:      make(map[uint32]prevRate),
 		prevUDPRates:       make(map[uint32]prevRate),
@@ -346,7 +357,8 @@ func (c *Collector) Start(ctx context.Context) error {
 		HandshakeLRU: c.Config.ScrubHandshakeLRU,
 		Connections:  c.Config.ScrubConnections,
 
-		ConnectionFloodPPS: c.Config.ScrubConnectionFloodPPS,
+		ConnectionFloodPPS:    c.Config.ScrubConnectionFloodPPS,
+		ConnectionCountSample: c.Config.ScrubConnectionCountSample,
 
 		HandshakeSample:   c.Config.ScrubHandshakeSample,
 		FingerprintSample: c.Config.FingerprintSample,
@@ -386,6 +398,7 @@ func (c *Collector) Start(ctx context.Context) error {
 			c.Logger.WithFields(logrus.Fields{
 				"connections":  cs.Connections,
 				"seen_packets": cs.SeenPackets(),
+				"count_sample": max(int(c.Config.ScrubConnectionCountSample), 1),
 				"est_memory":   fmt.Sprintf("%.0f MiB", float64(cs.EstimatedBytes())/(1<<20)),
 			}).Info("Tracking connections for destinations with an UNESTABLISHED rule")
 		}
@@ -2244,42 +2257,48 @@ func (c *Collector) signalSender() {
 		case <-depthTicker.C:
 			metrics.SPOEQueueDepth.Set(float64(len(c.signalQueue)))
 		case signal := <-c.signalQueue:
-			if !c.connected.Load() {
-				c.Logger.Debug("Not connected to analyzer, skipping signal")
-				continue // Not connected, skip
-			}
-
-			// Copy the stream reference under the lock, then send
-			// outside of it. Holding c.mu across the (potentially
-			// blocking) Send() call would also block connectToAnalyzer
-			// and Stop() from acquiring the same mutex, preventing any
-			// reconnect from ever happening while a send is stuck.
-			c.mu.Lock()
-			stream := c.signalStream
-			c.mu.Unlock()
-			if stream == nil {
-				continue
-			}
-
-			start := time.Now()
-			if err := c.sendSignalWithTimeout(stream, signal, signalSendTimeout); err != nil {
-				c.Logger.WithError(err).Warn("Failed to send signal to analyzer")
-				if errors.Is(err, errSignalSendTimedOut) {
-					// The stream appears stuck (e.g. analyzer stopped
-					// reading). Tear down the connection so
-					// manageAnalyzerConnection redials immediately
-					// instead of silently backlogging the queue.
-					c.resetAnalyzerConnection()
-				}
-			} else if c.Logger.IsLevelEnabled(logrus.DebugLevel) {
-				c.Logger.WithFields(logrus.Fields{
-					"type": signal.Type.String(),
-					"ip":   net.IP(signal.Ip).String(),
-				}).Debug("Signal sent to analyzer")
-			}
-			metrics.SPOEProcessingLatency.Observe(time.Since(start).Seconds())
+			c.sendQueued(signal)
+		case signal := <-c.ruleReports:
+			c.sendQueued(signal)
 		}
 	}
+}
+
+func (c *Collector) sendQueued(signal *apiv1.Signal) {
+	if !c.connected.Load() {
+		c.Logger.Debug("Not connected to analyzer, skipping signal")
+		return // Not connected, skip
+	}
+
+	// Copy the stream reference under the lock, then send
+	// outside of it. Holding c.mu across the (potentially
+	// blocking) Send() call would also block connectToAnalyzer
+	// and Stop() from acquiring the same mutex, preventing any
+	// reconnect from ever happening while a send is stuck.
+	c.mu.Lock()
+	stream := c.signalStream
+	c.mu.Unlock()
+	if stream == nil {
+		return
+	}
+
+	start := time.Now()
+	if err := c.sendSignalWithTimeout(stream, signal, signalSendTimeout); err != nil {
+		c.Logger.WithError(err).Warn("Failed to send signal to analyzer")
+		if errors.Is(err, errSignalSendTimedOut) {
+			// The stream appears stuck (e.g. analyzer stopped
+			// reading). Tear down the connection so
+			// manageAnalyzerConnection redials immediately
+			// instead of silently backlogging the queue.
+			c.resetAnalyzerConnection()
+		}
+	} else if c.Logger.IsLevelEnabled(logrus.DebugLevel) {
+		c.Logger.WithFields(logrus.Fields{
+			"type": signal.Type.String(),
+			"ip":   net.IP(signal.Ip).String(),
+		}).Debug("Signal sent to analyzer")
+	}
+	metrics.SPOEProcessingLatency.Observe(time.Since(start).Seconds())
 }
 
 var errSignalSendTimedOut = errors.New("timed out sending signal to analyzer")

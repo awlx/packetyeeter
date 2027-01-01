@@ -222,6 +222,18 @@ func (s *ruleStore) replaceLocked(scope string, rules map[string]*apiv1.Rule, no
 	return nil
 }
 
+// has returns which of the wire ids are held rules.
+func (s *ruleStore) has(ids []string) []bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([]bool, len(ids))
+	for i, id := range ids {
+		scope, _, _ := strings.Cut(id, ruleScopeSep)
+		_, out[i] = s.scopes[scope][id]
+	}
+	return out
+}
+
 // desired returns the rules every scrub collector should hold now. Expired
 // rules are dropped from the store, since a collector rejects a delta that
 // contains one. When the analyzer is not enforcing (-dry-run or the kill
@@ -288,10 +300,17 @@ func (a *Analyzer) ListRules(_ context.Context, req *apiv1.ListRulesRequest) (*a
 	if err := a.checkRuleAccess(); err != nil {
 		return nil, err
 	}
-	return &apiv1.ListRulesResponse{
+	resp := &apiv1.ListRulesResponse{
 		RuleSets:  a.rules.list(req.GetScope(), time.Now()),
 		Enforcing: a.Enforcing(),
-	}, nil
+	}
+	if req.GetIncludeCounters() {
+		var err error
+		if resp.Counters, err = a.listRuleCounters(resp.RuleSets); err != nil {
+			return nil, status.Error(codes.Internal, err.Error())
+		}
+	}
+	return resp, nil
 }
 
 // UpdateRules changes single rules of one scope.

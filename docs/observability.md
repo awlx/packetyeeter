@@ -282,7 +282,7 @@ with `-enable-watch-api`.
 - `packetyeeter_watch_subscribers` (gauge): connected subscribers.
 - `packetyeeter_watch_published_total{kind}` (counter): decisions published,
   once per decision whether or not anyone is subscribed. `kind` is `command`,
-  `campaign` or `fingerprint`.
+  `campaign`, `fingerprint` or `rule_counters`.
 - `packetyeeter_watch_dropped_total` (counter): decisions dropped, oldest
   first, because a subscriber's buffer was full. Any increase means a
   controller is missing decisions; it is summed over subscribers.
@@ -433,14 +433,16 @@ time:
   goes on from the previous loss.
 - `packetyeeter_scrub_rule_matches_total{action}` (counter): packets matching a
   runtime rule, by its action (`drop`, `rate_limit`, `pass`,
-  `drop_unestablished`, `count_unestablished`). Rate-limited
+  `drop_unestablished`, `count_unestablished`; the last is an estimate with
+  `-scrub-connection-count-sample`). Rate-limited
   packets count whether or not they were over the rate, and also when the
   allowlist exempts them from it. Packets from a blocked source may count as
   blocked instead (incident reason `blocked_ip` or `policy_block`) when more
   than 4 rules cover the destination, because the source is then checked first;
   a `pass` rule still wins. Rule drops (and, in
   monitor mode, would-be drops) are also logged as incidents with reason
-  `rule_match`, sampled like all incidents.
+  `rule_match`, sampled like all incidents. For exact packets and bytes per rule,
+  matched and dropped, see [rule counters](operations.md#rule-counters).
 - `packetyeeter_scrub_settings_overridden` (gauge): built-in filter settings
   that currently differ from the collector's startup flags (see
   [built-in filter settings](operations.md#built-in-filter-settings)).
@@ -517,6 +519,9 @@ With `-scrub-connections` above 0 (see
     remembered from now on.
   - `unestablished`: of no known connection; dropped or only counted, as the
     rule says.
+  With `-scrub-connection-count-sample N`, `known` and `unestablished` are
+  estimates in steps of N where the rules only count. `admitted` is not scaled
+  up.
 
 ## Collector policy counters
 

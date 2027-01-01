@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	apiv1 "PacketYeeter/api/proto/v1"
@@ -150,8 +151,8 @@ func wireExpiry(m map[string]time.Time) map[string]*timestamppb.Timestamp {
 	return out
 }
 
-// scrubStatusReport keeps the status encoded, which takes about half the
-// memory.
+// scrubStatusReport keeps a status, or rule counters, encoded, which takes about
+// half the memory.
 type scrubStatusReport struct {
 	encoded []byte
 	at      time.Time
@@ -217,15 +218,19 @@ func cutText(s string) string {
 	return strings.ToValidUTF8(s[:maxScrubStatusText], "") + "..."
 }
 
-// storeScrubStatus keeps report as the last one of cs, unless the reports of
-// all streams would then take too much memory.
 func (a *Analyzer) storeScrubStatus(cs *collectorStream, report *scrubStatusReport) error {
+	return a.storeReport(cs, report, func(cs *collectorStream) *atomic.Pointer[scrubStatusReport] { return &cs.status })
+}
+
+// storeReport keeps report as the last one of its kind of cs, unless those of
+// all streams would then take too much memory.
+func (a *Analyzer) storeReport(cs *collectorStream, report *scrubStatusReport, kind func(*collectorStream) *atomic.Pointer[scrubStatusReport]) error {
 	a.statusMu.Lock()
 	defer a.statusMu.Unlock()
 	total := len(report.encoded)
 	a.collectorsMu.RLock()
 	for _, other := range a.collectors {
-		if r := other.status.Load(); r != nil && other != cs {
+		if r := kind(other).Load(); r != nil && other != cs {
 			total += len(r.encoded)
 		}
 	}
@@ -233,7 +238,7 @@ func (a *Analyzer) storeScrubStatus(cs *collectorStream, report *scrubStatusRepo
 	if total > maxScrubStatusTotal {
 		return errors.New("the reports of all collectors take too much memory")
 	}
-	cs.status.Store(report)
+	kind(cs).Store(report)
 	return nil
 }
 

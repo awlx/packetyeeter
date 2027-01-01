@@ -29,7 +29,7 @@ func main() {
 		readyzAnalyzer  = flag.Duration("readyz-analyzer-grace", collector.DefaultReadyzAnalyzerGrace, "Scrub mode: >0 makes /readyz require the analyzer stream, staying ready this long after it breaks; 0 = analyzer only reported as degraded")
 		hsTimeout       = flag.Duration("handshake-timeout", collector.DefaultHandshakeTimeout, "How long a SYN may go without the client's ACK before it is reported as an incomplete handshake")
 		slowPathPPS     = flag.Uint("scrub-slow-path-pps", collector.DefaultScrubSlowPathPPS, "Scrub mode: max packets/s handed to the kernel slow path across all CPUs, excess dropped (0 = unlimited)")
-		fpInterval      = flag.Duration("fingerprint-interval", collector.DefaultFingerprintInterval, "Scrub mode: how often per-destination traffic fingerprints are sent to the analyzer (0 = off)")
+		fpInterval      = flag.Duration("fingerprint-interval", collector.DefaultFingerprintInterval, "Scrub mode: how often per-destination traffic fingerprints and rule counters are sent to the analyzer (0 = no fingerprints, rule counters every 10s)")
 		fpTop           = flag.Int("fingerprint-top", collector.DefaultFingerprintTop, "Scrub mode: fingerprint buckets sent per destination and interval, busiest first")
 		synCookies      = flag.String("scrub-syn-cookies", "off", "Scrub mode: answer SYNs from unverified sources with a SYN cookie instead of forwarding them: off, auto (only destinations over -scrub-syn-cookie-syn-pps) or on. Linux 6.0+")
 		synCookieStyle  = flag.String("scrub-syn-cookie-style", "oos", "Scrub mode: oos (out-of-sequence SYN-ACK; the client's RST verifies it and its SYN retry passes) or reset (valid SYN-ACK; the client's ACK verifies it and the node resets that connection)")
@@ -40,6 +40,7 @@ func main() {
 		handshakeLRU    = flag.String("scrub-handshake-lru", "auto", "Scrub mode: LRU lists of the handshake maps: auto (per-CPU, sized for the online CPUs; common when that needs over 1M entries), percpu or common")
 		connections     = flag.Uint("scrub-connections", 0, "Scrub mode: TCP connections remembered per address family, so that DROP_UNESTABLISHED rules can drop packets of no known connection, e.g. 262144 (about 82 MiB); 0 = off")
 		connFloodPPS    = flag.Uint("scrub-connection-flood-pps", ebpf.DefaultConnectionFloodPPS, "Scrub mode: with -scrub-connections, the largest flood in packets/s during which connections that were already open are still learned; costs 8 bytes per packet, rounded up to a power of two")
+		connSample      = flag.Uint("scrub-connection-count-sample", 1, "Scrub mode: with -scrub-connections, judge one in this many packets for destinations whose UNESTABLISHED rules only count, and scale the counts up; connections are learned more slowly. A power of two up to 1024 (1 = all)")
 		handshakeSample = flag.Uint("scrub-handshake-sample", 1, "Scrub mode: track one in this many TCP handshakes and scale the reports up; a power of two up to 1024 (1 = all)")
 		fpSample        = flag.Uint("fingerprint-sample", 1, "Scrub mode: count one in this many packets in the fingerprints and scale the counts up; a power of two up to 1024 (1 = all)")
 		fpDropSample    = flag.Uint("fingerprint-drop-sample", 1, "Scrub mode: like -fingerprint-sample, for dropped packets; the higher of the two applies to them (1 = as -fingerprint-sample)")
@@ -153,7 +154,8 @@ func main() {
 		ScrubHandshakeLRU: hsLRU,
 		ScrubConnections:  uint32(min(*connections, math.MaxUint32)),
 
-		ScrubConnectionFloodPPS: uint32(min(*connFloodPPS, math.MaxUint32)),
+		ScrubConnectionFloodPPS:    uint32(min(*connFloodPPS, math.MaxUint32)),
+		ScrubConnectionCountSample: uint32(min(*connSample, math.MaxUint32)),
 
 		ScrubHandshakeSample: uint32(min(*handshakeSample, math.MaxUint32)),
 		FingerprintSample:    uint32(min(*fpSample, math.MaxUint32)),

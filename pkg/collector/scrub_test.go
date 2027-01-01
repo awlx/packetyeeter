@@ -66,10 +66,14 @@ func TestValidateModeConfig(t *testing.T) {
 			c.SynCookieMaxPPS = 100
 			c.SynCookieTotalSynPPS = 100
 		}, true, 5},
-		"host with connections": {func(c *Config) { host(c); c.ScrubConnections = 262144 }, false, 0},
-		"connections":           {func(c *Config) { c.ScrubConnections = 262144 }, true, 0},
-		"too few connections":   {func(c *Config) { c.ScrubConnections = 10 }, false, 0},
-		"syn cookies on":        {func(c *Config) { c.SynCookies = ebpf.SynCookiesOn; c.SynCookieTTL = time.Minute }, true, 0},
+		"host with connections":            {func(c *Config) { host(c); c.ScrubConnections = 262144 }, false, 0},
+		"connections":                      {func(c *Config) { c.ScrubConnections = 262144 }, true, 0},
+		"too few connections":              {func(c *Config) { c.ScrubConnections = 10 }, false, 0},
+		"count sample":                     {func(c *Config) { c.ScrubConnections = 262144; c.ScrubConnectionCountSample = 16 }, true, 0},
+		"count sample 12":                  {func(c *Config) { c.ScrubConnections = 262144; c.ScrubConnectionCountSample = 12 }, false, 0},
+		"count sample without connections": {func(c *Config) { c.ScrubConnectionCountSample = 16 }, true, 1},
+		"host with count sample":           {func(c *Config) { host(c); c.ScrubConnectionCountSample = 16 }, true, 1},
+		"syn cookies on":                   {func(c *Config) { c.SynCookies = ebpf.SynCookiesOn; c.SynCookieTTL = time.Minute }, true, 0},
 		"syn cookies auto": {func(c *Config) {
 			c.SynCookies = ebpf.SynCookiesAuto
 			c.SynCookieSynPPS = 1

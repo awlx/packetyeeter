@@ -28,6 +28,9 @@ type editAnalyzer struct {
 
 func (f *editAnalyzer) ListRules(_ context.Context, req *apiv1.ListRulesRequest) (*apiv1.ListRulesResponse, error) {
 	resp := proto.Clone(f.list).(*apiv1.ListRulesResponse)
+	if !req.GetIncludeCounters() {
+		resp.Counters = nil
+	}
 	resp.RuleSets = slices.DeleteFunc(resp.RuleSets, func(rs *apiv1.RuleSet) bool {
 		return req.GetScope() != "" && rs.GetScope() != req.GetScope()
 	})
@@ -88,6 +91,39 @@ func TestRulesList(t *testing.T) {
 	}
 	if got := f.pushedSets(); len(got) != 1 || !proto.Equal(got[0], f.list.RuleSets[0]) {
 		t.Fatalf("pushed back %v", got)
+	}
+}
+
+func TestRulesListCounters(t *testing.T) {
+	rule := func(id string, a apiv1.RuleAction) *apiv1.Rule {
+		return &apiv1.Rule{Id: id, DstPrefix: "192.0.2.0/24", Action: a}
+	}
+	f := &editAnalyzer{list: &apiv1.ListRulesResponse{
+		RuleSets: []*apiv1.RuleSet{{Scope: "a", Rules: []*apiv1.Rule{
+			rule("dns", apiv1.RuleAction_RULE_ACTION_DROP),
+			rule("new", apiv1.RuleAction_RULE_ACTION_DROP),
+			rule("tune", apiv1.RuleAction_RULE_ACTION_TUNE),
+		}}},
+		Counters: []*apiv1.ScrubRuleCounters{
+			{CollectorId: "x", Rules: []*apiv1.RuleCounters{{Scope: "a", RuleId: "dns", MatchedPackets: 10, MatchedBytes: 100, DroppedPackets: 10, DroppedBytes: 100}}},
+			{CollectorId: "y", DryRun: true, Rules: []*apiv1.RuleCounters{{Scope: "a", RuleId: "dns", MatchedPackets: 5, MatchedBytes: 50}}},
+		},
+	}}
+	serve(t, f)
+
+	_, out, _ := run(rulesCLI, sub("list")...)
+	if strings.Contains(out, "matched") || strings.Contains(out, "counters") {
+		t.Errorf("counters shown without -counters:\n%s", out)
+	}
+	_, out, errOut := run(rulesCLI, sub("list", "-counters")...)
+	contains(t, out, "matched 15 packets (150 bytes), dropped 10 packets (100 bytes) on 2 collector(s); 1 of them in -dry-run, which drops nothing\n")
+	if n := strings.Count(out, "no counters reported"); n != 1 {
+		t.Errorf("%d rules without counters, want only the new one:\n%s%s", n, out, errOut)
+	}
+	_, out, _ = run(rulesCLI, sub("list", "-counters", "-json", "-scope", "a")...)
+	resp := &apiv1.ListRulesResponse{}
+	if err := protojson.Unmarshal([]byte(out), resp); err != nil || len(resp.GetCounters()) != 2 {
+		t.Errorf("json: %v, %v", err, resp)
 	}
 }
 

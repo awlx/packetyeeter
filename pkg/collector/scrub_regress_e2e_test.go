@@ -61,15 +61,15 @@ func regressSetup(t *testing.T, outVar string) regressEnv {
 	return regressEnv{outside: os.Getenv("YEET_REGRESS_OUTSIDE"), inside: os.Getenv("YEET_REGRESS_INSIDE"), out: f}
 }
 
-func (e regressEnv) load(t *testing.T, cookies bool) *pyebpf.Loader {
+func (e regressEnv) load(t *testing.T, cookies bool, connections uint32) *pyebpf.Loader {
 	t.Helper()
 	cfg := pyebpf.LoaderConfig{
 		Mode: pyebpf.ModeScrub, Interface: e.outside, InsideIface: e.inside,
-		Fingerprints: true, SynCookies: cookies,
+		Fingerprints: true, SynCookies: cookies, Connections: connections, ConnectionFloodPPS: pyebpf.DefaultConnectionFloodPPS,
 	}
 	// By name, because the base commit may not have the fields.
 	if os.Getenv("YEET_REGRESS_SAMPLING") != "" {
-		for name, v := range map[string]any{"HandshakeMinSYNs": uint32(24), "HandshakeMaxAge": 4 * time.Second, "FingerprintDropSample": uint32(16)} {
+		for name, v := range map[string]any{"HandshakeMinSYNs": uint32(24), "HandshakeMaxAge": 4 * time.Second, "FingerprintDropSample": uint32(16), "ConnectionCountSample": uint32(16)} {
 			if f := reflect.ValueOf(&cfg).Elem().FieldByName(name); f.IsValid() {
 				f.Set(reflect.ValueOf(v))
 			}
@@ -227,6 +227,19 @@ func regressRules(r *rand.Rand, n int) []*apiv1.Rule {
 	return rules
 }
 
+// countRules has a counting rule for every prefix of regressRules, before most of
+// its rules.
+func countRules() []*apiv1.Rule {
+	var rules []*apiv1.Rule
+	for _, dst := range []string{"198.18.0.10/32", "198.18.0.0/24", "198.18.0.0/16", "2001:db8:18::10/128", "2001:db8:18::/48"} {
+		rules = append(rules, &apiv1.Rule{
+			Id: "count " + dst, Priority: 1, DstPrefix: dst, Protocols: []uint32{6}, ExpiresAt: timestamppb.New(time.Now().Add(time.Hour)),
+			Action: apiv1.RuleAction_RULE_ACTION_COUNT_UNESTABLISHED,
+		})
+	}
+	return rules
+}
+
 // regressPacket builds one frame, valid or not. Every random draw happens on
 // both sides in the same order.
 func regressPacket(r *rand.Rand) []byte {
@@ -293,6 +306,7 @@ func TestScrubRegressTrace(t *testing.T) {
 	for _, c := range []struct {
 		name                        string
 		sources, rules, monitor, sc bool
+		count                       bool // connections are tracked and ACKs counted
 	}{
 		{name: "bare"},
 		{name: "sources", sources: true},
@@ -300,9 +314,14 @@ func TestScrubRegressTrace(t *testing.T) {
 		{name: "sources+rules", sources: true, rules: true},
 		{name: "sources+rules+monitor", sources: true, rules: true, monitor: true},
 		{name: "sources+rules+cookies", sources: true, rules: true, sc: true},
+		{name: "sources+rules+cookies+count", sources: true, rules: true, sc: true, count: true},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			l := env.load(t, c.sc)
+			connections := uint32(0)
+			if c.count {
+				connections = 65536
+			}
+			l := env.load(t, c.sc, connections)
 			m := l.GetMaps()
 			prog := l.Program("xdp_scrub")
 			if c.sources {
@@ -318,11 +337,16 @@ func TestScrubRegressTrace(t *testing.T) {
 			}
 			ready(t, m)
 			e := newRuleEngine(m)
+			e.conns = c.count
 			r := rand.New(rand.NewSource(7))
 			verdicts := map[uint32]int{}
 			for i := range packets {
 				if c.rules && i%4000 == 0 {
-					if _, err := e.Apply(&apiv1.RuleSetDelta{Replace: true, Upsert: regressRules(r, 5+r.Intn(20))}, time.Now()); err != nil {
+					rules := regressRules(r, 5+r.Intn(20))
+					if c.count {
+						rules = append(rules, countRules()...)
+					}
+					if _, err := e.Apply(&apiv1.RuleSetDelta{Replace: true, Upsert: rules}, time.Now()); err != nil {
 						t.Fatal(err)
 					}
 				}
@@ -350,6 +374,15 @@ func TestScrubRegressTrace(t *testing.T) {
 				t.Fatal(err)
 			}
 			fmt.Fprintf(env.out, "%s stats %+v\n", c.name, st)
+			if c.count {
+				cs, err := m.ReadConnectionStats()
+				if err != nil {
+					t.Fatal(err)
+				}
+				if cs[0][2] == 0 || cs[1][2] == 0 {
+					t.Fatalf("no packets counted: %v", cs)
+				}
+			}
 			for _, hm := range []*ebpf.Map{m.PendingHandshakes, m.PendingHandshakesV6, m.BadFlags, m.BadFlagsV6} {
 				n := 0
 				for key, err := hm.NextKeyBytes(nil); key != nil || err != nil; key, err = hm.NextKeyBytes(key) {
@@ -384,6 +417,7 @@ type speedCase struct {
 	pkt              []byte
 	warm             int // packets before measuring, to fill LRU maps
 	control          bool
+	connections      uint32 // tracked, and the packets get random ports and sequence numbers
 	seed             func(t *testing.T, m *pyebpf.Maps)
 }
 
@@ -398,7 +432,9 @@ func speedRules(t *testing.T, m *pyebpf.Maps, edit func(i uint32, r *apiv1.Rule)
 		edit(i, r)
 		rules = append(rules, r)
 	}
-	if _, err := newRuleEngine(m).Apply(&apiv1.RuleSetDelta{Replace: true, Upsert: rules}, time.Now()); err != nil {
+	e := newRuleEngine(m)
+	e.conns = true
+	if _, err := e.Apply(&apiv1.RuleSetDelta{Replace: true, Upsert: rules}, time.Now()); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -425,6 +461,16 @@ func speedCases() []speedCase {
 		}
 	}
 	const pool, dsts, flood = 0xffff, 0xf, 0xffffff
+	// Forwarding, counting and dropping the same ACK flood: what COUNT_UNESTABLISHED costs.
+	acks := func(name string, action apiv1.RuleAction) speedCase {
+		c := speedCase{name: name, cpus: 4, srcMask: flood, pkt: tcp(tcpACK), connections: 262144}
+		if action != 0 {
+			c.seed = func(t *testing.T, m *pyebpf.Maps) {
+				speedRules(t, m, func(_ uint32, r *apiv1.Rule) { r.Protocols, r.Action = []uint32{6}, action }, 1)
+			}
+		}
+		return c
+	}
 	return []speedCase{
 		{name: "control", cpus: 1, srcMask: pool, dstMask: dsts, pkt: udp, control: true},
 		{name: "clean-udp", cpus: 1, srcMask: pool, dstMask: dsts, pkt: udp},
@@ -452,6 +498,9 @@ func speedCases() []speedCase {
 			block("11.0.0.5")(t, m)
 			speedRules(t, m, missSource, 32)
 		}},
+		acks("ack-flood-no-rule", 0),
+		acks("ack-flood-count", apiv1.RuleAction_RULE_ACTION_COUNT_UNESTABLISHED),
+		acks("ack-flood-drop", apiv1.RuleAction_RULE_ACTION_DROP_UNESTABLISHED),
 	}
 }
 
@@ -460,7 +509,7 @@ func TestScrubRegressSpeed(t *testing.T) {
 	const packets, rounds = 400000, 5
 	for _, c := range speedCases() {
 		t.Run(c.name, func(t *testing.T) {
-			l := env.load(t, false)
+			l := env.load(t, false, c.connections)
 			m := l.GetMaps()
 			if err := newRuleEngineReset(m); err != nil {
 				t.Fatal(err)
@@ -474,11 +523,11 @@ func TestScrubRegressSpeed(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			noCall := uint32(0)
+			noCall, randomTCP := uint32(0), min(c.connections, 1)
 			if c.control {
 				noCall = 1
 			}
-			for name, v := range map[string]uint32{"src_base": 11 << 24, "src_mask": c.srcMask, "dst_base": 0xc6120000, "dst_mask": c.dstMask, "port_mask": c.portMask, "no_call": noCall} {
+			for name, v := range map[string]uint32{"src_base": 11 << 24, "src_mask": c.srcMask, "dst_base": 0xc6120000, "dst_mask": c.dstMask, "port_mask": c.portMask, "no_call": noCall, "random_tcp": randomTCP} {
 				if err := spec.Variables[name].Set(v); err != nil {
 					t.Fatal(err)
 				}
