@@ -61,11 +61,12 @@ func ParseSynCookieStyle(s string) (SynCookieStyle, error) {
 // config_map indices and values, mirroring CONFIG_KEY_SC_* and SC_* in
 // protector.bpf.c.
 const (
-	configKeySCMode   uint32 = 7
-	configKeySCSynPPS uint32 = 8
-	configKeySCTTL    uint32 = 9
-	configKeySCStyle  uint32 = 10
-	configKeySCMaxPPS uint32 = 11
+	configKeySCMode     uint32 = 7
+	configKeySCSynPPS   uint32 = 8
+	configKeySCTTL      uint32 = 9
+	configKeySCStyle    uint32 = 10
+	configKeySCMaxPPS   uint32 = 11
+	configKeySCTotalPPS uint32 = 15
 
 	scModeAuto uint32 = 1
 	scModeOn   uint32 = 2
@@ -75,7 +76,7 @@ const (
 )
 
 // SynCookieEventNames is indexed like SC_EV_* in protector.bpf.c.
-var SynCookieEventNames = []string{"challenge", "dry_run", "valid", "invalid", "passed", "unsupported", "error", "activated", "suppressed"}
+var SynCookieEventNames = []string{"challenge", "dry_run", "valid", "invalid", "passed", "unsupported", "error", "activated", "suppressed", "activated_all"}
 
 // SynCookieConfig is written to config_map once the program is loaded.
 type SynCookieConfig struct {
@@ -84,7 +85,11 @@ type SynCookieConfig struct {
 	// SynPPS is the node-wide SYN rate per destination that activates
 	// challenges in auto mode.
 	SynPPS uint32
-	TTL    time.Duration
+	// TotalSynPPS is the node-wide SYN rate to all destinations together,
+	// without those over SynPPS, that makes auto mode challenge all of them
+	// (0 = off).
+	TotalSynPPS uint32
+	TTL         time.Duration
 	// MaxPPS caps challenges sent per second across all CPUs (0 = unlimited).
 	MaxPPS uint32
 }
@@ -119,10 +124,11 @@ func synCookieConfigValues(cfg SynCookieConfig, cpus int) (map[uint32]uint32, er
 	return map[uint32]uint32{
 		configKeySCMode: mode,
 		// RSS spreads a random-source flood evenly, so each CPU sees its share.
-		configKeySCSynPPS: scrubSlowPathPerCPU(cfg.SynPPS, cpus),
-		configKeySCTTL:    uint32(ttl),
-		configKeySCStyle:  style,
-		configKeySCMaxPPS: cfg.MaxPPS, // one budget shared by all CPUs
+		configKeySCSynPPS:   scrubSlowPathPerCPU(cfg.SynPPS, cpus),
+		configKeySCTTL:      uint32(ttl),
+		configKeySCStyle:    style,
+		configKeySCMaxPPS:   cfg.MaxPPS,                                 // one budget shared by all CPUs
+		configKeySCTotalPPS: scrubSlowPathPerCPU(cfg.TotalSynPPS, cpus), // 0 stays 0: off
 	}, nil
 }
 
@@ -133,7 +139,7 @@ func (m *Maps) SetSynCookies(cfg SynCookieConfig) error {
 	if m.ConfigMap == nil {
 		return errors.New("config_map not loaded")
 	}
-	return m.putSynCookies(cfg, configKeySCSynPPS, configKeySCTTL, configKeySCStyle, configKeySCMaxPPS, configKeySCMode)
+	return m.putSynCookies(cfg, configKeySCSynPPS, configKeySCTotalPPS, configKeySCTTL, configKeySCStyle, configKeySCMaxPPS, configKeySCMode)
 }
 
 func (m *Maps) putSynCookies(cfg SynCookieConfig, keys ...uint32) error {
@@ -164,7 +170,7 @@ func (m *Maps) DisableSynCookies(cfg SynCookieConfig) error {
 		return err
 	}
 	cfg.Mode = SynCookiesOn // only for its checks; the mode is not written
-	return m.putSynCookies(cfg, configKeySCSynPPS, configKeySCTTL, configKeySCStyle, configKeySCMaxPPS)
+	return m.putSynCookies(cfg, configKeySCSynPPS, configKeySCTotalPPS, configKeySCTTL, configKeySCStyle, configKeySCMaxPPS)
 }
 
 // SynCookieStats is syncookie_stats summed over CPUs, [family][event].

@@ -332,12 +332,13 @@ struct {
 //   4 = UDP/IPv6 fragment mode (see CONFIG_KEY_UDP_FRAG_MODE)
 //   5 = scrub mode: per-CPU slow-path packets per second (0 = unlimited)
 //   6 = scrub mode: fingerprint generation (0 = off; parity selects the map)
-//   7-11 = scrub mode: SYN cookies (see CONFIG_KEY_SC_*)
+//   7-11, 15 = scrub mode: SYN cookies (see CONFIG_KEY_SC_*)
 //   12 = do not check TCP flags (nonzero = off)
 //   13 = scrub mode: tables known to be empty (see SCRUB_EMPTY_*)
+//   14 = scrub mode: rules (see CONFIG_KEY_SCRUB_RULES)
 struct {
     __uint(type, BPF_MAP_TYPE_ARRAY);
-    __uint(max_entries, 15);
+    __uint(max_entries, 16);
     __type(key, __u32);
     __type(value, __u32);
 } config_map SEC(".maps");
@@ -3171,6 +3172,7 @@ volatile const __u32 scrub_syncookies = 0;
 #define CONFIG_KEY_SC_TTL     9   // seconds a source stays verified
 #define CONFIG_KEY_SC_STYLE   10
 #define CONFIG_KEY_SC_MAX_PPS 11  // challenges per second, all CPUs together (0 = unlimited)
+#define CONFIG_KEY_SC_TOTAL_PPS 15 // auto mode: SYNs per second, per CPU, to all quiet destinations (0 = off)
 
 #define SC_MODE_AUTO 1
 #define SC_MODE_ON   2
@@ -3192,11 +3194,13 @@ volatile const __u32 scrub_syncookies = 0;
 #define SC_EV_ERROR       6
 #define SC_EV_ACTIVATED   7
 #define SC_EV_SUPPRESSED  8
-#define SC_EVENTS         9
+#define SC_EV_ACTIVATED_ALL 9
+#define SC_EVENTS         10
 
 #define SC_VERIFIED_SIZE  262144
 #define SC_DST_SLOT_BITS  13
 #define SC_DST_SLOTS      (1 << SC_DST_SLOT_BITS)
+#define SC_ALL_SLOT       SC_DST_SLOTS // one more slot, for all destinations together
 #define SC_HOLD_NS        (30ULL * 1000000000ULL)
 #define SC_SEC_NS         1000000000ULL
 
@@ -3249,7 +3253,7 @@ struct sc_rate {
 // only makes a destination share its neighbour's flood state.
 struct {
     __uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
-    __uint(max_entries, SC_DST_SLOTS);
+    __uint(max_entries, SC_DST_SLOTS + 1);
     __type(key, __u32);
     __type(value, struct sc_rate);
 } syncookie_syn_rate SEC(".maps");
@@ -3258,7 +3262,7 @@ struct {
 // a flood counted on one CPU protects the destination on all of them.
 struct {
     __uint(type, BPF_MAP_TYPE_ARRAY);
-    __uint(max_entries, SC_DST_SLOTS);
+    __uint(max_entries, SC_DST_SLOTS + 1);
     __type(key, __u32);
     __type(value, __u64);
 } syncookie_active SEC(".maps");
@@ -3283,16 +3287,13 @@ static __always_inline __u32 sc_cfg(__u32 key) {
     return v ? *v : 0;
 }
 
-static __always_inline int sc_active(struct rule_pkt *p, int syn, __u64 now) {
-    __u32 mode = p->sc_mode ? p->sc_mode - 1 : sc_cfg(CONFIG_KEY_SC_MODE);
-    if (mode == SC_MODE_ON)
-        return 1;
-    if (mode != SC_MODE_AUTO)
-        return 0;
-    __u32 slot = ((p->dst[0] ^ p->dst[1] ^ p->dst[2] ^ p->dst[3]) * 0x9E3779B1u) >> (32 - SC_DST_SLOT_BITS);
+// Whether a slot is challenged now. A SYN counts towards limit, the slot's SYNs
+// per second and CPU, and starts or extends the challenges when it is over.
+static __always_inline int sc_slot_active(__u32 slot, int syn, __u32 limit, __u32 family, __u32 ev, __u64 now) {
     __u64 *until = bpf_map_lookup_elem(&syncookie_active, &slot);
     if (!until)
         return 0;
+    __u64 end = *(volatile __u64 *)until;
     if (syn) {
         struct sc_rate *r = bpf_map_lookup_elem(&syncookie_syn_rate, &slot);
         if (r) {
@@ -3302,14 +3303,33 @@ static __always_inline int sc_active(struct rule_pkt *p, int syn, __u64 now) {
                 r->count = 0;
             }
             // Extended at most once a second, since every CPU writes the slot.
-            if (++r->count > sc_cfg(CONFIG_KEY_SC_SYN_PPS) && *until + SC_SEC_NS < now + SC_HOLD_NS) {
-                if (*until <= now)
-                    sc_count(p->v6, SC_EV_ACTIVATED);
-                *until = now + SC_HOLD_NS;
+            // Of several CPUs at once only one does, so each start counts once;
+            // the others read what it wrote.
+            if (++r->count > limit && end + SC_SEC_NS < now + SC_HOLD_NS) {
+                __u64 old = __sync_val_compare_and_swap(until, end, now + SC_HOLD_NS);
+                if (old == end && end <= now)
+                    sc_count(family, ev);
+                end = old == end ? now + SC_HOLD_NS : old;
             }
         }
     }
-    return *until > now;
+    return end > now;
+}
+
+static __always_inline int sc_active(struct rule_pkt *p, int syn, __u64 now) {
+    __u32 mode = p->sc_mode ? p->sc_mode - 1 : sc_cfg(CONFIG_KEY_SC_MODE);
+    if (mode == SC_MODE_ON)
+        return 1;
+    if (mode != SC_MODE_AUTO)
+        return 0;
+    __u32 slot = ((p->dst[0] ^ p->dst[1] ^ p->dst[2] ^ p->dst[3]) * 0x9E3779B1u) >> (32 - SC_DST_SLOT_BITS);
+    if (sc_slot_active(slot, syn, sc_cfg(CONFIG_KEY_SC_SYN_PPS), p->v6, SC_EV_ACTIVATED, now))
+        return 1;
+    // A flood spread thinly over many destinations stays below the threshold of
+    // each. Only SYNs to slots that are not challenged on their own count here,
+    // so a flood on a few destinations does not challenge all the others.
+    __u32 total = sc_cfg(CONFIG_KEY_SC_TOTAL_PPS);
+    return total && sc_slot_active(SC_ALL_SLOT, syn, total, p->v6, SC_EV_ACTIVATED_ALL, now);
 }
 
 // When the challenge budget is next empty (GCRA theoretical arrival time).

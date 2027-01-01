@@ -17,6 +17,7 @@ import (
 	"net/netip"
 	"runtime"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -629,6 +630,373 @@ func TestScrubSynCookieAuto(t *testing.T) {
 			t.Fatalf("%s: quiet destination challenged", f.name)
 		}
 		wantEvents(t, m, f.client.Is6(), map[string]uint64{"challenge": 2, "activated": 1})
+	}
+}
+
+// A flood with few SYNs for each destination challenges all of them, and one
+// that its own threshold already stops does not.
+func TestScrubSynCookieAutoTotal(t *testing.T) {
+	pinCPU(t)
+	cpus, err := cebpf.PossibleCPU()
+	if err != nil {
+		t.Fatal(err)
+	}
+	const perDst, total = 2, 20
+	for _, f := range scFamilies {
+		cfg := ebpf.SynCookieConfig{Mode: ebpf.SynCookiesAuto, TTL: time.Minute, SynPPS: uint32(perDst * cpus), TotalSynPPS: uint32(total * cpus)}
+		m, prog := loadSynCookieScrub(t, cfg)
+		v6 := f.client.Is6()
+		// The time window is one second; stay inside one.
+		for time.Now().Nanosecond() > 300e6 {
+			time.Sleep(10 * time.Millisecond)
+		}
+		syn := tcpSeg{src: f.attacker, dst: f.dst, sport: 1, dport: 80, seq: 1, flags: tcpSYN}
+		for i := range 3 * total {
+			syn.sport = uint16(1000 + i)
+			if ret, _ := run(t, prog, syn.frame()); (ret == xdpTX) != (i >= perDst) {
+				t.Fatalf("%s: SYN %d to one destination verdict %d", f.name, i, ret)
+			}
+		}
+		challenged := uint64(3*total - perDst)
+		wantEvents(t, m, v6, map[string]uint64{"activated": 1, "challenge": challenged})
+
+		for i := range total { // perDst of them count already
+			syn.dst = syn.dst.Next()
+			if ret, _ := run(t, prog, syn.frame()); (ret == xdpTX) != (i >= total-perDst) {
+				t.Fatalf("%s: SYN to destination %d verdict %d", f.name, i, ret)
+			}
+		}
+		challenged += perDst
+		wantEvents(t, m, v6, map[string]uint64{"activated": 1, "activated_all": 1, "challenge": challenged})
+
+		// A client can verify itself at a destination with no SYNs so far.
+		client := tcpSeg{src: f.client, dst: syn.dst.Next(), sport: 3000, dport: 80, seq: 1, flags: tcpSYN}
+		_, ack, _ := runTX(t, prog, client)
+		rst := client
+		rst.seq, rst.flags = ack, tcpRST
+		if ret, _ := run(t, prog, rst.frame()); ret != xdpDrop || !verified(t, m, f.client) {
+			t.Fatalf("%s: answer verdict %d, verified %v", f.name, ret, verified(t, m, f.client))
+		}
+		if ret, _ := run(t, prog, client.frame()); ret == xdpDrop || ret == xdpTX {
+			t.Fatalf("%s: SYN from a verified source verdict %d", f.name, ret)
+		}
+
+		// A threshold of 0 ends the challenges at once, except where a
+		// destination is over its own.
+		cfg.TotalSynPPS = 0
+		if err := m.SetSynCookies(cfg); err != nil {
+			t.Fatal(err)
+		}
+		syn.dst = client.dst
+		for range total {
+			syn.dst = syn.dst.Next()
+			if ret, _ := run(t, prog, syn.frame()); ret == xdpDrop || ret == xdpTX {
+				t.Fatalf("%s: SYN challenged without a total threshold: %d", f.name, ret)
+			}
+		}
+		syn.dst = f.dst
+		runTX(t, prog, syn)
+	}
+}
+
+const scAllSlot = 1 << 13 // SC_ALL_SLOT
+
+// scActiveMap is syncookie_active: until when each slot is challenged.
+func scActiveMap(t *testing.T, prog *cebpf.Program) *cebpf.Map {
+	t.Helper()
+	info, err := prog.Info()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ids, ok := info.MapIDs()
+	if !ok {
+		t.Fatal("no map IDs")
+	}
+	for _, id := range ids {
+		m, err := cebpf.NewMapFromID(id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		mi, err := m.Info()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if mi.Name == "syncookie_activ" { // the kernel keeps 15 characters
+			t.Cleanup(func() { _ = m.Close() })
+			return m
+		}
+		_ = m.Close()
+	}
+	t.Fatal("no syncookie_active map")
+	return nil
+}
+
+func monotonicNS(t *testing.T) uint64 {
+	t.Helper()
+	var ts unix.Timespec
+	if err := unix.ClockGettime(unix.CLOCK_MONOTONIC, &ts); err != nil {
+		t.Fatal(err)
+	}
+	return uint64(ts.Nano())
+}
+
+// freshWindow waits for the start of a new one-second window of the program,
+// which counts from CLOCK_MONOTONIC.
+func freshWindow(t *testing.T) {
+	t.Helper()
+	time.Sleep(time.Duration(1e9-monotonicNS(t)%1e9) + time.Millisecond)
+}
+
+func setCPU(t *testing.T, cpu int) {
+	t.Helper()
+	var set unix.CPUSet
+	set.Set(cpu)
+	if err := unix.SchedSetaffinity(0, &set); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// scSpread returns SYNs of an unverified source, each to another destination.
+func scSpread(f scFamily) func() tcpSeg {
+	syn := tcpSeg{src: f.attacker, dst: f.dst, sport: 1000, dport: 80, seq: 1, flags: tcpSYN}
+	return func() tcpSeg {
+		syn.dst = syn.dst.Next()
+		return syn
+	}
+}
+
+// loadTotalScrub challenges all destinations from perCPU+1 SYNs on one CPU.
+func loadTotalScrub(t *testing.T, perCPU int) (*ebpf.Maps, *cebpf.Program) {
+	t.Helper()
+	cpus, err := cebpf.PossibleCPU()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return loadSynCookieScrub(t, ebpf.SynCookieConfig{Mode: ebpf.SynCookiesAuto, SynPPS: 1 << 31, TotalSynPPS: uint32(perCPU * cpus)})
+}
+
+// The total is split over CPUs. However uneven the load, challenges start no
+// later than at the total, and at the earliest once one CPU is over its share.
+func TestScrubSynCookieTotalUneven(t *testing.T) {
+	if runtime.NumCPU() < 2 {
+		t.Skip("needs two CPUs")
+	}
+	cpus, err := cebpf.PossibleCPU()
+	if err != nil {
+		t.Fatal(err)
+	}
+	const share = 20
+	for name, others := range map[string]int{"one CPU": 0, "uneven": share / 2, "others at their share": share} {
+		t.Run(name, func(t *testing.T) {
+			pinCPU(t)
+			_, prog := loadTotalScrub(t, share)
+			next := scSpread(scFamilies[0])
+			freshWindow(t)
+			sent := 0
+			for cpu := 1; cpu < runtime.NumCPU(); cpu++ {
+				setCPU(t, cpu)
+				for range others {
+					sent++
+					if ret, _ := run(t, prog, next().frame()); ret == xdpTX {
+						t.Fatalf("challenged on CPU %d within its share", cpu)
+					}
+				}
+			}
+			setCPU(t, 0)
+			for i := range share + 1 {
+				if ret, _ := run(t, prog, next().frame()); (ret == xdpTX) != (i == share) {
+					t.Fatalf("SYN %d on the busy CPU: verdict %d", i+1, ret)
+				}
+				sent++
+			}
+			if sent > share*cpus+1 {
+				t.Errorf("challenges started after %d SYNs, later than the total of %d", sent, share*cpus)
+			}
+			// One CPU over its share starts them for all.
+			setCPU(t, 1)
+			runTX(t, prog, next())
+		})
+	}
+}
+
+// IPv4 and IPv6 SYNs add up to one total, which challenges both.
+func TestScrubSynCookieTotalMixedFamilies(t *testing.T) {
+	pinCPU(t)
+	const share = 20
+	m, prog := loadTotalScrub(t, share)
+	next := []func() tcpSeg{scSpread(scFamilies[0]), scSpread(scFamilies[1])}
+	freshWindow(t)
+	for i := range share { // 10 of each: exactly the threshold
+		if ret, _ := run(t, prog, next[i%2]().frame()); ret == xdpTX || ret == xdpDrop {
+			t.Fatalf("SYN %d of %d: verdict %d, want it forwarded", i+1, share, ret)
+		}
+	}
+	runTX(t, prog, next[1]())
+	runTX(t, prog, next[0]())
+	wantEvents(t, m, false, map[string]uint64{"challenge": 1})
+	wantEvents(t, m, true, map[string]uint64{"challenge": 1, "activated_all": 1})
+}
+
+// Challenges last 30 s from the last second in which the rate was over the
+// threshold, for one destination as for all. The test moves the end instead of
+// waiting for it.
+func TestScrubSynCookieHold(t *testing.T) {
+	const share, hold = 5, uint64(30e9)
+	cpus, err := cebpf.PossibleCPU()
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := scFamilies[0]
+	one := tcpSeg{src: f.attacker, dst: f.dst, sport: 1000, dport: 80, seq: 1, flags: tcpSYN}
+	for _, tc := range []struct {
+		name, event string
+		slot        uint32
+		cfg         ebpf.SynCookieConfig
+		next        func() tcpSeg
+	}{
+		{"one destination", "activated", scSlot(f.dst), ebpf.SynCookieConfig{SynPPS: uint32(share * cpus)}, func() tcpSeg { return one }},
+		{"all destinations", "activated_all", scAllSlot, ebpf.SynCookieConfig{SynPPS: 1 << 31, TotalSynPPS: uint32(share * cpus)}, scSpread(f)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pinCPU(t)
+			tc.cfg.Mode = ebpf.SynCookiesAuto
+			m, prog := loadSynCookieScrub(t, tc.cfg)
+			active := scActiveMap(t, prog)
+			end := func() (v uint64) {
+				t.Helper()
+				if err := active.Lookup(tc.slot, &v); err != nil {
+					t.Fatal(err)
+				}
+				return v
+			}
+			setEnd := func(v uint64) {
+				t.Helper()
+				if err := active.Put(tc.slot, v); err != nil {
+					t.Fatal(err)
+				}
+			}
+			send := func(n int) (last uint32) {
+				t.Helper()
+				for range n {
+					last, _ = run(t, prog, tc.next().frame())
+				}
+				return last
+			}
+			// wantFullHold: the challenges end 30 s after a time since before.
+			wantFullHold := func(before uint64) {
+				t.Helper()
+				if got := end(); got < before+hold || got > monotonicNS(t)+hold {
+					t.Fatalf("challenges end in %v, want 30s", time.Duration(got-before))
+				}
+			}
+
+			freshWindow(t)
+			if send(share) == xdpTX || end() != 0 {
+				t.Fatal("challenged at the threshold, want only above it")
+			}
+			before := monotonicNS(t)
+			if send(1) != xdpTX {
+				t.Fatal("not challenged above the threshold")
+			}
+			wantFullHold(before)
+			first := end()
+			if send(share); end() != first {
+				t.Fatal("extended twice within a second")
+			}
+
+			// Quiet again: still challenged, not extended.
+			soon := monotonicNS(t) + 10e9
+			setEnd(soon)
+			freshWindow(t)
+			if send(share) != xdpTX {
+				t.Fatal("not challenged during the hold")
+			}
+			if end() != soon {
+				t.Fatal("extended at a rate within the threshold")
+			}
+			before = monotonicNS(t)
+			send(1)
+			wantFullHold(before)
+			if got := scEvents(t, m, false)[tc.event]; got != 1 {
+				t.Fatalf("%s = %d after an extension, want 1", tc.event, got)
+			}
+
+			// The hold has run out.
+			setEnd(monotonicNS(t))
+			freshWindow(t)
+			if send(share) == xdpTX {
+				t.Fatal("still challenged after the hold")
+			}
+			if send(1) != xdpTX {
+				t.Fatal("challenges did not start again")
+			}
+			if got := scEvents(t, m, false)[tc.event]; got != 2 {
+				t.Fatalf("%s = %d after starting again, want 2", tc.event, got)
+			}
+		})
+	}
+}
+
+// Several CPUs go over the threshold at the same moment: one of them starts the
+// challenges, they count once, and every CPU challenges from then on.
+func TestScrubSynCookieTotalConcurrent(t *testing.T) {
+	cpus := runtime.NumCPU()
+	if cpus < 2 {
+		t.Skip("needs two CPUs")
+	}
+	const rounds = 3000
+	m, prog := loadTotalScrub(t, 1)
+	active := scActiveMap(t, prog)
+	// Threads meet at the start and the end of each round.
+	var start, done atomic.Int64
+	var failed atomic.Bool
+	meet := func(at *atomic.Int64, round int) {
+		at.Add(1)
+		for at.Load() < int64(round*cpus) && !failed.Load() {
+			runtime.Gosched()
+		}
+	}
+	var wg sync.WaitGroup
+	for cpu := range cpus {
+		wg.Go(func() {
+			fail := func(format string, args ...any) {
+				failed.Store(true)
+				t.Errorf(format, args...)
+			}
+			runtime.LockOSThread() // never unlocked: the pinned thread dies with the goroutine
+			var set unix.CPUSet
+			set.Set(cpu)
+			if err := unix.SchedSetaffinity(0, &set); err != nil {
+				fail("CPU %d: %v", cpu, err)
+				return
+			}
+			next := scSpread(scFamilies[cpu%2])
+			for round := 1; round <= rounds && !failed.Load(); round++ {
+				if cpu == 0 { // the challenges have ended
+					if err := active.Put(uint32(scAllSlot), uint64(0)); err != nil {
+						fail("%v", err)
+						return
+					}
+				}
+				meet(&start, round)
+				// Two SYNs go over the threshold even in a new second.
+				for i := range 3 {
+					ret, err := prog.Run(&cebpf.RunOptions{Data: next().frame()})
+					if err != nil || (i == 2 && ret != xdpTX) {
+						fail("round %d, CPU %d: verdict %d, %v", round, cpu, ret, err)
+						return
+					}
+				}
+				meet(&done, round)
+			}
+		})
+	}
+	wg.Wait()
+	if t.Failed() {
+		return
+	}
+	if got := scEvents(t, m, false)["activated_all"] + scEvents(t, m, true)["activated_all"]; got != rounds {
+		t.Errorf("activated_all = %d after %d starts", got, rounds)
 	}
 }
 
