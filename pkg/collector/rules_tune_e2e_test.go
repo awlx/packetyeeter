@@ -255,7 +255,7 @@ func TestScrubTuneHandshakes(t *testing.T) {
 	flood := func(send func(*testing.T, bool, int, int, byte), v6 bool, flags byte) func(*testing.T) {
 		return func(t *testing.T) {
 			for i := range quiet {
-				send(t, v6, i, 2000, flags)
+				send(t, v6, i, scatteredPort(i), flags)
 			}
 		}
 	}

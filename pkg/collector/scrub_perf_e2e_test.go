@@ -11,6 +11,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"math"
+	"math/rand"
 	"net"
 	"os"
 	"os/exec"
@@ -641,20 +642,28 @@ func eachHandshakeFamily(t *testing.T, m *pyebpf.Maps, run func(t *testing.T, v6
 	}
 }
 
+// scatteredPorts gives each source a port of its own, in random order. The hash
+// that picks the sample is a sum of products, so tuples in regular steps are
+// picked in regular steps too: with some of its random keys, far more or fewer
+// of them than one in N.
+var scatteredPorts = rand.New(rand.NewSource(1)).Perm(60000)
+
+func scatteredPort(src int) int { return 1024 + scatteredPorts[src] }
+
 // A sampled SYN and the ACK that completes its handshake must be picked alike.
 func TestScrubHandshakeSample(t *testing.T) {
 	const sample, tuples = 16, 16000
 	m, send := handshakeSender(t, pyebpf.LoaderConfig{HandshakeSample: sample})
 	eachHandshakeFamily(t, m, func(t *testing.T, v6 bool, hs *ebpf.Map) {
 		for i := range tuples {
-			send(t, v6, i, 1024+i, tcpSYN)
+			send(t, v6, i, scatteredPort(i), tcpSYN)
 		}
 		// 1000 expected, standard deviation about 31.
 		if n := mapLen(t, hs); n < 800 || n > 1200 {
 			t.Errorf("%d of %d handshakes tracked, want about %d", n, tuples, tuples/sample)
 		}
 		for i := range tuples {
-			send(t, v6, i, 1024+i, tcpACK)
+			send(t, v6, i, scatteredPort(i), tcpACK)
 		}
 		if n := mapLen(t, hs); n != 0 {
 			t.Errorf("%d handshakes still pending after every ACK", n)
@@ -675,13 +684,13 @@ func TestScrubHandshakeGate(t *testing.T) {
 				// One SYN each: one in 16 is tracked regardless.
 				const quiet = 16000
 				for i := range quiet {
-					send(t, v6, i, 2000, tcpSYN)
+					send(t, v6, i, scatteredPort(i), tcpSYN)
 				}
 				if n, want := mapLen(t, hs), quiet/16/s; n < want*3/4 || n > want*5/4 {
 					t.Errorf("sample %d: %d of %d quiet handshakes tracked, want about %d", sample, n, quiet, want)
 				}
 				for i := range quiet {
-					send(t, v6, i, 2000, tcpACK)
+					send(t, v6, i, scatteredPort(i), tcpACK)
 				}
 				if n := mapLen(t, hs); n != 0 {
 					t.Errorf("sample %d: %d handshakes of quiet sources pending after every ACK", sample, n)
