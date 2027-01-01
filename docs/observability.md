@@ -399,8 +399,10 @@ time:
   `local` (the node's own, multicast or link-local traffic); `family` is
   `ipv4`, `ipv6` or `other`. `drop` includes blocked or policy-matched traffic
   to the node's own addresses, slow-path packets over `-scrub-slow-path-pps`,
-  and the rare frames the redirect itself rejects. Bytes count only the linear
-  part of each frame (multi-buffer/jumbo frames are undercounted, because the
+  and the rare frames the redirect itself rejects. Bytes are those of the frame,
+  with its Ethernet header, in XDP and for drops in the network card alike; rule
+  counters and fingerprints count from the IP header on. In XDP they count only the
+  linear part of each frame (multi-buffer/jumbo frames are undercounted, because the
   helper that would include fragments needs Linux 5.18).
 - `packetyeeter_scrub_slow_path_total{reason}` (counter): why packets took the
   kernel path: `no_neigh`, `ttl`, `mtu`, `fib_fail`, `egress_other` (route out

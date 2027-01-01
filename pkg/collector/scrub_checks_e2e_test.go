@@ -193,8 +193,17 @@ func TestScrubChecksIPv4HeaderLength(t *testing.T) {
 			// Still filtered before the kernel sees it.
 			{"options, bad flags", synFin, true, 0},
 		} {
-			before := scrubStats(t, coll).SlowPath[reason]
+			stats := scrubStats(t, coll)
+			before := stats.SlowPath[reason]
 			got := runProg(t, p, c.pkt, 1)
+			// Whole frames, as network cards count. The sum with their drops in
+			// packetyeeter_scrub_bytes_total relies on that.
+			if got == xdpDrop {
+				old, now := stats.Verdicts[scrubVerdictDrop][0], scrubStats(t, coll).Verdicts[scrubVerdictDrop][0]
+				if now.Packets-old.Packets != 1 || now.Bytes-old.Bytes != uint64(len(c.pkt)) {
+					t.Errorf("monitor=%v, %s: counted %d packets with %d bytes, want 1 with %d", monitor, c.name, now.Packets-old.Packets, now.Bytes-old.Bytes, len(c.pkt))
+				}
+			}
 			if want := c.drop && !monitor; (got == xdpDrop) != want {
 				t.Errorf("monitor=%v, %s: verdict %d, want drop=%v", monitor, c.name, got, want)
 			}

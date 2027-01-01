@@ -689,7 +689,7 @@ func (s *scrubMetrics) Collect(ch chan<- prometheus.Metric) {
 	for f, n := range hw {
 		drop := &st.Verdicts[scrubVerdictDrop][f]
 		drop.Packets += n.Packets
-		drop.Bytes += n.FrameBytes
+		drop.Bytes += n.FrameBytes // xdp_scrub's scrub_count adds up whole frames too
 	}
 	for v, verdict := range ebpf.ScrubVerdictNames {
 		for f, family := range ebpf.ScrubFamilyNames {
