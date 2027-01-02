@@ -832,21 +832,14 @@ func (m *Manager) Status() Status {
 
 // Close takes everything out of the card.
 func (m *Manager) Close() error {
+	if m.card != nil {
+		m.hangs = time.Time{}
+		m.release(slices.Collect(maps.Keys(m.entries)), "the collector stops") // may give up the card
+	}
 	if m.card == nil && (len(m.left) > 0 || m.unlisted) {
 		m.nextOpen = time.Time{} // a last try to remove them
 		m.open()
 	}
-	if m.card == nil {
-		if len(m.left) > 0 {
-			return fmt.Errorf("%d filters are still in the network card", len(m.left))
-		}
-		if m.unlisted {
-			return errors.New("cannot tell whether filters of an earlier run are still in the network card")
-		}
-		return nil
-	}
-	m.hangs = time.Time{}
-	m.release(slices.Collect(maps.Keys(m.entries)), "the collector stops")
 	if m.card != nil {
 		m.hangs = time.Time{} // there is no later
 		for handle, f := range m.stuck {
@@ -855,8 +848,11 @@ func (m *Manager) Close() error {
 		m.closeCard()
 	}
 	m.publish(nil)
-	if len(m.left) > 0 {
+	switch {
+	case len(m.left) > 0:
 		return fmt.Errorf("%d filters are still in the network card", len(m.left))
+	case m.unlisted:
+		return errors.New("cannot tell whether filters of an earlier run are still in the network card")
 	}
 	return nil
 }
