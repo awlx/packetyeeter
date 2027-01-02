@@ -1233,9 +1233,9 @@ What that means for real clients:
   about 0.2 s once (Linux's minimum retransmission timeout), more on paths
   with a longer round trip. No connection broke; see
   [scrub-throughput.md](scrub-throughput.md#connection-tracking).
-- After some seconds of `COUNT_UNESTABLISHED` first, most connections that sent
-  two packets meanwhile lose nothing. Sampling and long pauses between packets
-  change that, see [how long to count](#cost-of-counting).
+- After some seconds of `COUNT_UNESTABLISHED` first, connections that sent two
+  packets shortly after one another meanwhile lose nothing. With sampling or long
+  pauses between packets many still do, see [how long to count](#cost-of-counting).
 - For a connection that the protected host opens itself, the answering
   SYN-ACK is the first packet and passes when it is repeated, after about 1 s.
 - A client that answers the server's SYN-ACK with a RST, because it has given
@@ -1303,21 +1303,34 @@ How long to count:
 - It is not enough for every slow connection, and neither is a minute with
   sampling. In a 7.6 Mpps flood counted for 60 s with
   `-scrub-connection-count-sample 16`, 616 of 900 connections that sent a request
-  every 5 s still lost a packet when dropping began
-  ([measurement](scrub-throughput.md#connection-tracking)). Two things decide
-  whether a connection is learned in time:
+  every 5 s still lost a packet when dropping began, and one of them got no answer
+  for 30 s ([measurement](scrub-throughput.md#connection-tracking)). Two things
+  decide whether a connection is learned in time:
   - Two of its packets must be judged. With sampling that takes many more than two,
     see below.
   - The first must still be remembered when the second is judged. That is the case
-    for about `seen_packets` × N / flood in packets per second, and for 64 s at
-    most; `seen_packets` is in the collector's log and N is the sampling rate. With
-    the default of 4,194,304, a 7.6 Mpps flood leaves about 0.5 s without sampling
-    and 9 s with 16. A connection whose packets are all clearly further apart
-    is hardly ever learned, however long you count. A higher
-    `-scrub-connection-flood-pps` makes that time longer and takes more memory.
-- So for slow connections, count every packet if the node can take it: a request
-  and the ACK for its answer usually follow each other closely enough. If it
-  cannot, expect many of them to lose one packet when dropping begins.
+    for about `seen_packets` / (packets judged per second on the node), and for 64 s
+    at most. `seen_packets` is in the collector's log, 4,194,304 with up to 262,144
+    connections and the default `-scrub-connection-flood-pps`. In a 7.6 Mpps flood
+    that is about 0.5 s without sampling and 9 s with 16. Opening SYNs and packets to
+    destinations with a `DROP_UNESTABLISHED` rule are never sampled, so they shorten
+    it. A connection whose packets are all clearly further apart is hardly ever
+    learned, however long you count.
+- What helps slow connections depends on their traffic:
+  - Requests that are answered within that time: count every packet if the node can
+    take it, for at least as long as the clients pause between requests. The request
+    and the ACK for its answer are then enough. This follows from the code and has
+    not been measured in such a flood.
+  - Single packets further apart: counting every packet can make it worse, because
+    packets are remembered for a shorter time. Only a larger table helps, from a
+    `-scrub-connection-flood-pps` above the current `seen_packets`, at 8 bytes per
+    packet.
+
+  Set both flags before an attack. Changing them takes a restart of the collector,
+  which forgets all connections.
+- Connections that are not learned lose one packet when dropping begins, as long as
+  the flood is below `-scrub-connection-flood-pps`. Above it some can be cut off
+  while it lasts.
 - If the node is losing packets, do not count, drop at once. Each connection that
   was open loses one packet and goes on after its retransmission, as long as the
   flood is below `-scrub-connection-flood-pps`.
@@ -1335,14 +1348,16 @@ With sampling:
   destination whose list of rules has a `DROP_UNESTABLISHED` rule as well.
 - More connections lose one packet when dropping starts, because they are learned
   after about 2 N of their packets on average instead of 2 (for fast transfers
-  later still at a high N). Packets are picked at random, so after 2 N packets
-  about 40% of the connections are still unknown, after 4 N about 9% and after 6 N
-  about 2%, and more if the flood overwrites packets in between. With 16 and one
-  packet per second, 4 N is about a minute.
+  later still at a high N). Packets are picked at random, so even if the flood
+  overwrites nothing, about 40% of the connections are still unknown after 2 N
+  packets, 9% after 4 N and 2% after 6 N. A large flood makes that much worse: with
+  16, one packet per second and the default table, about 30% are unknown after a
+  minute (4 N) at 7.6 Mpps, by calculation.
 - Opening SYNs are all remembered, so a connection opened while the rule counts
   loses nothing if its next packet comes soon after dropping starts. But until it
   is learned, the node only has its SYN: for 64 s at most, and less if a flood
-  overwrites it, which can take as little as a second once every packet is judged.
+  overwrites it, which takes about half a second at 7.6 Mpps with the default table
+  once every packet is judged.
 - The first judged packet of a connection that was already open counts as N
   `unestablished` ones, so clean traffic adds more to that number at first.
 - The fingerprints leave out the packets that are not judged, and the judged ones
