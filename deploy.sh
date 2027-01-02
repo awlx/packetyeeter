@@ -10,8 +10,8 @@ if [ "$#" -lt 1 ]; then
     echo "  --install-service   Install and enable systemd services"
     echo "  --regen-proto       Regenerate protobuf files before building"
     echo "  -i, --interface     Network interface for collector (default: eth0)"
-    echo "  --analyzer-addr     Analyzer address for collector (default: 127.0.0.1:9090)"
-    echo "  --listen-addr       Listen address for analyzer (default: 0.0.0.0:9090)"
+    echo "  --analyzer-addr     Analyzer address for collector (default: [::1]:9090)"
+    echo "  --listen-addr       Listen address for analyzer (default: [::]:9090)"
     echo "  --metrics-addr      Metrics listen address (default: :9091 analyzer, :2112 collector)"
     echo ""
     echo "Examples:"
@@ -43,8 +43,8 @@ PROTOC_GEN_GO_GRPC_VERSION="v1.6.0"
 
 # Defaults
 INTERFACE="eth0"
-ANALYZER_ADDR="127.0.0.1:9090"
-LISTEN_ADDR="0.0.0.0:9090"
+ANALYZER_ADDR="[::1]:9090"
+LISTEN_ADDR="[::]:9090"
 METRICS_ADDR=""
 INSTALL_DEPS=false
 INSTALL_SERVICE=false

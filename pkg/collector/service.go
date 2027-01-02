@@ -2468,6 +2468,17 @@ func parseAllowlist(cidrs string, logger *logrus.Logger) []*net.IPNet {
 			logger.WithError(err).WithField("cidr", cidr).Warn("Invalid CIDR in allowlist")
 			continue
 		}
+		// Go's IPNet renders an IPv4-mapped IPv6 prefix of /96 or shorter as
+		// 0.0.0.0/0, so userspace Contains would exempt every IPv4 source
+		// while the kernel trie only holds the mapped IPv6 key. Such entries
+		// are ambiguous operator input; reject them loudly instead of
+		// enforcing a widening nobody asked for.
+		if ones, bits := ipNet.Mask.Size(); bits == 128 && ones <= 96 &&
+			ipNet.IP.To4() != nil {
+			logger.WithField("cidr", cidr).Warn(
+				"Mapped IPv6 allowlist prefix of /96 or shorter exempts all IPv4 in userspace; rejecting it. Use the plain IPv4 prefix instead")
+			continue
+		}
 		nets = append(nets, ipNet)
 		logger.WithField("cidr", cidr).Debug("Added to allowlist")
 	}

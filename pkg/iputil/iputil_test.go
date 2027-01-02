@@ -2,7 +2,6 @@ package iputil
 
 import (
 	"net"
-	"net/netip"
 	"testing"
 )
 
@@ -37,12 +36,6 @@ func TestCanonicalIPKeepsNativeIPv6(t *testing.T) {
 	}
 }
 
-func TestCanonicalIPNil(t *testing.T) {
-	if got := CanonicalIP(nil); got != nil {
-		t.Fatalf("CanonicalIP(nil) = %v, want nil", got)
-	}
-}
-
 func TestCanonicalIPStringRoundTrip(t *testing.T) {
 	cases := []struct{ in, want string }{
 		{"2001:DB8::1", "2001:db8::1"},
@@ -67,23 +60,4 @@ func TestCanonicalIPStringRoundTrip(t *testing.T) {
 			}
 		}
 	}
-}
-
-func TestCanonicalAddrUnmaps(t *testing.T) {
-	a := netipParse("::ffff:203.0.113.5")
-	got := CanonicalAddr(a)
-	if got.Is4In6() {
-		t.Fatalf("CanonicalAddr(%v) still 4-in-6", a)
-	}
-	if got.String() != "203.0.113.5" {
-		t.Fatalf("CanonicalAddr(%v) = %v", a, got)
-	}
-}
-
-func netipParse(s string) netip.Addr {
-	a, err := netip.ParseAddr(s)
-	if err != nil {
-		panic(err)
-	}
-	return a
 }

@@ -785,25 +785,44 @@ static __always_inline int parse_tcp_timestamp(struct tcphdr *tcp, void *data_en
     // TCP header length in bytes
     __u32 tcp_hdr_len = tcp->doff * 4;
 
-    // Sanity check: minimum TCP header is 20 bytes
+    // Sanity check: minimum TCP header is 20 bytes, max is 60
     if (tcp_hdr_len < 20 || tcp_hdr_len > 60) {
         return 0;
     }
 
-    // Copy the options region (up to 40 bytes after the fixed header) into a
-    // stack buffer. Per-byte bounds checks prune each read; the walk below then
-    // sees only stack scalars and converges.
+    // The declared header must fit in the packet. Accepting a truncated
+    // declared header would parse zero-filled stack bytes as options.
+    if ((void *)tcp + tcp_hdr_len > data_end) {
+        return 0;
+    }
+
+    // Copy the options region only. options_len = tcp_hdr_len - 20 bounds the
+    // region to the real TCP header: reading a fixed 40 bytes past tcp+20
+    // would let a doff==5 SYN treat its first payload bytes as options, so an
+    // attacker could forge 08 0A ... payload into a fake timestamp. Per-byte
+    // bounds checks prune each read; the walk below then sees only stack
+    // scalars and converges.
+    __u32 options_len = tcp_hdr_len - 20;
     __u8 opt[40] = {};
     __u8 *src = (__u8 *)(tcp + 1);
     #pragma unroll
     for (int i = 0; i < 40; i++) {
+        if (i >= (__s32)options_len) {
+            break;
+        }
         if ((void *)(src + i + 1) > data_end) {
             break;
         }
         opt[i] = src[i];
     }
 
-    // Parse options with bounded loop over the stack buffer
+    // Parse options with bounded loop over the stack buffer. Bounds stay the
+    // constant buffer size: bounding the walk by the runtime options_len
+    // instead makes off's verifier value unknown-masked and the kernel rejects
+    // the variable-offset stack read. Bytes past the copied options region are
+    // zero-filled, so a malformed option crossing the declared TCP header end
+    // can only read zeros, never packet payload; the copy loop above is what
+    // keeps payload bytes out.
     // Manual unroll to avoid verifier issues
     int found = 0;
     int off = 0;
@@ -1330,10 +1349,13 @@ static __always_inline int check_l4_v6(struct xdp_md *ctx, __u8 l4_proto, void *
         // anyway), so it stays rate limited.
         int icmp_exempt = 0;
         if (!is_frag && l4_proto == IPPROTO_ICMPV6) {
-            __u8 *icmp_type = l4_hdr;
-            if ((void *)(icmp_type + 1) <= data_end)
-                icmp_exempt = (*icmp_type >= 130 && *icmp_type <= 136) ||
-                              (*icmp_type >= 1 && *icmp_type <= 4);
+            // Require the full minimal ICMPv6 header (type, code, checksum)
+            // before exempting; a one-byte truncated type must not bypass
+            // the rate limiter.
+            __u8 *icmp_hdr = l4_hdr;
+            if ((void *)(icmp_hdr + 4) <= data_end)
+                icmp_exempt = (icmp_hdr[0] >= 130 && icmp_hdr[0] <= 136) ||
+                              (icmp_hdr[0] >= 1 && icmp_hdr[0] <= 4);
         }
         if (!icmp_exempt) {
             __u32 limit = config_limit(CONFIG_KEY_ICMP_LIMIT, DEFAULT_ICMP_LIMIT); // Shared threshold
@@ -4128,10 +4150,11 @@ int tc_ingress_syn_monitor(struct __sk_buff *skb) {
         // walker XDP uses; dispatching on ip6->nexthdr alone lets one Hop-by-
         // Hop/Routing/Destination-Options header hide the TCP segment from
         // JA4T/JA4L and handshake tracking. The direct case keeps the fixed-
-        // offset TCP pointer so the option walk for the timestamp stays cheap
-        // for the verifier; behind extension headers the pointer offset is
-        // only known to the walk's result, so the timestamp is skipped there
-        // (flags, window, seq and handshake tracking are still taken).
+        // offset TCP pointer so the option walk for the timestamp stays
+        // verifiable (a walker-produced variable-offset TCP pointer entering
+        // the per-byte option copy loop is rejected); the timestamp is parsed
+        // on both paths either way, so flags, window, seq, JA4T, JA4L and
+        // handshake tracking all work behind extension headers too.
         struct tcphdr *tcp;
         int tcp_fixed = ip6->nexthdr == IPPROTO_TCP;
         __u8 n_ext = 0;

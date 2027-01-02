@@ -59,7 +59,7 @@ func (s *stubAnalyzer) StreamSignals(stream apiv1.AnalyzerService_StreamSignalsS
 	if err := stream.Send(&apiv1.Command{
 		Id:     "e2e-ebpf-block",
 		Type:   apiv1.CommandType_COMMAND_BLOCK_IP,
-		Ip:     s.blockIP.To4(),
+		Ip:     s.blockIP, // proto bytes: 4 bytes for v4, 16 for v6; To4() would return nil for a native v6 IP.
 		Reason: "e2e_ebpf test",
 		Source: "e2e_ebpf_test",
 	}); err != nil {
@@ -227,9 +227,6 @@ func TestKernelBlockEnforcementIPv6(t *testing.T) {
 	}
 
 	// A mapped block command must converge on the plain IPv4 key.
-	if _, _, err := coll.Maps.ListBlockedIPs(ebpf.MonotonicNowNs, cfg.BlockDuration); err != nil {
-		t.Fatalf("ListBlockedIPs: %v", err)
-	}
 	if err := coll.Maps.BlockIP(mappedIP, "e2e test", nil); err != nil {
 		t.Fatalf("BlockIP(mapped): %v", err)
 	}

@@ -437,8 +437,7 @@ func registerInspectorHandlers(a *Analyzer, mux *http.ServeMux) {
 
 		// Start recording immediately for this IP
 		a.AIEngine.StartRecordingForIP(req.IP, "tp")
-
-		writeJSON(w, map[string]string{"status": "ok", "message": "true positive recorded for " + req.IP})
+		writeJSON(w, map[string]string{"status": "ok", "message": "true positive recorded for " + ipStr})
 	}))
 
 	mux.HandleFunc("/api/feedback/stats", func(w http.ResponseWriter, r *http.Request) {
