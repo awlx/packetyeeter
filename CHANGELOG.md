@@ -30,6 +30,8 @@
   `packetyeeter_scrub_hw_*` metrics show it on its own, and `ScrubDestination` and
   `RuleCounters` have a new field `hardware_packets`. Fingerprints do not see these
   packets.
+- While the collector runs, one filter that drops nothing stays in the card, so that the
+  card does not switch its receive table whenever rules come and go.
 - If the collector is killed, the filters stay in the card and go on dropping until
   the next start, or until they are removed by hand.
 - If the card does not let go of a filter that would overrule the new rules, the

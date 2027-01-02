@@ -1652,7 +1652,12 @@ feature. To check: `grep MLX5_CLS_ACT /boot/config-$(uname -r)`.
 The collector does not turn the offload on by itself. Without it,
 `packetyeeter_scrub_hw_up` is 0 and the log says why. The collector uses ingress
 priority 1 of tc on the outside port and does nothing if someone else has filters
-there. `-dry-run` installs none. When it stops, it also removes the `clsact` qdisc if
+there. `-dry-run` installs none. From start to stop, one filter stays in the card that
+drops nothing (`action pass`, for the address `0.0.0.0` and protocol 253), also without
+any rule, unless the card was given up after errors. Without it, the card would switch
+all received packets to another table whenever the first rule comes or the last one goes.
+The log says when rules go into the card or leave it, and when the collector starts or
+stops using it. When it stops, it also removes the `clsact` qdisc if
 the same run added it and nobody has filters there. The port stops sending for a moment
 then, as it does when the qdisc is added. After a crash the empty qdisc stays, which
 does no harm: `tc qdisc del dev <outside> clsact` removes it with all filters in it, so
@@ -1711,7 +1716,9 @@ it stays like this, restart the collector without the flag, which tries again to
 all filters, and look whether any is left: `tc filter show dev <outside> ingress`.
 
 To turn the feature off, restart the collector without the flag before
-`ethtool -K <outside> hw-tc-offload off`, which is refused while filters are installed.
+`ethtool -K <outside> hw-tc-offload off`, which is refused while filters are installed,
+so for as long as the collector runs with it. For the same reason the card can't be
+switched to `switchdev` mode or offload IPsec on that port meanwhile.
 
 To try it, start with one node and a rule for an address you can flood, and compare
 `packetyeeter_scrub_hw_packets_total` with what you send. To check what the card

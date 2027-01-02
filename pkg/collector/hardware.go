@@ -155,7 +155,10 @@ func (c *Collector) removeStaleHardwareDrops() {
 	if n > 0 {
 		c.Logger.WithField("filters", n).Warn("Removed drop filters that an earlier run left in the network card")
 	}
-	if err != nil {
+	var clean *hwdrop.CleanError
+	if errors.As(err, &clean) {
+		c.Logger.WithError(err).Warn("A filter of an earlier run is left in the network card. It drops nothing, but hw-tc-offload cannot be turned off")
+	} else if err != nil {
 		c.Logger.WithError(err).Error("Failed to check the network card for drop filters of an earlier run. Any that are left still drop; list them with: tc filter show dev " + c.Config.Interface + " ingress")
 	}
 }

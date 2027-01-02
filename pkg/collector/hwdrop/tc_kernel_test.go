@@ -17,10 +17,17 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
+	"PacketYeeter/pkg/scrubrules"
+
+	"github.com/sirupsen/logrus"
 	"github.com/vishvananda/netlink"
+	"github.com/vishvananda/netlink/nl"
 	"golang.org/x/sys/unix"
 )
 
@@ -384,6 +391,10 @@ func TestKernelRemoveQdisc(t *testing.T) {
 	if err := w.card.Remove(1); err != nil {
 		t.Fatal(err)
 	}
+	remove(true, "with the filter that stays in")
+	if err := w.card.Close(); err != nil {
+		t.Fatal(err)
+	}
 	egress := &netlink.MatchAll{FilterAttrs: netlink.FilterAttrs{LinkIndex: w.card.ifindex, Parent: netlink.HANDLE_MIN_EGRESS, Priority: 7, Protocol: unix.ETH_P_ALL}}
 	if err := netlink.FilterAdd(egress); err != nil {
 		t.Logf("no matchall here, flower instead: %v", err)
@@ -505,5 +516,318 @@ func TestKernelOwnership(t *testing.T) {
 	}
 	if n, err := RemoveStale(name); n != 0 || err != nil {
 		t.Errorf("RemoveStale touched a foreign filter: %d, %v", n, err)
+	}
+}
+
+// The filter that stays in must let through what it matches, and go at the end.
+func TestKernelAnchor(t *testing.T) {
+	w := newWire(t)
+	anchored := func() (tcFilter, bool) {
+		t.Helper()
+		found, _, err := w.card.dump()
+		if err != nil {
+			t.Fatal(err)
+		}
+		f, ok := found[anchorHandle]
+		return f, ok
+	}
+	if f, ok := anchored(); !ok || f.drops {
+		t.Fatalf("there: %v, drops: %v", ok, f.drops)
+	}
+	if stats, err := w.card.Read(); err != nil || len(stats) != 0 {
+		t.Errorf("Read shows it: %v, %v", stats, err)
+	}
+	p := packet{src: netip.MustParseAddr("198.51.100.1"), dst: anchor.Dst.Addr(), proto: anchor.Proto}
+	if w.hw {
+		// A socket on the port sees what the card let through.
+		fd, err := unix.Socket(unix.AF_PACKET, unix.SOCK_RAW|unix.SOCK_NONBLOCK, int(htons(unix.ETH_P_IP)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer unix.Close(fd)
+		if err := unix.Bind(fd, &unix.SockaddrLinklayer{Protocol: htons(unix.ETH_P_IP), Ifindex: w.card.ifindex}); err != nil {
+			t.Fatal(err)
+		}
+		arrived := func() (n int) {
+			for range 20 {
+				w.send(t, p)
+			}
+			time.Sleep(time.Second)
+			buf := make([]byte, 2048)
+			for {
+				size, _, err := unix.Recvfrom(fd, buf, 0)
+				if err != nil {
+					return n
+				}
+				if size > 23 && buf[23] == anchor.Proto {
+					n++
+				}
+			}
+		}
+		if n := arrived(); n != 20 {
+			t.Errorf("%d of 20 packets came through", n)
+		}
+		if err := w.card.Install(1, Match{Dst: anchor.Dst, AnyProto: true, Src: netip.MustParsePrefix("198.51.100.0/24")}); err != nil {
+			t.Fatal(err)
+		}
+		t.Logf("with a rule for the same packets, %d of 20 came through", arrived())
+		if err := w.card.Remove(1); err != nil {
+			t.Fatal(err)
+		}
+	} else {
+		w.send(t, p)
+	}
+	w.settle()
+	if f, _ := anchored(); f.Packets == 0 {
+		t.Error("the packets did not match it, so this test shows nothing")
+	}
+	// Someone deletes it while a rule is in the card.
+	if err := w.card.Install(2, Match{Dst: netip.MustParsePrefix("192.0.2.1/32"), Proto: protoUDP}); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.card.Remove(anchorHandle); err != nil {
+		t.Fatal(err)
+	}
+	if stats, err := w.card.Read(); err != nil || len(stats) != 1 {
+		t.Errorf("Read: %v, %v", stats, err)
+	}
+	if f, ok := anchored(); !ok || f.drops || !w.card.ours[anchorHandle] {
+		t.Errorf("put back: %v, drops: %v, ours: %v", ok, f.drops, w.card.ours[anchorHandle])
+	}
+	if err := w.card.Remove(2); err != nil {
+		t.Fatal(err)
+	}
+	// After a crash it is not among the filters that drop.
+	link, err := netlink.LinkByIndex(w.card.ifindex)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n, err := RemoveStale(link.Attrs().Name); n != 0 || err != nil {
+		t.Errorf("RemoveStale: %d, %v", n, err)
+	}
+	if _, ok := anchored(); ok {
+		t.Error("RemoveStale left it")
+	}
+	if err := w.card.Check(); err == nil {
+		t.Error("Check does not miss it")
+	}
+	again, err := openTC(link.Attrs().Name, !w.hw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := again.Check(); err != nil {
+		t.Error(err)
+	}
+	if err := again.Close(); err != nil {
+		t.Error(err)
+	}
+	if _, ok := anchored(); ok {
+		t.Error("Close left it")
+	}
+}
+
+// commands counts what the driver has asked the cards' firmware to do.
+func commands(t *testing.T) map[string]int {
+	files, _ := filepath.Glob("/sys/kernel/debug/mlx5/*/commands/*/n")
+	if len(files) == 0 {
+		t.Skip("needs debugfs")
+	}
+	out := map[string]int{}
+	for _, f := range files {
+		b, err := os.ReadFile(f)
+		if err != nil {
+			t.Fatal(err)
+		}
+		n := 0
+		fmt.Sscan(string(b), &n)
+		out[filepath.Base(filepath.Dir(f))] += n
+	}
+	return out
+}
+
+// Rules that come and go, and an idle card, must not make the driver switch the
+// root table, through which all received packets go.
+func TestKernelKeepsRootTable(t *testing.T) {
+	name := os.Getenv("HWDROP_RX")
+	if name == "" {
+		t.Skip("needs a card")
+	}
+	newWire(t).card.Close()
+	logger := logrus.New()
+	logger.SetOutput(t.Output())
+	now := time.Now()
+	m := NewManager(Config{Logger: logger, Open: func() (Card, error) { return OpenTC(name) }}, now)
+	defer m.Close()
+	if m.card == nil {
+		t.Fatal("not open")
+	}
+	var rules []*scrubrules.Rule
+	tick := func() {
+		now = now.Add(time.Second)
+		m.Retain(rules, nil)
+		m.Tick(now, m.Reader()(), rules, nil, nil)
+	}
+	// during returns what the driver did, apart from its own reads each second.
+	during := func(what string, steady bool, f func()) map[string]int {
+		t.Helper()
+		before := commands(t)
+		f()
+		diff := map[string]int{}
+		for name, n := range commands(t) {
+			if d := n - before[name]; d != 0 && name != "QUERY_FLOW_COUNTER" {
+				diff[name] = d
+			}
+		}
+		t.Logf("%s: %v", what, diff)
+		for name := range diff {
+			if steady && (strings.Contains(name, "FLOW_TABLE_ROOT") || strings.HasSuffix(name, "_FLOW_TABLE")) {
+				t.Errorf("%s: %s", what, name)
+			}
+		}
+		return diff
+	}
+	churn := func(when string) {
+		t.Helper()
+		for i := range 3 {
+			during(fmt.Sprintf("%s, rule %d", when, i), true, func() {
+				rules = []*scrubrules.Rule{parseRule(t, drop("a", fmt.Sprintf("192.0.2.%d/32", i+1)))}
+				tick()
+			})
+			if len(m.entries) != 1 {
+				t.Fatalf("%s: rule %d is not in the card", when, i)
+			}
+		}
+		during(when+", no rule", true, func() { rules = nil; tick() })
+	}
+	if d := during("idle for 100 s", true, func() {
+		for range 100 {
+			tick()
+		}
+	}); len(d) != 0 {
+		t.Errorf("an idle card was asked for %v", d)
+	}
+	churn("steady")
+	if d := during("a rule with the same fields", true, func() {
+		if err := m.card.Install(1000, Match{Dst: netip.MustParsePrefix("192.0.2.9/32"), Proto: protoUDP}); err != nil {
+			t.Fatal(err)
+		}
+	}); d["CREATE_FLOW_GROUP"] != 0 {
+		t.Error("the filter that stays in takes a group of its own")
+	}
+	if err := m.card.Remove(1000); err != nil {
+		t.Fatal(err)
+	}
+
+	// Someone deletes our filter while a rule is in, then everything.
+	rules = []*scrubrules.Rule{parseRule(t, drop("a", "192.0.2.1/32"))}
+	tick()
+	if err := m.card.(*tcCard).Remove(anchorHandle); err != nil {
+		t.Fatal(err)
+	}
+	tick()
+	churn("after our filter was deleted")
+	link, err := netlink.LinkByName(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	qdiscs, err := netlink.QdiscList(link)
+	if err != nil {
+		t.Fatal(err)
+	}
+	during("the qdisc is deleted", false, func() {
+		for _, q := range qdiscs {
+			if q.Type() == "clsact" {
+				if err := netlink.QdiscDel(q); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+	})
+	during("first rule after that", false, func() {
+		rules = []*scrubrules.Rule{parseRule(t, drop("a", "192.0.2.7/32"))}
+		tick()
+	})
+	churn("after the qdisc was deleted")
+}
+
+// What a reset takes out of the card is noticed, whether tc still lists the
+// filters (the port stays) or not (it comes back as a new interface).
+func TestKernelReset(t *testing.T) {
+	if os.Getenv("HWDROP_TX") == "" || os.Getenv("HWDROP_RESET") == "" {
+		t.Skip("needs a card that may be reset, and HWDROP_RESET=1 as this also suspends all devices of the machine")
+	}
+	name := os.Getenv("HWDROP_RX")
+	for _, reset := range []struct {
+		name string
+		do   func() error
+	}{
+		// What the driver does by itself after a fatal error: unload and load
+		// again, under the same interface.
+		{"suspend", func() error {
+			if err := os.WriteFile("/sys/power/pm_test", []byte("devices"), 0); err != nil {
+				return err
+			}
+			defer os.WriteFile("/sys/power/pm_test", []byte("none"), 0)
+			return os.WriteFile("/sys/power/state", []byte("freeze"), 0)
+		}},
+		{"reload", func() error {
+			dev, err := os.Readlink(filepath.Join("/sys/class/net", name, "device"))
+			if err != nil {
+				return err
+			}
+			family, err := netlink.GenlFamilyGet(nl.GENL_DEVLINK_NAME)
+			if err != nil {
+				return err
+			}
+			const cmdReload, attrReloadAction, driverReinit = 37, 153, 1
+			req := nl.NewNetlinkRequest(int(family.ID), unix.NLM_F_ACK)
+			req.AddData(&nl.Genlmsg{Command: cmdReload, Version: nl.GENL_DEVLINK_VERSION})
+			req.AddData(nl.NewRtAttr(nl.DEVLINK_ATTR_BUS_NAME, nl.ZeroTerminated("pci")))
+			req.AddData(nl.NewRtAttr(nl.DEVLINK_ATTR_DEV_NAME, nl.ZeroTerminated(filepath.Base(dev))))
+			req.AddData(nl.NewRtAttr(attrReloadAction, []byte{driverReinit}))
+			_, err = req.Execute(unix.NETLINK_GENERIC, 0)
+			return err
+		}},
+	} {
+		t.Run(reset.name, func(t *testing.T) {
+			w := newWire(t)
+			if err := w.card.Install(1, Match{Dst: netip.MustParsePrefix("192.0.2.1/32"), AnyProto: true}); err != nil {
+				t.Fatal(err)
+			}
+			if err := reset.do(); err != nil {
+				t.Fatal(err)
+			}
+			time.Sleep(3 * time.Second)
+			_, err := netlink.LinkByIndex(w.card.ifindex)
+			found, _, dumpErr := w.card.dump()
+			t.Logf("same interface: %v, tc lists %d filters, %v", err == nil, len(found), dumpErr)
+			if stats, err := w.card.Read(); len(stats) != 0 || err != nil {
+				t.Errorf("Read after the reset: %v, %v", stats, err)
+			}
+			if err := w.card.Check(); err == nil {
+				t.Error("Check did not notice the reset")
+			} else {
+				t.Log(err)
+			}
+			if err := w.card.Remove(1); err != nil {
+				t.Errorf("remove a rule: %v", err)
+			}
+			if err := w.card.Close(); err != nil {
+				t.Errorf("close: %v", err)
+			}
+			if out, err := exec.Command("ethtool", "-K", name, "hw-tc-offload", "on").CombinedOutput(); err != nil {
+				t.Fatalf("ethtool: %v, %s", err, out)
+			}
+			again, err := OpenTC(name)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := again.Check(); err != nil {
+				t.Error(err)
+			}
+			if err := again.Close(); err != nil {
+				t.Error(err)
+			}
+		})
 	}
 }

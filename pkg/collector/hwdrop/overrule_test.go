@@ -392,6 +392,32 @@ func TestCloseGivesUpTheCard(t *testing.T) {
 	b.want(t, 0, "closed")
 }
 
+// So can the last look find that the card has lost a rule's filter and the one of
+// Open. Others may still be there.
+func TestCloseFindsALostCard(t *testing.T) {
+	b := newBench(t, 0, drop("a", "192.0.2.1/32"), drop("b", "192.0.2.2/32"), drop("c", "192.0.2.3/32"))
+	for h := range b.card.filters {
+		delete(b.card.filters, h)
+		delete(b.card.stats, h)
+		break
+	}
+	b.card.failCheck = errLost
+	b.card.onOpen = func() { b.card.failCheck = nil }
+	hung := false
+	b.card.onRemove = func(uint32) error {
+		if hung {
+			return nil
+		}
+		hung = true
+		b.advance(2 * time.Second)
+		return errors.New("timeout")
+	}
+	if err := b.Close(); err != nil || !hung {
+		t.Errorf("hung %v, error %v", hung, err)
+	}
+	b.want(t, 0, "closed")
+}
+
 func TestReopenedCardDoesNotHang(t *testing.T) {
 	b := newBench(t, 0, drop("a", "192.0.2.1/32"))
 	b.card.onRemove = func(uint32) error { b.advance(20 * time.Second); return errors.New("timeout") }
@@ -446,30 +472,6 @@ func TestRefusalsStartOver(t *testing.T) {
 		}
 		b.tick()
 	}
-}
-
-// The filter of Check drops nothing that exists.
-func TestFilterOfCheckRefusesNothing(t *testing.T) {
-	b := newBench(t, 0)
-	b.card.failCheck = &LeftoverError{Handles: []uint32{checkHandle}, Err: errors.New("busy")}
-	b.cfg.Open = func() (Card, error) { return nil, errors.New("no answer") }
-	b.advance(retryAfter)
-	b.tick()
-	b.tick()
-	again := func(when string) {
-		t.Helper()
-		if s := b.Status(); s.Stuck != 1 {
-			t.Fatalf("%s: %+v", when, s)
-		}
-		b.rules = []*scrubrules.Rule{parseRule(t, drop("a", "::/0"))}
-		if err := b.change(); err != nil {
-			t.Errorf("%s: %v", when, err)
-		}
-	}
-	again("left by Check")
-	b.cfg.Open = func() (Card, error) { return nil, b.card.failCheck }
-	b.Manager = NewManager(b.cfg, b.now)
-	again("left by Open")
 }
 
 // Rule changes wait for this.

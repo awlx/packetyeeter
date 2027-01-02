@@ -508,10 +508,8 @@ func (c *Collector) Start(ctx context.Context) error {
 		c.Logger.Info("eBPF programs loaded and attached")
 	}
 
-	if c.Config.SocketPath != "" {
-		if err := c.startManagementSocket(); err != nil {
-			return fmt.Errorf("failed to start management socket: %w", err)
-		}
+	if err := c.startManagement(); err != nil {
+		return err
 	}
 
 	// Start perf event reader for TCP metadata (timestamps, entropy)
@@ -797,6 +795,19 @@ func (c *Collector) checkAllowlist(ip net.IP) bool {
 		}
 	}
 	return false
+}
+
+// startManagement starts the management socket, if there is one. If that fails,
+// Start ends without a Stop, and the network card must not go on dropping.
+func (c *Collector) startManagement() error {
+	if c.Config.SocketPath == "" {
+		return nil
+	}
+	if err := c.startManagementSocket(); err != nil {
+		c.stopHardwareDrops()
+		return fmt.Errorf("failed to start management socket: %w", err)
+	}
+	return nil
 }
 
 // Stop stops the collector gracefully

@@ -34,7 +34,6 @@ func (m *Manager) Overruled(old, next []*scrubrules.Rule) error {
 		m.refused = time.Time{}
 		return nil
 	}
-	delete(left, checkMatch) // no packet is like that
 	if len(left) > maxCompared {
 		all := 0
 		for _, filters := range left {
