@@ -846,44 +846,37 @@ static __always_inline int parse_tcp_timestamp(struct tcphdr *tcp, void *data_en
         opt[i] = src[i];
     }
 
-    // Parse options with bounded loop over the map scratch buffer. Bytes past
-    // the copied options region are NOT zero-filled: instead, every read is
-    // gated to land inside the copied region, so a malformed option crossing
-    // the declared TCP header end can only fall through without advancing,
-    // never read packet payload and never yield a timestamp.
-    // Manual unroll to avoid verifier issues
+    // Parse options with a bounded LOOP over the map scratch buffer. The
+    // loop form is deliberate: an unrolled walk branches on unknown option
+    // bytes at every iteration, and on verifiers with weaker state pruning
+    // (e.g. 7.0.0-aws runners) those per-iteration branch states multiply
+    // past the 1M-instruction budget ("BPF program is too large"), while a
+    // loop keeps one evolving scalar state that pruning merges across
+    // iterations. Bounds stay the constant buffer size: bounding by the
+    // runtime options_len instead compares two unknown scalars per
+    // iteration and also explodes the state space. Bytes past the copied
+    // options region are stale, not zero: a malformed option crossing the
+    // declared header end can therefore only fail to advance or fall
+    // through - the kind and length gates below can never reach the
+    // timestamp branch with a stale byte, because the timestamp gate
+    // requires the whole 10-byte option to sit inside the copied region.
     int found = 0;
     int off = 0;
 
-    #pragma unroll
     for (int i = 0; i < TCP_TS_MAX_OPTIONS; i++) {
-        // Skip if already found
-        if (found) {
-            continue;
-        }
-
         // Mask keeps every read statically inside the 128-byte map value
-        // (off <= 63, widest read off+9). Bounds then stay the constant
-        // buffer size, as in the original walk: bounding by the runtime
-        // options_len instead compares two unknown scalars per iteration and
-        // multiplied the verifier's state space until it blew the
-        // 1M-instruction budget. Bytes past the copied options region are
-        // stale, not zero: a malformed option crossing the declared header
-        // end can therefore only fail to advance or fall through — the kind
-        // and length gates below can never reach the timestamp branch with
-        // a stale byte, because the timestamp gate requires the whole
-        // 10-byte option to sit inside the copied region.
+        // (off <= 63, widest read off+9).
         asm volatile("%0 &= 0x3f" : "+r"(off));
 
-        if (off >= 40 || off + 1 > 40) {
-            continue;
+        if (found || off >= 40 || off + 1 > 40) {
+            break;
         }
 
         __u8 kind = opt[off];
 
         // End of options list
         if (kind == 0) {
-            continue;
+            break;
         }
 
         // NOP (1-byte option)
@@ -894,21 +887,21 @@ static __always_inline int parse_tcp_timestamp(struct tcphdr *tcp, void *data_en
 
         // All other options have length field
         if (off + 2 > 40) {
-            continue;
+            break;
         }
 
         __u8 len = opt[off + 1];
 
         // Validate length
         if (len < 2) {
-            continue;
+            break;
         }
 
         // TCP Timestamp option (kind=8, len=10). The whole option must fit
         // in the DECLARED options region: off + 10 <= options_len (was
         // <= 40, which accepted a truncated timestamp and reported
-        // zero-filled bytes as its TSecr). options_len <= 40 statically, so
-        // the widest read stays off+9 <= 39 inside the map value.
+        // zero-filled bytes as its TSecr). options_len <= 40 statically,
+        // so the widest read stays off+9 <= 39 inside the map value.
         if (kind == 8 && len == 10 && off + 10 <= (__s32)options_len) {
             // Read TSval (bytes 2-5)
             *ts_val = bpf_ntohl(*(__u32 *)&opt[off + 2]);
