@@ -15,6 +15,19 @@ BPF_OBJ := pkg/collector/ebpf/c/protector.bpf.o
 BPF_ARCH ?= $(shell uname -m | sed 's/x86_64/x86/' | sed 's/aarch64/arm64/')
 BPF_CFLAGS ?= -I/usr/include/$(shell gcc -dumpmachine 2>/dev/null)
 
+# Linux 6.6 added the SYN cookie helpers as uapi ids 204-207. libbpf headers
+# older than 1.3 do not declare them; with such headers clang compiled the
+# syncookie calls as unresolved extern symbols and cilium/ebpf rejected the
+# object at load time on every kernel (the ubuntu-22.04 runner ships
+# libbpf 1.0.1). Probe the headers we compile against and leave the helpers
+# out when they are missing, so the object always loads; the loader then
+# refuses -scrub-syn-cookies for such objects (scrub_syncookie_helpers).
+BPF_HELPERS_DEF := $(firstword $(wildcard /usr/include/$(shell gcc -dumpmachine 2>/dev/null)/bpf/bpf_helper_defs.h /usr/include/bpf/bpf_helper_defs.h))
+HAVE_SYNCOOKIE_HELPERS ?= $(shell test -n "$(BPF_HELPERS_DEF)" && grep -qs bpf_tcp_raw_gen_syncookie_ipv4 $(BPF_HELPERS_DEF) && echo 1 || echo 0)
+ifeq ($(HAVE_SYNCOOKIE_HELPERS),0)
+BPF_CFLAGS += -DYEET_NO_SYNCOOKIE=1
+endif
+
 DIST_DIR := dist
 
 VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
@@ -54,6 +67,7 @@ bpf: $(BPF_OBJ)
 
 $(BPF_OBJ): $(BPF_SRC)
 	@echo "Compiling eBPF object..."
+	@if [ "$(HAVE_SYNCOOKIE_HELPERS)" = 0 ]; then echo "WARNING: libbpf headers lack the Linux 6.6 SYN cookie helpers; compiling without -scrub-syn-cookies support (needs libbpf >= 1.3 to build it in)"; fi
 	$(CLANG) -O2 -g -target bpf -D__TARGET_ARCH_$(BPF_ARCH) $(BPF_CFLAGS) -c $< -o $@
 
 # Build collector daemon (eBPF, SPOE, HAProxy)

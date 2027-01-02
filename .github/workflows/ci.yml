@@ -191,13 +191,15 @@ jobs:
       matrix:
         runner: [ubuntu-22.04, ubuntu-24.04]
     runs-on: ${{ matrix.runner }}
-    # Known findings surfaced here, both pre-existing and outside this PR's
-    # scope, so the job reports without blocking: on 6.8.0-azure runners
-    # xdp_scrub cannot load because the bpf_tcp_raw_* syncookie kfuncs are
-    # unavailable (checkSynCookieSupport exists but the object still
-    # references them statically); on older kernels the tc programs have
-    # tipped over the verifier's 1M-instruction budget before. A failure
-    # here should be investigated, not ignored.
+    # Known findings from earlier runs are fixed at the root, not ignored:
+    # the ubuntu-22.04 image ships libbpf 1.0.1, whose headers do not
+    # declare the Linux 6.6 SYN cookie helpers (uapi ids 204-207), so clang
+    # compiled the syncookie calls as unresolved extern symbols; the
+    # Makefile now probes the headers and compiles such objects without the
+    # helpers, and the loader refuses -scrub-syn-cookies for them. The tc
+    # programs tipped over the verifier's 1M-instruction budget on one
+    # runner kernel before; the bounded walk and copy loop keep them under
+    # it. A failure here should still be investigated, not ignored.
     continue-on-error: true
     if: github.ref_type != 'tag'
 

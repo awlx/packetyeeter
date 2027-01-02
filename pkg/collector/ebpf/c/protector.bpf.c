@@ -3311,6 +3311,16 @@ static __always_inline int scrub_eval_rules(struct xdp_md *ctx, struct rule_pkt 
 // client's next SYN is forwarded as usual. Layouts are mirrored in
 // pkg/collector/ebpf/syncookie.go.
 
+// Compiled in only when the build's libbpf headers declare the Linux 6.6
+// SYN cookie helpers (uapi ids 204-207). The loader refuses to enable
+// cookies for objects compiled without them, instead of loading challenges
+// that can never succeed; see pkg/collector/ebpf/loader.go.
+#ifdef YEET_NO_SYNCOOKIE
+volatile const __u8 scrub_syncookie_helpers = 0;
+#else
+volatile const __u8 scrub_syncookie_helpers = 1;
+#endif
+
 // Set by the loader. While 0 the verifier prunes every SYN cookie helper call,
 // so kernels without them (< 6.0) still load xdp_scrub.
 volatile const __u32 scrub_syncookies = 0;
@@ -3643,6 +3653,12 @@ static __always_inline void sc_reply_v6(struct ethhdr *eth, struct ipv6hdr *ip6,
 // number. Options are left out, so the cookie always encodes the default MSS;
 // no connection ever uses it.
 static __always_inline __s64 sc_gen_cookie(void *ip, struct tcphdr *tcp, const int v6, __u32 style) {
+#ifdef YEET_NO_SYNCOOKIE
+    // The build's libbpf headers do not declare the Linux 6.6 helpers; the
+    // loader never enables cookies for such objects (scrub_syncookie_helpers).
+    (void)ip; (void)tcp; (void)v6; (void)style;
+    return -1;
+#else
     struct tcphdr th;
     __builtin_memcpy(&th, tcp, sizeof(th));
     th.doff = 5;
@@ -3656,9 +3672,15 @@ static __always_inline __s64 sc_gen_cookie(void *ip, struct tcphdr *tcp, const i
     struct iphdr iph;
     __builtin_memcpy(&iph, ip, sizeof(iph));
     return bpf_tcp_raw_gen_syncookie_ipv4(&iph, &th, sizeof(th));
+#endif
 }
 
 static __always_inline int sc_check_cookie(void *ip, struct tcphdr *tcp, const int v6, __u32 style) {
+#ifdef YEET_NO_SYNCOOKIE
+    // See sc_gen_cookie: no helpers compiled in, no cookie can validate.
+    (void)ip; (void)tcp; (void)v6; (void)style;
+    return 0;
+#else
     struct tcphdr th;
     __builtin_memcpy(&th, tcp, sizeof(th));
     // The check takes seq - 1 as the ISN and ack_seq - 1 as the cookie.
@@ -3674,6 +3696,7 @@ static __always_inline int sc_check_cookie(void *ip, struct tcphdr *tcp, const i
     struct iphdr iph;
     __builtin_memcpy(&iph, ip, sizeof(iph));
     return bpf_tcp_raw_check_syncookie_ipv4(&iph, &th) == 0;
+#endif
 }
 
 static __always_inline void sc_reply(struct ethhdr *eth, void *ip, struct tcphdr *tcp, const int v6,

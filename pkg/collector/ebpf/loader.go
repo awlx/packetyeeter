@@ -206,6 +206,9 @@ func (l *Loader) Load() error {
 	// Disabled, the verifier prunes the cookie code and these maps stay
 	// unused; the verified-source LRUs alone preallocate tens of MiB.
 	if l.cfg.Mode == ModeScrub && l.cfg.SynCookies {
+		if err := requireScrubSyncookieHelpers(spec); err != nil {
+			return err
+		}
 		if err := checkSynCookieSupport(); err != nil {
 			return err
 		}
@@ -364,6 +367,26 @@ func (l *Loader) configureScrubSpec(spec *ebpf.CollectionSpec) error {
 		if err := v.Set(value); err != nil {
 			return fmt.Errorf("set %s: %w", name, err)
 		}
+	}
+	return nil
+}
+
+// requireScrubSyncookieHelpers refuses to enable SYN cookies for an object
+// compiled without the Linux 6.6 helper declarations. libbpf headers older
+// than 1.3 do not declare the uapi helpers (ids 204-207); the Makefile then
+// compiles the object with YEET_NO_SYNCOOKIE, and loading it with cookies
+// enabled would run challenges that can never succeed.
+func requireScrubSyncookieHelpers(spec *ebpf.CollectionSpec) error {
+	v, ok := spec.Variables["scrub_syncookie_helpers"]
+	if !ok {
+		return errors.New("BPF object has no scrub_syncookie_helpers variable")
+	}
+	var compiled uint8
+	if err := v.Get(&compiled); err != nil {
+		return fmt.Errorf("read scrub_syncookie_helpers: %w", err)
+	}
+	if compiled != 1 {
+		return errors.New("-scrub-syn-cookies needs an eBPF object built with libbpf >= 1.3, whose headers declare the Linux 6.6 SYN cookie helpers; rebuild the object")
 	}
 	return nil
 }
