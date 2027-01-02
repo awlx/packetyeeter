@@ -312,7 +312,19 @@ At 16.3 Mpps all cores were full in every case, one round each:
 
 So counting is the main cost here too. With sampling the node still loses packets
 at that rate, as it does without any rule. The flood had no real connections in
-it, so how many of them lose a packet with sampling was not measured.
+it.
+
+How many connections lose a packet with sampling was measured on 2027-01-01 on the
+same machine, now with kernel 7.3.8: 7.6 Mpps of random ACKs, half IPv4 and half
+IPv6, and 3.3 Mpps of clean UDP, with `-scrub-connections 262144` and
+`-scrub-connection-count-sample 16`. Linux clients sent a 100-byte request every
+5 s on connections that were already open. After 60 s of counting, 616 of 900 of
+them (three runs) lost a packet when dropping began. 615 went on after a
+retransmission, usually about 0.2 s and at most 0.42 s later. One got no answer for
+30 s; why is not known, but the flood was above the default
+`-scrub-connection-flood-pps` of 4,000,000. There is no matching run without
+sampling yet. [How long to count](operations.md#cost-of-counting) explains why slow
+connections are learned late.
 
 Connections that are open when the rule comes, during a flood of 450,000
 random ACKs per second to the same address and port
