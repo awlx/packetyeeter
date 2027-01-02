@@ -13,6 +13,7 @@ package collector
 
 import (
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"math"
 	"net"
@@ -66,6 +67,38 @@ func bpfObjPath() string {
 	return "ebpf/c/protector.bpf.o"
 }
 
+// verifierLogLevel returns 2 when YEET_BPF_VERIFY_LOG is set, so a failing
+// load dumps the full kernel verifier log instead of just the error line.
+// Used to diagnose verifier incompatibilities on a specific kernel (e.g. the
+// bpf-load-matrix CI job).
+func verifierLogLevel() ebpf.LogLevel {
+	if os.Getenv("YEET_BPF_VERIFY_LOG") != "" {
+		return 2
+	}
+	return 0
+}
+
+func dumpVerifierLog(t *testing.T, err error) {
+	t.Helper()
+	path := os.Getenv("YEET_BPF_VERIFY_LOG")
+	if path == "" {
+		return
+	}
+	var verr *ebpf.VerifierError
+	if !errors.As(err, &verr) {
+		return
+	}
+	f, ferr := os.Create(path)
+	if ferr != nil {
+		t.Logf("write verifier log %s: %v", path, ferr)
+		return
+	}
+	defer f.Close()
+	for _, l := range verr.Log {
+		fmt.Fprintln(f, l)
+	}
+}
+
 // loadPrograms mirrors the loader: only the named programs, all maps.
 func loadPrograms(t *testing.T, names ...string) *ebpf.Collection {
 	t.Helper()
@@ -83,8 +116,15 @@ func loadPrograms(t *testing.T, names ...string) *ebpf.Collection {
 			delete(spec.Programs, n)
 		}
 	}
-	coll, err := ebpf.NewCollection(spec)
+	opts := ebpf.CollectionOptions{Programs: ebpf.ProgramOptions{LogLevel: verifierLogLevel()}}
+	if opts.Programs.LogLevel != 0 {
+		// Full logs of this program family are tens of MB; start big so the
+		// failure tail is not truncated.
+		opts.Programs.LogSizeStart = 128 << 20
+	}
+	coll, err := ebpf.NewCollectionWithOptions(spec, opts)
 	if err != nil {
+		dumpVerifierLog(t, err)
 		t.Fatalf("new collection: %v", err)
 	}
 	t.Cleanup(coll.Close)

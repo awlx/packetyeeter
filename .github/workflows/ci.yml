@@ -219,7 +219,12 @@ jobs:
       - name: Build and load eBPF programs
         run: |
           echo "Kernel: $(uname -r)"
-          make bpf-load-test
+          YEET_BPF_VERIFY_LOG=/tmp/verifier.log make bpf-load-test
+
+      - name: Dump verifier log on failure
+        if: failure()
+        run: |
+          tail -n 800 /tmp/verifier.log 2>/dev/null || echo "no verifier log written"
 
   scrub-regress:
     # xdp_scrub must decide every packet of a fixed corpus like the PR base
