@@ -369,6 +369,29 @@ func TestCloseAfterAHang(t *testing.T) {
 	}
 }
 
+// The last look at the counters can be the one with which the card is given up.
+func TestCloseGivesUpTheCard(t *testing.T) {
+	b := newBench(t, 0, drop("a", "192.0.2.1/32"), drop("b", "192.0.2.2/32"))
+	b.card.failRead = errors.New("no")
+	for range maxBadReads - 1 {
+		b.tick()
+	}
+	hung := false
+	b.card.onRemove = func(uint32) error {
+		if hung {
+			return nil
+		}
+		hung = true
+		b.advance(2 * time.Second)
+		return errors.New("timeout")
+	}
+	b.want(t, 2, "before the stop")
+	if err := b.Close(); err != nil || !hung {
+		t.Errorf("hung %v, error %v", hung, err)
+	}
+	b.want(t, 0, "closed")
+}
+
 func TestReopenedCardDoesNotHang(t *testing.T) {
 	b := newBench(t, 0, drop("a", "192.0.2.1/32"))
 	b.card.onRemove = func(uint32) error { b.advance(20 * time.Second); return errors.New("timeout") }
