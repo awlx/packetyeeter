@@ -209,9 +209,8 @@ jobs:
 
       - name: Build and load eBPF programs
         run: |
-          make bpf
-          sudo -E env "PATH=$$PATH" go test -tags e2e_ebpf -count=1 \
-            -run 'TestAllProgramsLoad|TestScrubChecksStackFitsOldKernels' -v ./pkg/collector
+          echo "Kernel: $(uname -r)"
+          make bpf-load-test
 
   scrub-regress:
     # xdp_scrub must decide every packet of a fixed corpus like the PR base

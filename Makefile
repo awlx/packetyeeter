@@ -26,7 +26,7 @@ LDFLAGS := -s -w \
 	-X PacketYeeter/pkg/buildinfo.Commit=$(COMMIT) \
 	-X PacketYeeter/pkg/buildinfo.BuildDate=$(BUILD_DATE)
 
-.PHONY: all proto proto-lint proto-breaking bpf collector analyzer yeetctl clean install-buf install-nfpm deps lint test portable-test e2e-test e2e-ebpf-test e2e-scrub-test bench-scrub-veth scrub-regress linux install-services run-collector run-analyzer dist-binaries packages
+.PHONY: all proto proto-lint proto-breaking bpf bpf-load-test collector analyzer yeetctl clean install-buf install-nfpm deps lint test portable-test e2e-test e2e-ebpf-test e2e-scrub-test bench-scrub-veth scrub-regress linux install-services run-collector run-analyzer dist-binaries packages
 
 # Default target
 all: proto collector analyzer
@@ -111,6 +111,12 @@ e2e-test: proto
 # toolchain setup-go installed.
 e2e-ebpf-test: proto bpf
 	sudo -E env "PATH=$$PATH" $(GO) test -tags e2e_ebpf -run 'TestKernelBlockEnforcement|TestScrubSourceVerified|TestXDPVerdicts|Fragment|ScrubChecks|AllowlistRules|TestScrubConnections|TCPTime|TCVlanExtension|TestAllProgramsLoad|TestScrubChecksStackFitsOldKernels' -v ./pkg/collector/...
+
+# Load-test the compiled programs on this kernel (needs root + BPF).
+# Verifier failures on specific kernels surface here; CI runs this target on
+# ubuntu-22.04 (Linux 5.15) and ubuntu-24.04 (Linux 6.8) runners.
+bpf-load-test: bpf
+	sudo -E env "PATH=$$PATH" $(GO) test -tags e2e_ebpf -count=1 -run 'TestAllProgramsLoad|TestScrubChecksStackFitsOldKernels' -v ./pkg/collector
 
 # Check against the real kernel maps that a collector whose -dry-run,
 # -allowlist or -policy cannot be applied does not attach. Same requirements as
