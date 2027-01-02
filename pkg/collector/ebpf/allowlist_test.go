@@ -101,3 +101,107 @@ func TestAllowlistNilMapsNoop(t *testing.T) {
 		t.Errorf("SyncAllowlist with nil maps returned error: %v", err)
 	}
 }
+
+func TestLpmKeyFromNetIPv6Host128(t *testing.T) {
+	_, ipNet, err := net.ParseCIDR("2001:db8::1/128")
+	if err != nil {
+		t.Fatalf("ParseCIDR: %v", err)
+	}
+
+	v4, v6, err := lpmKeyFromNet(ipNet)
+	if err != nil {
+		t.Fatalf("lpmKeyFromNet: %v", err)
+	}
+	if v4 != nil {
+		t.Fatalf("expected nil v4 key for IPv6 /128, got %+v", v4)
+	}
+	if v6 == nil {
+		t.Fatal("expected non-nil v6 key")
+	}
+	if v6.Prefixlen != 128 {
+		t.Errorf("Prefixlen = %d, want 128", v6.Prefixlen)
+	}
+	var want [16]byte
+	copy(want[:], net.ParseIP("2001:db8::1").To16())
+	if v6.Data != want {
+		t.Errorf("Data = %v, want %v", v6.Data, want)
+	}
+}
+
+func TestLpmKeyFromNetMappedIPv6Host128(t *testing.T) {
+	// ::ffff:a.b.c.d/128 must converge on the plain IPv4 prefix so native IPv4
+	// packets are allowlisted by the kernel map. Before the fix this produced a
+	// v6 key with a ::ffff: prefix no real packet carries.
+	_, ipNet, err := net.ParseCIDR("::ffff:198.51.100.7/128")
+	if err != nil {
+		t.Fatalf("ParseCIDR: %v", err)
+	}
+
+	v4, v6, err := lpmKeyFromNet(ipNet)
+	if err != nil {
+		t.Fatalf("lpmKeyFromNet: %v", err)
+	}
+	if v6 != nil {
+		t.Fatalf("mapped /128 stayed in the IPv6 trie: %+v", v6)
+	}
+	if v4 == nil {
+		t.Fatal("expected non-nil v4 key for mapped /128")
+	}
+	if v4.Prefixlen != 32 {
+		t.Errorf("Prefixlen = %d, want 32", v4.Prefixlen)
+	}
+	want := [4]byte{198, 51, 100, 7}
+	if v4.Data != want {
+		t.Errorf("Data = %v, want %v", v4.Data, want)
+	}
+}
+
+func TestLpmKeyFromNetMappedIPv6PrefixUnwraps(t *testing.T) {
+	// A mapped prefix longer than 96 bits is exactly the corresponding plain
+	// IPv4 prefix: ::ffff:198.51.100.0/120 unwraps to 198.51.100.0/24.
+	_, ipNet, err := net.ParseCIDR("::ffff:198.51.100.0/120")
+	if err != nil {
+		t.Fatalf("ParseCIDR: %v", err)
+	}
+
+	v4, v6, err := lpmKeyFromNet(ipNet)
+	if err != nil {
+		t.Fatalf("lpmKeyFromNet: %v", err)
+	}
+	if v6 != nil {
+		t.Fatalf("mapped /120 stayed in the IPv6 trie: %+v", v6)
+	}
+	if v4 == nil {
+		t.Fatal("expected non-nil v4 key for mapped /120")
+	}
+	if v4.Prefixlen != 24 {
+		t.Errorf("Prefixlen = %d, want 24", v4.Prefixlen)
+	}
+	want := [4]byte{198, 51, 100, 0}
+	if v4.Data != want {
+		t.Errorf("Data = %v, want %v", v4.Data, want)
+	}
+}
+
+func TestLpmKeyFromNetMappedIPv6Prefix96StaysV6(t *testing.T) {
+	// A prefix of 96 bits or fewer still covers the ::ffff:0:0 prefix itself
+	// (or shorter) and must stay in the IPv6 trie.
+	_, ipNet, err := net.ParseCIDR("::ffff:198.51.100.0/96")
+	if err != nil {
+		t.Fatalf("ParseCIDR: %v", err)
+	}
+
+	v4, v6, err := lpmKeyFromNet(ipNet)
+	if err != nil {
+		t.Fatalf("lpmKeyFromNet: %v", err)
+	}
+	if v4 != nil {
+		t.Fatalf("mapped /96 moved to the v4 trie: %+v", v4)
+	}
+	if v6 == nil {
+		t.Fatal("expected non-nil v6 key for mapped /96")
+	}
+	if v6.Prefixlen != 96 {
+		t.Errorf("Prefixlen = %d, want 96", v6.Prefixlen)
+	}
+}

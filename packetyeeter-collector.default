@@ -4,8 +4,9 @@
 # Network interface to attach eBPF programs to
 INTERFACE=eth0
 
-# Address of the analyzer daemon (host:port)
-ANALYZER_ADDR=127.0.0.1:9090
+# Address of the analyzer daemon (host:port). [::1] connects over IPv6
+# loopback, which still reaches IPv4-bound servers on dual-stack Linux.
+ANALYZER_ADDR=[::1]:9090
 
 # Prometheus metrics HTTP listen address. Bind to loopback or a trusted
 # management network unless Prometheus reaches this host over protected links.

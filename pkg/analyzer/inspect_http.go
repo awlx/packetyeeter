@@ -20,6 +20,7 @@ import (
 
 	aidetection "PacketYeeter/pkg/analyzer/aidetection"
 	"PacketYeeter/pkg/analyzer/reputation"
+	"PacketYeeter/pkg/iputil"
 	"PacketYeeter/pkg/ml"
 )
 
@@ -280,6 +281,10 @@ func registerInspectorHandlers(a *Analyzer, mux *http.ServeMux) {
 			http.Error(w, "ip required", http.StatusBadRequest)
 			return
 		}
+		// Canonical form so "2001:DB8::1" and "2001:db8::1" are the same key.
+		if canonical, ok := iputil.CanonicalIPString(ip); ok {
+			ip = canonical
+		}
 		det := a.AIEngine.GetLatestDetection("ip:" + ip)
 		resp := struct {
 			Detection  *detectionDTO `json:"detection,omitempty"`
@@ -333,8 +338,14 @@ func registerInspectorHandlers(a *Analyzer, mux *http.ServeMux) {
 			http.Error(w, "invalid ip address", http.StatusBadRequest)
 			return
 		}
+		// Canonical form so detection keys, recording, and the response all
+		// use one spelling regardless of how the address was submitted.
+		ipStr := req.IP
+		if canonical, ok := iputil.CanonicalIPString(req.IP); ok {
+			ipStr = canonical
+		}
 		// Get detection details if available
-		det := a.AIEngine.GetLatestDetection("ip:" + req.IP)
+		det := a.AIEngine.GetLatestDetection("ip:" + ipStr)
 		var asn string
 		var confidence float64
 		var category aidetection.BotCategory
@@ -363,11 +374,11 @@ func registerInspectorHandlers(a *Analyzer, mux *http.ServeMux) {
 		a.AIEngine.RecordFalsePositive(ipAddr, asn, confidence, category, wasBlocked)
 
 		// Start recording immediately for this IP
-		a.AIEngine.StartRecordingForIP(req.IP, "fp")
+		a.AIEngine.StartRecordingForIP(ipStr, "fp")
 
 		writeJSON(w, map[string]interface{}{
 			"status":  "ok",
-			"message": "false positive recorded for " + req.IP,
+			"message": "false positive recorded for " + ipStr,
 			"labels":  req.Labels,
 		})
 	}))
@@ -394,8 +405,14 @@ func registerInspectorHandlers(a *Analyzer, mux *http.ServeMux) {
 			http.Error(w, "invalid ip address", http.StatusBadRequest)
 			return
 		}
+		// Canonical form so detection keys, recording, and the response all
+		// use one spelling regardless of how the address was submitted.
+		ipStr := req.IP
+		if canonical, ok := iputil.CanonicalIPString(req.IP); ok {
+			ipStr = canonical
+		}
 		// Get detection details if available
-		det := a.AIEngine.GetLatestDetection("ip:" + req.IP)
+		det := a.AIEngine.GetLatestDetection("ip:" + ipStr)
 		var asn string
 		var confidence float64
 		var category aidetection.BotCategory
@@ -628,12 +645,16 @@ func registerInspectorHandlers(a *Analyzer, mux *http.ServeMux) {
 		if req.Label == "" {
 			req.Label = "manual"
 		}
+		ipStr := req.IP
+		if canonical, ok := iputil.CanonicalIPString(req.IP); ok {
+			ipStr = canonical
+		}
 		// Start recording immediately
-		a.AIEngine.StartRecordingForIP(req.IP, req.Label)
+		a.AIEngine.StartRecordingForIP(ipStr, req.Label)
 		writeJSON(w, map[string]interface{}{
 			"status":  "ok",
-			"message": "started recording for " + req.IP,
-			"ip":      req.IP,
+			"message": "started recording for " + ipStr,
+			"ip":      ipStr,
 			"label":   req.Label,
 		})
 	}))
@@ -678,10 +699,14 @@ func registerInspectorHandlers(a *Analyzer, mux *http.ServeMux) {
 		}
 
 		// Get detection details
-		det := a.AIEngine.GetLatestDetection("ip:" + req.IP)
+		ipStr := req.IP
+		if canonical, ok := iputil.CanonicalIPString(req.IP); ok {
+			ipStr = canonical
+		}
+		det := a.AIEngine.GetLatestDetection("ip:" + ipStr)
 		if det == nil {
 			// Detection not found, but still save the label
-			logrus.WithField("ip", req.IP).Warn("Detection not found, saving label without detection context")
+			logrus.WithField("ip", ipStr).Warn("Detection not found, saving label without detection context")
 		}
 
 		// Save to training dataset (non-blocking)

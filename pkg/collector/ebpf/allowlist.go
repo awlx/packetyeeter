@@ -49,6 +49,15 @@ func lpmKeyFromNet(ipNet *net.IPNet) (v4 *lpmKeyV4, v6 *lpmKeyV6, err error) {
 		if ip6 == nil {
 			return nil, nil, fmt.Errorf("invalid IPv6 address %q", ipNet.IP)
 		}
+		// IPv4-mapped IPv6 inputs converge on the IPv4 trie: ::ffff:a.b.c.d/128
+		// becomes the plain IPv4 prefix a.b.c.d/<ones-96>, so lookups from
+		// native IPv4 packets match. Prefixes of 96 bits or fewer still cover
+		// the ::ffff:0:0 prefix itself and stay in the IPv6 trie.
+		if ip4 := ipNet.IP.To4(); ip4 != nil && ones > 96 {
+			key := &lpmKeyV4{Prefixlen: uint32(ones - 96)}
+			copy(key.Data[:], ip4)
+			return key, nil, nil
+		}
 		key := &lpmKeyV6{Prefixlen: uint32(ones)}
 		copy(key.Data[:], ip6)
 		return nil, key, nil

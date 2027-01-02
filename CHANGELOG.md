@@ -1,5 +1,32 @@
 # PacketYeeter Changelog
 
+## 2027-01-02 - IPv6 compatibility fixes
+
+- Fixed: the host-mode ICMPv6 rate limiter dropped all ICMPv6 above the shared
+  limit, including Neighbor and Router Solicitation/Advertisement and MLD, which
+  can break neighbour discovery on a busy host. ICMPv6 control messages (types
+  130-136) and error messages (types 1-4) are now exempt; echo request/reply and
+  other informational messages stay rate-limited. Floods of exempt types do not
+  count against the limit, so verify NICs on the same LAN cannot be saturated
+  with NDP alone by this change.
+- TC ingress/egress now parse IPv4/IPv6 behind VLAN tags and, for IPv6, behind
+  Hop-by-Hop, Routing, and Destination Options headers, so TCP and UDP there are
+  visible to handshake tracking, JA4T, and JA4L (XDP already did this). Packets
+  behind IPv6 fragment headers are no longer tracked as garbage TCP.
+- TCP timestamp parsing no longer depends on a fixed frame offset, which keeps
+  the verifier happy now that VLAN tags and extension headers move the TCP
+  header.
+- Kernel allowlist lookups now canonicalize IPv4-mapped IPv6 input:
+  `::ffff:a.b.c.d/128` allowlist entries land in the IPv4 trie, block
+  commands for `::ffff:a.b.c.d` carry the plain IPv4 bytes, and mapped signal
+  addresses converge with plain IPv4 in reputation and entity keys. Analyzer
+  string entity keys (feedback allowlist, learning window, inspector) are
+  canonicalized so `2001:DB8::1` and `2001:db8::1` are the same key.
+- The packaged analyzer default now listens on `[::]:9090` and the collector
+  default connects to `[::1]:9090`, so the packaged pair works on IPv6-only
+  hosts. CLI flag defaults are unchanged.
+- Try rate-limit or allowlist changes with `-dry-run` first.
+
 ## 2027-01-01 - SYN cookies for floods spread over many destinations
 
 - New collector flag `-scrub-syn-cookie-total-syn-pps` (default `0`, off): with
