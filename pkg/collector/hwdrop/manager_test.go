@@ -4,7 +4,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/netip"
+	"slices"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -22,6 +24,7 @@ type fakeCard struct {
 	failRemove, failCheck  error
 	installs, installLimit int
 	refuse                 func(Match) bool
+	onRemove               func(uint32) error
 	// lostAnswer makes Install fail after the filter went in.
 	lostAnswer    bool
 	now           func() time.Time
@@ -55,6 +58,11 @@ func (c *fakeCard) Remove(h uint32) error {
 	if c.failRemove != nil {
 		return c.failRemove
 	}
+	if c.onRemove != nil {
+		if err := c.onRemove(h); err != nil {
+			return err
+		}
+	}
 	delete(c.filters, h)
 	delete(c.stats, h)
 	return nil
@@ -80,8 +88,8 @@ func (c *fakeCard) open() (Card, error) {
 	if c.onOpen != nil {
 		c.onOpen()
 	}
-	if n := len(c.filters); n > 0 && c.failRemove != nil {
-		return nil, &LeftoverError{Filters: n, Err: c.failRemove}
+	if len(c.filters) > 0 && c.failRemove != nil {
+		return nil, &LeftoverError{Handles: slices.Collect(maps.Keys(c.filters)), Err: c.failRemove}
 	}
 	clear(c.filters)
 	clear(c.stats)

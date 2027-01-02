@@ -12,6 +12,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 	"time"
 
@@ -53,13 +54,13 @@ func OpenTC(iface string) (Card, error) {
 	driver, err := os.Readlink(filepath.Join("/sys/class/net", iface, "device/driver"))
 	if err != nil {
 		err = fmt.Errorf("%s has no hardware driver: %w", iface, err)
-		if _, ierr := os.Lstat(filepath.Join("/sys/class/net", iface)); errors.Is(ierr, os.ErrNotExist) {
-			return nil, &CleanError{err} // its filters went with it
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, &CleanError{err} // or is gone, and its filters with it
 		}
 		return nil, err
 	}
 	if name := filepath.Base(driver); !drivers[name] {
-		return nil, fmt.Errorf("driver %s of %s is not supported (needs mlx5_core)", name, iface)
+		return nil, &CleanError{fmt.Errorf("driver %s of %s is not supported (needs mlx5_core)", name, iface)}
 	}
 	return openTC(iface, false)
 }
@@ -87,9 +88,7 @@ func (c *tcCard) prepare() error {
 	if err := errors.Join(sock.SetSendTimeout(&tv), sock.SetReceiveTimeout(&tv), sock.SetExtAck(true)); err != nil {
 		return fmt.Errorf("set up netlink: %w", err)
 	}
-	if err := c.addQdisc(); err != nil {
-		return err
-	}
+	// Before anything that can fail: what an earlier run left goes on dropping.
 	found, foreign, err := c.dump()
 	if err != nil {
 		return fmt.Errorf("list tc filters: %w", err)
@@ -99,6 +98,9 @@ func (c *tcCard) prepare() error {
 	}
 	if foreign {
 		return &CleanError{ErrForeignFilter}
+	}
+	if err := c.addQdisc(); err != nil {
+		return &CleanError{err}
 	}
 	// mlx5 creates its table for filters with the first one and deletes it with the
 	// last. Each time, the card switches all packets it receives to another root
@@ -124,7 +126,8 @@ var anchor = Match{Dst: netip.MustParsePrefix("0.0.0.0/32"), Proto: 253}
 // LeftoverError if any of those are left.
 func (c *tcCard) removeAll(found map[uint32]tcFilter) (int, error) {
 	var last error
-	removed, left := 0, 0
+	removed, hangs := 0, false
+	var left []uint32
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	for handle := range found {
@@ -132,15 +135,21 @@ func (c *tcCard) removeAll(found map[uint32]tcFilter) (int, error) {
 		if handle == anchorHandle {
 			continue
 		}
+		if hangs { // do not wait for each of them
+			left = append(left, handle)
+			continue
+		}
+		start := time.Now()
 		if err := c.remove(handle); err != nil {
+			hangs = time.Since(start) >= time.Second
 			last = err
-			left++
+			left = append(left, handle)
 		} else {
 			removed++
 		}
 	}
-	if left > 0 {
-		return removed, &LeftoverError{Filters: left, Err: last}
+	if len(left) > 0 {
+		return removed, &LeftoverError{Handles: left, Err: last}
 	}
 	if _, ok := found[anchorHandle]; ok {
 		if err := c.remove(anchorHandle); err != nil {
@@ -182,7 +191,20 @@ func RemoveStale(iface string) (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	return c.removeAll(found)
+	n := 0
+	for range 3 { // removeAll does not try all of them if the card hangs
+		removed := 0
+		removed, err = c.removeAll(found)
+		n += removed
+		var left *LeftoverError
+		if !errors.As(err, &left) {
+			break
+		}
+		maps.DeleteFunc(found, func(handle uint32, _ tcFilter) bool {
+			return handle != anchorHandle && !slices.Contains(left.Handles, handle)
+		})
+	}
+	return n, err
 }
 
 func (c *tcCard) Close() error {

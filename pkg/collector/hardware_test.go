@@ -8,6 +8,7 @@ import (
 	"maps"
 	"math/rand"
 	"net/netip"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -42,10 +43,14 @@ func (c *fakeCard) failed(op string) error {
 
 // open removes what is left, as OpenTC does.
 func (c *fakeCard) open() (hwdrop.Card, error) {
+	left := &hwdrop.LeftoverError{}
 	for h := range c.filters {
 		if err := c.Remove(h); err != nil {
-			return nil, &hwdrop.LeftoverError{Filters: len(c.filters), Err: err}
+			left.Handles, left.Err = append(left.Handles, h), err
 		}
+	}
+	if left.Err != nil {
+		return nil, left
 	}
 	return c, nil
 }
@@ -112,7 +117,6 @@ func newHWBench(t *testing.T) *hwBench {
 	logger := logrus.New()
 	logger.SetOutput(io.Discard)
 	b := &hwBench{xdp: newFakeRuleMaps(), now: ruleT0}
-	now := func() time.Time { return b.now }
 	b.card = &fakeCard{overrules: map[uint32]bool{}, filters: map[uint32]hwdrop.Match{}, stats: map[uint32]hwdrop.Counts{}, log: &b.log}
 	logger.AddHook(b.card)
 	b.xdp.swapFail = func(fam, _ int) error {
@@ -121,18 +125,28 @@ func newHWBench(t *testing.T) *hwBench {
 		}
 		return nil
 	}
-	m := hwdrop.NewManager(hwdrop.Config{
-		Destinations: true, Logger: logger, Open: b.card.open, Now: now,
-	}, ruleT0)
 	e := newRuleEngine(b.xdp)
-	e.hw = &hardwareDrops{
-		manager: m, logger: logger,
+	b.Collector = &Collector{Logger: logger, rules: e}
+	e.hw = b.newHW()
+	b.restart()
+	return b
+}
+
+func (b *hwBench) newHW() *hardwareDrops {
+	return &hardwareDrops{
+		logger:     b.Logger,
 		dropped:    func() (uint64, error) { return b.total, nil },
-		now:        now,
+		now:        func() time.Time { return b.now },
 		localAddrs: func() ([]netip.Addr, error) { return nil, nil },
 	}
-	b.Collector = &Collector{Logger: logger, rules: e, hw: m}
-	return b
+}
+
+// restart opens the card like a new collector.
+func (b *hwBench) restart() {
+	b.hw = hwdrop.NewManager(hwdrop.Config{
+		Destinations: true, Logger: b.Logger, Open: b.card.open, Now: b.rules.hw.now,
+	}, b.now)
+	b.rules.hw.manager = b.hw
 }
 
 func (b *hwBench) took(t *testing.T, want ...string) {
@@ -626,6 +640,88 @@ func TestHardwareThatKeepsAFilter(t *testing.T) {
 	mustApply(t, b.rules, upsert(testRule("b", "192.0.2.2/32", 5)), b.now)
 }
 
+// What XDP drops now must not reach it as passed while a filter in the card still
+// drops it, whichever rule or run the filter is from.
+func TestHardwareFilterWithoutItsRule(t *testing.T) {
+	pass := func(r *apiv1.Rule) { r.Action = apiv1.RuleAction_RULE_ACTION_PASS }
+	for _, v := range []struct{ name, net, half, host string }{
+		{"IPv4", "192.0.2.0/24", "192.0.2.0/25", "192.0.2.1/32"},
+		{"IPv6", "2001:db8::/32", "2001:db8::/33", "2001:db8::1/128"},
+	} {
+		// How the filter for the host stays in the card while nothing but a broader
+		// DROP rule is left.
+		for name, prepare := range map[string]func(*hwBench){
+			"expired": func(b *hwBench) {
+				short := testRule("host", v.host, 5)
+				short.ExpiresAt = timestamppb.New(b.now.Add(time.Minute))
+				mustApply(t, b.rules, upsert(short, testRule("net", v.net, 6)), b.now)
+				b.tick()
+				b.card.fail = failing("remove")
+				if ids, err := b.rules.Expire(b.now.Add(2 * time.Minute)); err != nil || len(ids) != 1 {
+					t.Fatal(ids, err)
+				}
+			},
+			"expired, card given up": func(b *hwBench) {
+				short := testRule("host", v.host, 5)
+				short.ExpiresAt = timestamppb.New(b.now.Add(time.Minute))
+				mustApply(t, b.rules, upsert(short, testRule("net", v.net, 6)), b.now)
+				b.tick()
+				b.card.fail = failing("remove", "read")
+				for range 4 {
+					b.tick()
+				}
+				if ids, err := b.rules.Expire(b.now.Add(2 * time.Minute)); err != nil || len(ids) != 1 {
+					t.Fatal(ids, err)
+				}
+			},
+			"of an earlier run": func(b *hwBench) {
+				b.card.filters[7] = hwdrop.Match{Dst: netip.MustParsePrefix(v.host), AnyProto: true}
+				b.card.fail = failing("remove")
+				b.restart()
+				// The first rules come in all the same.
+				mustApply(t, b.rules, upsert(testRule("net", v.net, 6)), b.now)
+			},
+		} {
+			for change, d := range map[string]*apiv1.RuleSetDelta{
+				"swapped for PASS":    upsert(testRule("net", v.net, 6, pass)),
+				"PASS in front":       upsert(testRule("p", v.half, 1, pass)),
+				"replaced by PASS":    {Replace: true, Upsert: []*apiv1.Rule{testRule("p", v.net, 1, pass)}},
+				"removed, other PASS": {Remove: []string{"net"}, Upsert: []*apiv1.Rule{testRule("p", v.host, 1, pass)}},
+			} {
+				t.Run(v.name+" "+name+", "+change, func(t *testing.T) {
+					b := newHWBench(t)
+					prepare(b)
+					for range 3 {
+						if _, err := b.rules.Apply(d, b.now); err == nil {
+							t.Fatal("XDP passes what the card drops")
+						}
+						b.checkCard(t, "after the refusal")
+						b.tick()
+					}
+					// What lets nothing new pass goes in.
+					mustApply(t, b.rules, upsert(testRule("more", v.half, 3)), b.now)
+					b.card.fail = nil
+					for range 40 {
+						b.tick()
+					}
+					mustApply(t, b.rules, d, b.now)
+					b.tick()
+					b.checkCard(t, "with the card back")
+				})
+			}
+		}
+	}
+}
+
+func failing(ops ...string) func(string) error {
+	return func(op string) error {
+		if slices.Contains(ops, op) {
+			return errors.New("busy")
+		}
+		return nil
+	}
+}
+
 // A controller sends all its rules every minute, and each time the card refuses to
 // let go of another filter. Renewals and new rules must get through.
 func TestFaultyCardDoesNotKeepRulesOut(t *testing.T) {
@@ -795,5 +891,92 @@ func TestHardwareNeverDropsMoreThanXDP(t *testing.T) {
 	t.Logf("%d filters and %d failed changes", filters, failures)
 	if filters < 1000 || failures < 1000 {
 		t.Error("too few for the test to mean anything")
+	}
+}
+
+// With rules that expire and filters of earlier runs, a filter can overrule XDP
+// without any change. But no change may let packets through that the card goes on
+// dropping, until the time for that is up.
+func TestNoChangePassesWhatTheCardDrops(t *testing.T) {
+	hosts := []netip.Addr{}
+	for _, a := range []string{"192.0.2.1", "192.0.2.2", "192.0.2.200", "2001:db8::1", "2001:db8::2", "2001:db8::f00"} {
+		hosts = append(hosts, netip.MustParseAddr(a))
+	}
+	dsts := []string{"192.0.2.0/24", "192.0.2.1/32", "192.0.2.2/32", "2001:db8::/32", "2001:db8::1/128", "2001:db8::2/128"}
+	refused, alone, late := 0, 0, 0
+	for seed := range int64(400) {
+		r := rand.New(rand.NewSource(seed))
+		b := newHWBench(t)
+		b.card.fail = func(op string) error {
+			if op == "remove" && r.Intn(4) > 0 || op == "read" && r.Intn(4) == 0 {
+				return errors.New("busy")
+			}
+			return nil
+		}
+		dropped := func() map[string]bool { // by both the card and XDP
+			out := map[string]bool{}
+			for h, m := range b.card.filters {
+				for _, a := range hosts {
+					for _, proto := range []uint8{6, 17} {
+						if m.Dst.Contains(a) && (m.AnyProto || m.Proto == proto) {
+							out[fmt.Sprint(h, " ", a, " ", proto)] = b.liveDrops(t, a, proto)
+						}
+					}
+				}
+			}
+			return out
+		}
+		for step := range 60 {
+			d := &apiv1.RuleSetDelta{Replace: r.Intn(8) == 0}
+			for _, id := range []string{"a", "b", "c", "d"} {
+				switch r.Intn(5) {
+				case 0:
+					d.Remove = append(d.Remove, id)
+				case 1:
+					d.Upsert = append(d.Upsert, testRule(id, dsts[r.Intn(len(dsts))], uint32(r.Intn(3)), func(p *apiv1.Rule) {
+						p.ExpiresAt = timestamppb.New(b.now.Add(time.Duration(2+r.Intn(20)) * time.Second))
+						if r.Intn(3) == 0 {
+							p.Action = apiv1.RuleAction_RULE_ACTION_PASS
+						}
+						if n := r.Intn(3); n > 0 {
+							p.Protocols = []uint32{[]uint32{6, 17}[n-1]}
+						}
+					}))
+				}
+			}
+			before := dropped()
+			clear(b.card.overrules)
+			if _, err := b.rules.Apply(d, b.now); err != nil {
+				refused++
+			}
+			after := dropped()
+			for k, xdp := range after {
+				if was, ok := before[k]; ok && was && !xdp {
+					if len(b.card.overrules) == 0 {
+						t.Fatalf("seed %d, step %d: %s (filter, address, protocol) passes XDP now, but not the card", seed, step, k)
+					}
+					late++
+				}
+				if !xdp {
+					alone++
+				}
+			}
+			if r.Intn(10) == 0 { // killed
+				b.rules = newRuleEngine(b.xdp)
+				b.xdp.tries = newFakeRuleMaps().tries
+				b.rules.hw = b.newHW()
+				b.restart()
+			}
+			for range r.Intn(4) {
+				b.tick()
+				if _, err := b.rules.Expire(b.now); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+	}
+	t.Logf("%d changes refused, %d times a filter dropped alone, %d times let through after the limit", refused, alone, late)
+	if refused < 1000 || alone < 1000 {
+		t.Error("the test hardly tests")
 	}
 }
