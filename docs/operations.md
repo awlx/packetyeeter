@@ -1322,8 +1322,7 @@ How long to count:
 - What helps slow connections depends on their traffic:
   - Requests that are answered within that time: count every packet if the node can
     take it, for at least as long as the clients pause between requests. The request
-    and the ACK for its answer are then enough. This follows from the code and has
-    not been measured in such a flood.
+    and the ACK for its answer are then enough.
   - Single packets further apart: counting every packet can make it worse, because
     packets are remembered for a shorter time. Only a larger table helps, from a
     `-scrub-connection-flood-pps` above the current `seen_packets`, at 8 bytes per
@@ -1331,6 +1330,13 @@ How long to count:
 
   Set both flags before an attack. Changing them takes a restart of the collector,
   which forgets all connections.
+- If the node cannot take it, a low sampling rate can be the better compromise. In
+  a 7.6 Mpps flood counted for 60 s with `-scrub-connection-flood-pps 16000000`, a
+  25G node lost 2.7 to 8.4% of clean packets while it counted all, and less than
+  0.1% with a rate of 4 or 16. With 4, 11 to 26 of 300 connections with a request
+  every 5 s lost a packet when dropping began, with 16 it was 156 to 165. With a
+  request every 30 s, most lost one at either rate, and none when all packets were
+  counted ([measurement](scrub-throughput.md#connection-tracking)).
 - Connections that are not learned lose one packet when dropping begins, as long as
   the flood is below `-scrub-connection-flood-pps`. Above it some can be cut off
   while it lasts.

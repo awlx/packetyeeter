@@ -322,9 +322,27 @@ IPv6, and 3.3 Mpps of clean UDP, with `-scrub-connections 262144` and
 them (three runs) lost a packet when dropping began. 615 went on after a
 retransmission, usually about 0.2 s and at most 0.42 s later. One got no answer for
 30 s; why is not known, but the flood was above the default
-`-scrub-connection-flood-pps` of 4,000,000. There is no matching run without
-sampling yet. [How long to count](operations.md#cost-of-counting) explains why slow
-connections are learned late.
+`-scrub-connection-flood-pps` of 4,000,000.
+[How long to count](operations.md#cost-of-counting) explains why slow connections
+are learned late.
+
+Three sampling rates were compared on 2027-01-02 on the same machine and kernel,
+with the same rate of random ACKs, 60 s of counting and
+`-scrub-connection-flood-pps 16000000`, so 16,777,216 packets are remembered. Each
+connection was already open and sent one request at the given interval. The numbers
+are the lowest and highest of three runs:
+
+| `-scrub-connection-count-sample` | 1 (all) | 4 | 16 |
+| --- | --- | --- | --- |
+| Lost a packet when dropping began, of 200 with a request every second | 3 to 28 | 0 | 0 to 2 |
+| the same, of 300 with one every 5 s | 2 to 4 | 11 to 26 | 156 to 165 |
+| the same, of 500 with one every 30 s | 0 | 374 to 440 | 461 to 492 |
+| Clean packets lost while counting | 2.7 to 8.4% | 0.06 to 0.09% | 0.07 to 0.08% |
+
+No connection broke. The table was four times as large as on the day before, so the
+two days cannot be compared directly. With every packet counted, all of these
+connections should have been learned. That some still lost a packet is probably due
+to the node, which was losing clean packets too, but this was not examined.
 
 Connections that are open when the rule comes, during a flood of 450,000
 random ACKs per second to the same address and port
