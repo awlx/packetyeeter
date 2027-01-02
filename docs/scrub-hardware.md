@@ -592,7 +592,7 @@ also reported on its own; see
 | Device reset, filters gone or no longer counted | noticed at the next read; the rule can move in again after 30 seconds |
 | Counters unreadable three times in a row | all rules leave the card for 30 seconds |
 | Filter cannot be removed | it goes on dropping; logged, `packetyeeter_scrub_hw_stuck_filters` is above 0, tried again every second, and if the card was given up, after 1, 2, 4 seconds and so on up to 30. Changes that it would overrule are refused at first, and no further rule goes into the card |
-| Card or driver hangs | a rule change that takes a filter out waits for it, and so does a stop; other changes only wait while the collector moves filters or opens the card again |
+| Card or driver hangs | a rule change that takes a filter out waits for it, and so does a stop; other changes, and the end of rules that expire, only wait while the collector reads or moves filters or opens the card again |
 | Collector stops | filters are removed first |
 | Collector is killed, or a stop takes over 5 seconds | **filters stay and go on dropping**, unlike XDP; the next start removes them before anything else, in every mode and with or without the flag |
 

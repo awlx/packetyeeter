@@ -7,6 +7,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"maps"
 	"net"
 	"net/netip"
 	"os"
@@ -41,6 +42,7 @@ type tcCard struct {
 	ifindex int
 	mu      sync.Mutex // Read runs concurrently with the rest
 	sock    *nl.SocketHandle
+	ours    map[uint32]bool // handles of filters that are surely ours
 	// software keeps the filters out of the card, for tests on kernels
 	// without one.
 	software bool
@@ -71,7 +73,7 @@ func openTC(iface string, software bool) (*tcCard, error) {
 	if err != nil {
 		return nil, fmt.Errorf("open netlink: %w", err)
 	}
-	c := &tcCard{ifindex: ifi.Index, sock: &nl.SocketHandle{Socket: sock}, software: software}
+	c := &tcCard{ifindex: ifi.Index, sock: &nl.SocketHandle{Socket: sock}, ours: map[uint32]bool{}, software: software}
 	if err := c.prepare(); err != nil {
 		sock.Close()
 		return nil, err
@@ -113,8 +115,11 @@ func (c *tcCard) prepare() error {
 func (c *tcCard) removeAll(found map[uint32]tcFilter) (int, error) {
 	var last error
 	left := 0
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	for handle := range found {
-		if err := c.Remove(handle); err != nil {
+		c.ours[handle] = true
+		if err := c.remove(handle); err != nil {
 			last = err
 			left++
 		}
@@ -163,7 +168,7 @@ func RemoveStale(iface string) (int, error) {
 		return 0, err
 	}
 	defer sock.Close()
-	c := &tcCard{ifindex: ifi.Index, sock: &nl.SocketHandle{Socket: sock}}
+	c := &tcCard{ifindex: ifi.Index, sock: &nl.SocketHandle{Socket: sock}, ours: map[uint32]bool{}}
 	found, _, err := c.dump()
 	if err != nil {
 		return 0, err
@@ -274,6 +279,9 @@ func (c *tcCard) install(handle uint32, m Match) error {
 		}
 		err = c.add(handle, m)
 	}
+	if err == nil {
+		c.ours[handle] = true
+	}
 	return err
 }
 
@@ -353,15 +361,28 @@ func (c *tcCard) Remove(handle uint32) error {
 }
 
 func (c *tcCard) remove(handle uint32) error {
+	if !c.ours[handle] {
+		// Its installation failed. The kernel may have it all the same, or the
+		// handle was taken: it gives someone else's filter the lowest free one.
+		found, _, err := c.dump()
+		if err != nil {
+			return fmt.Errorf("list tc filters: %w", err)
+		}
+		if _, ok := found[handle]; !ok {
+			return nil
+		}
+	}
 	req := c.request(unix.RTM_DELTFILTER, unix.NLM_F_ACK, handle, unix.ETH_P_ALL)
 	req.AddData(nl.NewRtAttr(nl.TCA_KIND, nl.ZeroTerminated("flower")))
 	_, err := req.Execute(unix.NETLINK_ROUTE, 0)
 	if err == nil || errors.Is(err, unix.ENOENT) {
+		delete(c.ours, handle)
 		return nil
 	}
 	// The error does not say whether the filter was gone already.
 	if found, _, derr := c.dump(); derr == nil {
 		if _, ok := found[handle]; !ok {
+			delete(c.ours, handle)
 			return nil
 		}
 	}
@@ -387,6 +408,11 @@ func (c *tcCard) read() (map[uint32]Sample, error) {
 	if err != nil {
 		return nil, err
 	}
+	// Someone deleted the others, and their handles may be given to new filters.
+	maps.DeleteFunc(c.ours, func(handle uint32, _ bool) bool {
+		_, ok := found[handle]
+		return !ok
+	})
 	out := make(map[uint32]Sample, len(found))
 	for handle, f := range found {
 		if c.software || f.inHW && f.counted {

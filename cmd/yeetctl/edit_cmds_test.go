@@ -105,7 +105,7 @@ func TestRulesListCounters(t *testing.T) {
 			rule("tune", apiv1.RuleAction_RULE_ACTION_TUNE),
 		}}},
 		Counters: []*apiv1.ScrubRuleCounters{
-			{CollectorId: "x", Rules: []*apiv1.RuleCounters{{Scope: "a", RuleId: "dns", MatchedPackets: 10, MatchedBytes: 100, DroppedPackets: 10, DroppedBytes: 100}}},
+			{CollectorId: "x", Rules: []*apiv1.RuleCounters{{Scope: "a", RuleId: "dns", MatchedPackets: 10, MatchedBytes: 100, DroppedPackets: 10, DroppedBytes: 100, HardwarePackets: 7}}},
 			{CollectorId: "y", DryRun: true, Rules: []*apiv1.RuleCounters{{Scope: "a", RuleId: "dns", MatchedPackets: 5, MatchedBytes: 50}}},
 		},
 	}}
@@ -116,7 +116,7 @@ func TestRulesListCounters(t *testing.T) {
 		t.Errorf("counters shown without -counters:\n%s", out)
 	}
 	_, out, errOut := run(rulesCLI, sub("list", "-counters")...)
-	contains(t, out, "matched 15 packets (150 bytes), dropped 10 packets (100 bytes) on 2 collector(s); 1 of them in -dry-run, which drops nothing\n")
+	contains(t, out, "matched 15 packets (150 bytes), dropped 10 packets (100 bytes) on 2 collector(s); 1 of them in -dry-run, which drops nothing; the network card dropped 7 of the packets\n")
 	if n := strings.Count(out, "no counters reported"); n != 1 {
 		t.Errorf("%d rules without counters, want only the new one:\n%s%s", n, out, errOut)
 	}

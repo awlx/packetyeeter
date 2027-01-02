@@ -160,6 +160,9 @@ func (c *Collector) removeStaleHardwareDrops() {
 	}
 }
 
+// openCard is replaced in tests.
+var openCard = hwdrop.OpenTC
+
 func (c *Collector) startHardwareDrops() {
 	if !c.Config.ScrubHWPredrop {
 		return
@@ -170,7 +173,7 @@ func (c *Collector) startHardwareDrops() {
 	}
 	c.hw = hwdrop.NewManager(hwdrop.Config{
 		MinPPS:       c.Config.ScrubHWPredropMinPPS,
-		Open:         func() (hwdrop.Card, error) { return hwdrop.OpenTC(c.Config.Interface) },
+		Open:         func() (hwdrop.Card, error) { return openCard(c.Config.Interface) },
 		Destinations: c.fingerprints != nil,
 		Delay:        hwdrop.CountDelay,
 		Logger:       c.Logger,

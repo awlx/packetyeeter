@@ -1,6 +1,7 @@
 package collector
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -17,6 +18,7 @@ import (
 
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/sirupsen/logrus"
+	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
 // fakeCard keeps the order of what happens to it and to XDP's rules in log.
@@ -301,12 +303,64 @@ func TestHardwareDestinationsAreTakenOnce(t *testing.T) {
 		b.card.stats[h] = hwdrop.Counts{Packets: 4, FrameBytes: 256}
 	}
 	b.tick()
+	b.fingerprints = newFingerprinter(&fakeFPStore{})
+	b.fingerprints.sleep = func(time.Duration) {}
+	b.signalQueue = make(chan *apiv1.Signal, 10)
+	b.Config.FingerprintTop = 32
+	b.connected.Store(true)
+	if err := b.fingerprints.start(); err != nil {
+		t.Fatal(err)
+	}
+	b.flushFingerprints()
+	if len(b.signalQueue) != 1 {
+		t.Fatalf("%d signals", len(b.signalQueue))
+	}
+	if d := (<-b.signalQueue).ScrubDestination; d.GetPackets() != 4 || d.GetDroppedPackets() != 4 || d.GetHardwarePackets() != 4 {
+		t.Errorf("signal %v", d)
+	}
+
+	for h := range b.card.filters {
+		b.card.stats[h] = hwdrop.Counts{Packets: 8, FrameBytes: 512}
+	}
+	b.tick()
 	want := map[netip.Addr]uint64{netip.MustParseAddr("192.0.2.1"): 4}
 	if got := b.hw.TakeDestinations(); !maps.Equal(got, want) {
 		t.Errorf("got %v, want %v", got, want)
 	}
 	if got := b.hw.TakeDestinations(); len(got) != 0 {
 		t.Errorf("again: %v", got)
+	}
+}
+
+// The flag, the timer and the stop, without the engine's test clock.
+func TestHardwareFromStartToStop(t *testing.T) {
+	defer func(f func(string) (hwdrop.Card, error)) { openCard = f }(openCard)
+	for _, tt := range []struct{ flag, dryRun, opens bool }{{true, false, true}, {true, true, false}, {false, false, false}} {
+		b := newHWBench(t)
+		opened := false
+		openCard = func(string) (hwdrop.Card, error) { opened = true; return b.card.open() }
+		c := &Collector{Logger: b.Logger, rules: newRuleEngine(b.xdp), Config: Config{Interface: "no-such-port", ScrubHWPredrop: tt.flag, DryRun: tt.dryRun}}
+		c.ctx, c.cancel = context.WithCancel(context.Background())
+		mustApply(t, c.rules, upsert(testRule("a", "192.0.2.1/32", 5, func(r *apiv1.Rule) { r.ExpiresAt = timestamppb.New(time.Now().Add(time.Hour)) })), time.Now())
+		c.startHardwareDrops()
+		if opened != tt.opens {
+			t.Fatalf("%+v: opened %v", tt, opened)
+		}
+		if !tt.opens {
+			c.cancel()
+			continue
+		}
+		c.wg.Add(1)
+		go c.runRuleExpiry()
+		for deadline := time.Now().Add(20 * time.Second); c.hw.Status().Rules == 0; time.Sleep(20 * time.Millisecond) {
+			if time.Now().After(deadline) {
+				t.Fatal("the rule did not move into the card")
+			}
+		}
+		c.Stop()
+		if len(b.card.filters) != 0 || !b.card.closed {
+			t.Errorf("after the stop: %v, closed %v", b.card.filters, b.card.closed)
+		}
 	}
 }
 
@@ -323,6 +377,9 @@ func TestHardwareDropsAreInTheRuleCounters(t *testing.T) {
 	active, _, err := b.rules.Counters()
 	if err != nil || len(active) != 1 || active[0].RuleCounter != want || active[0].hardware != 10 {
 		t.Errorf("active %+v, %v", active, err)
+	}
+	if r := b.ruleCounterSignal(active, false).RuleCounters.Rules[0]; r.HardwarePackets != 10 || r.DroppedPackets != 13 {
+		t.Errorf("signal %v", r)
 	}
 
 	// Another destination under the same id is a new rule for the counters: the old

@@ -1646,7 +1646,8 @@ What changes for a rule in the card:
 - **Fingerprints and incidents do not see them.** Senders, ports, sizes and TTLs of
   packets that the card drops are unknown. A controller must not take a missing
   fingerprint as the end of an attack.
-- `-auto-tune` ignores them, since they cost the node nothing to record.
+- `-auto-tune` ignores them, since they cost the node nothing to record. An older analyzer
+  counts them, so upgrade the analyzer before you set the flag.
 
 If the collector is killed (`kill -9`, a crash, the OOM killer), the filters stay in
 the card and **go on dropping**, unlike the XDP program. The next start removes them,

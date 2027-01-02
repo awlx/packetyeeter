@@ -473,15 +473,30 @@ func TestKernelOwnership(t *testing.T) {
 	ours := tcCookie
 	defer func() { tcCookie = ours }()
 	tcCookie = []byte("someone else")
-	if err := w.card.Install(9, m); err != nil {
+	if err := again.Install(9, m); err != nil {
 		t.Fatal(err)
 	}
 	tcCookie = ours
+	// Also if it has the handle that we want, and we clean up after that.
+	if err := w.card.Install(9, Match{Dst: m.Dst, Proto: protoUDP}); err == nil {
+		t.Error("installed over a foreign filter")
+	}
+	if err := w.card.Remove(9); err != nil {
+		t.Error(err)
+	}
 	// One of an earlier run next to it still goes.
 	if err := w.card.Install(10, Match{Dst: m.Dst, Proto: protoTCP}); err != nil {
 		t.Fatal(err)
 	}
-	defer w.card.Remove(9)
+	defer again.Remove(9)
+	// Or if it got the handle of a filter of ours that someone deleted.
+	w.card.ours[9] = true
+	if _, err := w.card.Read(); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.card.Remove(9); err != nil {
+		t.Error(err)
+	}
 	if _, err := openTC(name, !w.hw); !errors.Is(err, ErrForeignFilter) {
 		t.Errorf("with a foreign filter: %v", err)
 	}

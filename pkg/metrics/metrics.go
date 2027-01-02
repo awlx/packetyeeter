@@ -456,7 +456,7 @@ var (
 		"Filters that should be gone from the network card but could not be removed; they still drop",
 		nil, nil)
 	ScrubHWSkippedDesc = prometheus.NewDesc("packetyeeter_scrub_hw_skipped_rules",
-		"DROP rules that stay in XDP although they drop at least -scrub-hw-predrop-min-pps, by reason: condition (not exactly expressible, or only with too many filters), overlap (shares packets with a rule evaluated before it), local (covers the node's own addresses), capacity (no room) or refused (by the card, or lost by it)",
+		"DROP rules that stay in XDP although they drop at least -scrub-hw-predrop-min-pps, by reason: condition (not exactly expressible, or only with too many filters), overlap (shares packets with a rule evaluated before it), local (covers the node's own addresses), capacity (no room), refused (by the card, or lost by it) or waiting (its turn has not come yet)",
 		[]string{"reason"}, nil)
 	ScrubHWErrorsDesc = prometheus.NewDesc("packetyeeter_scrub_hw_errors_total",
 		"Failed operations on the network card, by operation (open, install, remove, read)",

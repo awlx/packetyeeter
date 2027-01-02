@@ -34,6 +34,8 @@
   the next start, or until they are removed by hand.
 - If the card does not let go of a filter that would overrule the new rules, the
   rule change is refused for up to 30 seconds.
+- Fixed, also without the flag: if neither the new IPv6 rules nor the previous IPv4
+  rules could be installed, a later change could write over rules still in use.
 - See [docs/operations.md](docs/operations.md#drops-in-the-network-card).
 
 ## 2026-12-31 - Exact scrub totals in floods from random sources
