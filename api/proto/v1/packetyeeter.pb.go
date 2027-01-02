@@ -2118,8 +2118,11 @@ type ScrubSettings struct {
 	// Auto mode: SYNs per second to all destinations together, without those over
 	// syn_cookie_syn_pps, that start challenges for all of them. 0: off.
 	SynCookieTotalSynPps *uint32 `protobuf:"varint,13,opt,name=syn_cookie_total_syn_pps,json=synCookieTotalSynPps,proto3,oneof" json:"syn_cookie_total_syn_pps,omitempty"`
-	unknownFields        protoimpl.UnknownFields
-	sizeCache            protoimpl.SizeCache
+	// ICMPv6 error messages (types 1-4) per source address, above 0. Higher than
+	// icmp_pps_per_source because path and PMTU errors are legitimate bursts.
+	Icmp6ErrorPpsPerSource *uint32 `protobuf:"varint,14,opt,name=icmp6_error_pps_per_source,json=icmp6ErrorPpsPerSource,proto3,oneof" json:"icmp6_error_pps_per_source,omitempty"`
+	unknownFields          protoimpl.UnknownFields
+	sizeCache              protoimpl.SizeCache
 }
 
 func (x *ScrubSettings) Reset() {
@@ -2239,6 +2242,13 @@ func (x *ScrubSettings) GetPolicy() *PolicyList {
 func (x *ScrubSettings) GetSynCookieTotalSynPps() uint32 {
 	if x != nil && x.SynCookieTotalSynPps != nil {
 		return *x.SynCookieTotalSynPps
+	}
+	return 0
+}
+
+func (x *ScrubSettings) GetIcmp6ErrorPpsPerSource() uint32 {
+	if x != nil && x.Icmp6ErrorPpsPerSource != nil {
+		return *x.Icmp6ErrorPpsPerSource
 	}
 	return 0
 }
@@ -4710,7 +4720,7 @@ const file_v1_packetyeeter_proto_rawDesc = "" +
 	"collectors\x12\x1d\n" +
 	"\n" +
 	"save_error\x18\x02 \x01(\tR\tsaveError\x123\n" +
-	"\x15connection_collectors\x18\x03 \x01(\rR\x14connectionCollectors\"\x86\b\n" +
+	"\x15connection_collectors\x18\x03 \x01(\rR\x14connectionCollectors\"\xe6\b\n" +
 	"\rScrubSettings\x120\n" +
 	"\x12udp_pps_per_source\x18\x01 \x01(\rH\x00R\x0fudpPpsPerSource\x88\x01\x01\x122\n" +
 	"\x13icmp_pps_per_source\x18\x02 \x01(\rH\x01R\x10icmpPpsPerSource\x88\x01\x01\x12Q\n" +
@@ -4726,7 +4736,8 @@ const file_v1_packetyeeter_proto_rawDesc = "" +
 	"\tallowlist\x18\v \x01(\v2\x19.packetyeeter.v1.CidrListR\tallowlist\x123\n" +
 	"\x06policy\x18\f \x01(\v2\x1b.packetyeeter.v1.PolicyListR\x06policy\x12;\n" +
 	"\x18syn_cookie_total_syn_pps\x18\r \x01(\rH\n" +
-	"R\x14synCookieTotalSynPps\x88\x01\x01B\x15\n" +
+	"R\x14synCookieTotalSynPps\x88\x01\x01\x12?\n" +
+	"\x1aicmp6_error_pps_per_source\x18\x0e \x01(\rH\vR\x16icmp6ErrorPpsPerSource\x88\x01\x01B\x15\n" +
 	"\x13_udp_pps_per_sourceB\x16\n" +
 	"\x14_icmp_pps_per_sourceB\x14\n" +
 	"\x12_udp_fragment_modeB\x15\n" +
@@ -4737,7 +4748,8 @@ const file_v1_packetyeeter_proto_rawDesc = "" +
 	"\x13_syn_cookie_syn_ppsB\x15\n" +
 	"\x13_syn_cookie_max_ppsB\x19\n" +
 	"\x17_syn_cookie_ttl_secondsB\x1b\n" +
-	"\x19_syn_cookie_total_syn_pps\" \n" +
+	"\x19_syn_cookie_total_syn_ppsB\x1d\n" +
+	"\x1b_icmp6_error_pps_per_source\" \n" +
 	"\bCidrList\x12\x14\n" +
 	"\x05cidrs\x18\x01 \x03(\tR\x05cidrs\"D\n" +
 	"\n" +

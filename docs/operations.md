@@ -17,7 +17,7 @@ Default listeners are convenient for labs but should be deliberately bound in pr
 
 | Component | Listener | Default | Guidance |
 | :--- | :--- | :--- | :--- |
-| Analyzer gRPC | `-listen-addr` | `0.0.0.0:9090` | Plaintext and unauthenticated by default: anyone who can reach it can stream signals and, with `-enable-watch-api`, read the decision stream. The rule and filter settings calls (`-enable-rule-api`) need `-control-client-names`, unless `-insecure-rule-api` opens them to everyone. Turn on [mTLS](#tls-and-mtls), restrict the control-plane RPCs with `-control-client-names`, and firewall it to collectors and controllers. |
+| Analyzer gRPC | `-listen-addr` | `[::]:9090` | Plaintext and unauthenticated by default: anyone who can reach it can stream signals and, with `-enable-watch-api`, read the decision stream. On Linux, `[::]` binds IPv4 and IPv6 together, so an IPv6-only firewall rule leaves the IPv4 side open. The rule and filter settings calls (`-enable-rule-api`) need `-control-client-names`, unless `-insecure-rule-api` opens them to everyone. Turn on [mTLS](#tls-and-mtls), restrict the control-plane RPCs with `-control-client-names`, and firewall it to collectors and controllers on both address families. |
 | Analyzer metrics | `-metrics-addr` | `:9091` | Bind to loopback/management networks or restrict with firewall/VPN. |
 | Analyzer inspector | `-inspect-addr` | `127.0.0.1:9092` | Keep loopback unless placed behind trusted access controls. State-mutating routes are protected by a same-origin/DNS-rebinding guard; behind a reverse proxy, add the proxy hostname to `-inspect-trusted-hosts` so mutating requests are accepted. Read-only GETs are never gated. |
 | Analyzer pprof | `-pprof-addr` | `:6060` when enabled | Enable only temporarily for diagnostics and bind securely. |
@@ -1353,6 +1353,7 @@ nothing changes until a client sets something:
 |---|---|---|
 | `udp_pps_per_source` | 2500 | UDP limit per source address. No flag. Above 0. |
 | `icmp_pps_per_source` | 100 | ICMP and ICMPv6 limit per source address. No flag. Above 0. |
+| `icmp6_error_pps_per_source` | 1000 | ICMPv6 errors (types 1-4) per source address. No flag. Above 0; they no longer share `icmp_pps_per_source` or ride its exemptions. |
 | `udp_fragment_mode` | `-udp-frag-mode` | `RATE` or `DROP`. |
 | `drop_bad_tcp_flags` | `true` | SYN+FIN, Xmas and NULL packets. No flag. |
 | `slow_path_pps` | `-scrub-slow-path-pps` | `0` = unlimited. |

@@ -336,12 +336,29 @@ struct {
 //   12 = do not check TCP flags (nonzero = off)
 //   13 = scrub mode: tables known to be empty (see SCRUB_EMPTY_*)
 //   14 = scrub mode: rules (see CONFIG_KEY_SCRUB_RULES)
+//   16 = ICMPv6 error rate limit (pps; see CONFIG_KEY_ICMP6_ERR_LIMIT)
 struct {
     __uint(type, BPF_MAP_TYPE_ARRAY);
-    __uint(max_entries, 16);
+    __uint(max_entries, 32);
     __type(key, __u32);
     __type(value, __u32);
 } config_map SEC(".maps");
+
+// Per-CPU scratch for parse_tcp_timestamp. Replaces the previous 40-byte stack
+// buffer: kernels 5.15/6.8 reject the option walk's variable-offset reads of a
+// stack buffer ("invalid variable-offset read from stack R1"), which broke
+// tc_ingress_syn_monitor on those kernels. The walk offsets are masked below
+// 64 in asm, so every read stays statically inside this 128-byte per-CPU
+// value; per-CPU also keeps concurrent TC invocations from clobbering each
+// other. Bytes past the copied options region keep the previous call's data,
+// but the gates below only read bytes inside the copied region (see the
+// per-read bounds comments), so stale bytes can never yield a timestamp.
+struct {
+    __uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+    __uint(max_entries, 1);
+    __type(key, __u32);
+    __type(value, __u8[128]);
+} ts_scratch_map SEC(".maps");
 
 // Perf Event Array for Fingerprinting
 struct {
@@ -762,14 +779,18 @@ static __always_inline void emit_incident_v6(struct xdp_md *ctx, struct in6_addr
 // subprogram): passing PTR_TO_PACKET to a subprogram is only reliably
 // verifiable on Linux 5.10+, and this project targets Linux 5.4+.
 //
-// The option bytes are first copied into a stack buffer with per-byte bounds
-// checks, and the walk runs over that buffer instead of over packet pointers.
-// On the TC ingress path the TCP base offset is no longer a single fixed value
-// (up to two VLAN tags ahead of the IPv4 header), and an unrolled
-// variable-length option walk over a variable-offset packet pointer made the
-// verifier's pointer-id state explode ("BPF program is too large"). Parsing
-// stack scalars keeps every iteration bounded, no matter where the TCP header
-// sits in the frame.
+// The option bytes are first copied into a per-CPU map scratch buffer with
+// per-byte bounds checks, and the walk runs over that buffer instead of over
+// packet pointers or a stack buffer. On the TC ingress path the TCP base
+// offset is no longer a single fixed value (up to three VLAN tags ahead of the
+// IPv4 header), and an unrolled variable-length option walk over a
+// variable-offset packet pointer made the verifier's pointer-id state explode
+// ("BPF program is too large"). Parsing map scalars keeps every iteration
+// bounded, no matter where the TCP header sits in the frame. A stack buffer
+// was tried first, but kernels 5.15/6.8 reject its variable-offset reads
+// ("invalid variable-offset read from stack"); map values are read at any
+// variable offset within their static size, so the walk masks its offset
+// below 64 (see the loop) and reads stay inside the 128-byte value.
 #define TCP_TS_MAX_OPTIONS 8
 static __always_inline int parse_tcp_timestamp(struct tcphdr *tcp, void *data_end, __u32 *ts_val, __u32 *ts_ecr) {
     // Initialize outputs
@@ -800,10 +821,14 @@ static __always_inline int parse_tcp_timestamp(struct tcphdr *tcp, void *data_en
     // region to the real TCP header: reading a fixed 40 bytes past tcp+20
     // would let a doff==5 SYN treat its first payload bytes as options, so an
     // attacker could forge 08 0A ... payload into a fake timestamp. Per-byte
-    // bounds checks prune each read; the walk below then sees only stack
+    // bounds checks prune each read; the walk below then sees only map-value
     // scalars and converges.
     __u32 options_len = tcp_hdr_len - 20;
-    __u8 opt[40] = {};
+    __u32 scratch_key = 0;
+    __u8 *opt = bpf_map_lookup_elem(&ts_scratch_map, &scratch_key);
+    if (!opt) {
+        return 0;
+    }
     __u8 *src = (__u8 *)(tcp + 1);
     #pragma unroll
     for (int i = 0; i < 40; i++) {
@@ -816,13 +841,11 @@ static __always_inline int parse_tcp_timestamp(struct tcphdr *tcp, void *data_en
         opt[i] = src[i];
     }
 
-    // Parse options with bounded loop over the stack buffer. Bounds stay the
-    // constant buffer size: bounding the walk by the runtime options_len
-    // instead makes off's verifier value unknown-masked and the kernel rejects
-    // the variable-offset stack read. Bytes past the copied options region are
-    // zero-filled, so a malformed option crossing the declared TCP header end
-    // can only read zeros, never packet payload; the copy loop above is what
-    // keeps payload bytes out.
+    // Parse options with bounded loop over the map scratch buffer. Bytes past
+    // the copied options region are NOT zero-filled: instead, every read is
+    // gated to land inside the copied region, so a malformed option crossing
+    // the declared TCP header end can only fall through without advancing,
+    // never read packet payload and never yield a timestamp.
     // Manual unroll to avoid verifier issues
     int found = 0;
     int off = 0;
@@ -834,8 +857,14 @@ static __always_inline int parse_tcp_timestamp(struct tcphdr *tcp, void *data_en
             continue;
         }
 
-        // Bounds checks first
-        if (off >= 40 || off + 1 > 40) {
+        // Mask keeps every read statically inside the 128-byte map value
+        // (off <= 63, widest read off+9): the verifier must be able to bound
+        // variable-offset map-value reads, and it does not track the tighter
+        // runtime gate against options_len across the unrolled walk.
+        asm volatile("%0 &= 0x3f" : "+r"(off));
+
+        // Stop reading once past the copied options region.
+        if (off >= (__s32)options_len) {
             continue;
         }
 
@@ -852,8 +881,8 @@ static __always_inline int parse_tcp_timestamp(struct tcphdr *tcp, void *data_en
             continue;
         }
 
-        // All other options have length field
-        if (off + 2 > 40) {
+        // All other options have length field; require it inside the copy too
+        if (off + 2 > (__s32)options_len) {
             continue;
         }
 
@@ -864,8 +893,11 @@ static __always_inline int parse_tcp_timestamp(struct tcphdr *tcp, void *data_en
             continue;
         }
 
-        // TCP Timestamp option (kind=8, len=10)
-        if (kind == 8 && len == 10 && off + 10 <= 40) {
+        // TCP Timestamp option (kind=8, len=10). The whole option must fit in
+        // the DECLARED options region: off + 10 <= options_len (was <= 40,
+        // which accepted a truncated timestamp and reported zero-filled
+        // bytes as its TSecr).
+        if (kind == 8 && len == 10 && off + 10 <= (__s32)options_len) {
             // Read TSval (bytes 2-5)
             *ts_val = bpf_ntohl(*(__u32 *)&opt[off + 2]);
 
@@ -875,8 +907,8 @@ static __always_inline int parse_tcp_timestamp(struct tcphdr *tcp, void *data_en
             found = 1;
         }
 
-        // Advance to next option (with bounds check)
-        if (len <= 40 && off + len <= 40) {
+        // Advance to next option (with bounds check against the copy)
+        if (len <= 40 && off + (__s32)len <= (__s32)options_len) {
             off += len;
         } else {
             break;
@@ -998,7 +1030,7 @@ __attribute__((noinline)) int name(ctx_type *ctx, __u32 l3_off) {               
     void *data = (void *)(long)ctx->data;                                            \
     void *data_end = (void *)(long)ctx->data_end;                                    \
     /* In asm for the reason given in scrub_ipv6_entry. Callers pass the offset */  \
-    /* parse_eth_vlan produced, at most eth + 2 parsed VLAN tags = 38 bytes. */     \
+    /* parse_eth_vlan produced, at most eth + 3 parsed VLAN tags = 26 bytes. */      \
     __u64 off = l3_off;                                                              \
     asm volatile("%0 &= 0x3f" : "+r"(off));                                          \
     struct ipv6hdr *ip6 = data + off;                                                \
@@ -1100,8 +1132,10 @@ static __always_inline int parse_ipv6_l4_skb(struct __sk_buff *ctx, struct ipv6h
 #define CONFIG_KEY_MONITOR_MODE 1
 #define CONFIG_KEY_UDP_LIMIT    2
 #define CONFIG_KEY_BAD_FLAGS_OFF 12
+#define CONFIG_KEY_ICMP6_ERR_LIMIT 16
 #define DEFAULT_ICMP_LIMIT 100
 #define DEFAULT_UDP_LIMIT  2500
+#define DEFAULT_ICMP6_ERR_LIMIT 1000
 
 static __always_inline int monitor_mode_enabled(void) {
     __u32 key = CONFIG_KEY_MONITOR_MODE;
@@ -1304,8 +1338,17 @@ static __always_inline int check_l4_v4(struct xdp_md *ctx, struct iphdr *ip, voi
 }
 
 // l4_proto, l4_hdr and is_frag come from parse_ipv6_l4.
+// ICMPv6 MLD (130-132, 143) must originate from a link-local address
+// (fe80::/10) or the unspecified address (::) to qualify for the exemption.
+// RFC 4291 reserves fc00::/7; fe80::/10 is fe80 through febf.
+static __always_inline int icmp6_mld_source_ok(struct in6_addr *saddr) {
+    __be32 w0 = saddr->in6_u.u6_addr32[0];
+    return w0 == 0 ||
+           (bpf_ntohl(w0) & 0xffc00000) == 0xfe800000;
+}
+
 static __always_inline int check_l4_v6(struct xdp_md *ctx, __u8 l4_proto, void *l4_hdr, int is_frag, void *data_end,
-                                       struct in6_addr *saddr, __u64 now, int is_monitor, const int scrub) {
+                                       struct in6_addr *saddr, __u64 now, __u8 hop_limit, int is_monitor, const int scrub) {
     // DROP mode hard-drops every IPv6 fragment. RATE mode checks fragments like
     // any other packet, so low-MTU paths are not unconditionally blackholed.
     if (is_frag && udp_frag_mode() == UDP_FRAG_MODE_DROP) {
@@ -1339,25 +1382,54 @@ static __always_inline int check_l4_v6(struct xdp_md *ctx, __u8 l4_proto, void *
         hash = hash_v6(hash_mix(scrub_hash_keys[0], 1, rate_proto == IPPROTO_ICMPV6 ? IPPROTO_ICMPV6 : IPPROTO_UDP),
                        2, saddr) >> 32;
     if (rate_proto == IPPROTO_ICMPV6) {
-        // Neighbor Discovery (135/136), Router Solicitation/Advertisement
-        // (133/134) and MLD (130-132) keep hosts on the network working, and
-        // the ICMPv6 errors (1-4) carry path/PMTU state, so rate-limiting them
-        // keyed only on the source address blackholes hosts above the shared
-        // threshold. Exempt those types; keep rate limiting echo
-        // request/reply and the remaining informational types. A fragment
-        // carries no readable ICMPv6 type (RFC 6980 forbids fragmenting ND
-        // anyway), so it stays rate limited.
+        // Host-mode exemptions, all type- and field-gated (review feedback on
+        // PR #185): the previous type-only exemption let any source send
+        // unlimited, uncounted ND/MLD/error traffic by spoofing the type
+        // byte. Now:
+        //   - ND (133-137) is exempt only with hop limit 255 (RFC 4861 6.1.1);
+        //   - MLD (130-132, 143) is exempt only with hop limit 1 from a
+        //     link-local or unspecified source (RFC 3810 11 / RFC 4291);
+        //   - errors (1-4) are no longer exempt; they carry path/PMTU state,
+        //     so they get their own counted rate limit
+        //     (CONFIG_KEY_ICMP6_ERR_LIMIT, default 1000 pps) instead of
+        //     silently bypassing the shared ICMP limit;
+        //   - scrub mode keeps no exemption at all: forwarded traffic through
+        //     the scrubber must not bypass rate limiting.
+        // A fragment carries no readable ICMPv6 type (RFC 6980 forbids
+        // fragmenting ND anyway), so it stays rate limited.
         int icmp_exempt = 0;
-        if (!is_frag && l4_proto == IPPROTO_ICMPV6) {
+        if (!is_frag && !scrub && l4_proto == IPPROTO_ICMPV6) {
             // Require the full minimal ICMPv6 header (type, code, checksum)
             // before exempting; a one-byte truncated type must not bypass
             // the rate limiter.
             __u8 *icmp_hdr = l4_hdr;
-            if ((void *)(icmp_hdr + 4) <= data_end)
-                icmp_exempt = (icmp_hdr[0] >= 130 && icmp_hdr[0] <= 136) ||
-                              (icmp_hdr[0] >= 1 && icmp_hdr[0] <= 4);
+            if ((void *)(icmp_hdr + 4) <= data_end) {
+                __u8 type = icmp_hdr[0];
+                if (type >= 133 && type <= 137) {
+                    icmp_exempt = hop_limit == 255;
+                } else if ((type >= 130 && type <= 132) || type == 143) {
+                    icmp_exempt = hop_limit == 1 && icmp6_mld_source_ok(saddr);
+                }
+            }
         }
         if (!icmp_exempt) {
+            if (l4_proto == IPPROTO_ICMPV6 && !is_frag && !scrub) {
+                // Errors (1-4) and the remaining informational types keep the
+                // shared threshold only when they matched the old blanket
+                // exemption above; everything else stays rate limited on it.
+                __u8 *icmp_hdr = l4_hdr;
+                if ((void *)(icmp_hdr + 4) <= data_end && icmp_hdr[0] >= 1 && icmp_hdr[0] <= 4) {
+                    __u32 err_limit = config_limit(CONFIG_KEY_ICMP6_ERR_LIMIT, DEFAULT_ICMP6_ERR_LIMIT);
+                    __u8 first_trip = 0;
+                    if (check_rate_limit(&icmp_rates_v6, saddr, err_limit, now, &first_trip, scrub, hash)) {
+                        if (first_trip)
+                            emit_incident_v6(ctx, saddr, INCIDENT_ICMP_RATE, now);
+                        if (!is_monitor) return CHECK_DROP;
+                    }
+                    // Counted under the error limit; skip the shared limit.
+                    return CHECK_CONTINUE;
+                }
+            }
             __u32 limit = config_limit(CONFIG_KEY_ICMP_LIMIT, DEFAULT_ICMP_LIMIT); // Shared threshold
             __u8 first_trip = 0;
             if (check_rate_limit(&icmp_rates_v6, saddr, limit, now, &first_trip, scrub, hash)) {
@@ -1489,7 +1561,7 @@ int xdp_filter(struct xdp_md *ctx) {
             return XDP_PASS;
         }
 
-        if (check_l4_v6(ctx, l4_proto, l4_hdr, is_frag, data_end, &saddr, now, is_monitor, 0) == CHECK_DROP)
+        if (check_l4_v6(ctx, l4_proto, l4_hdr, is_frag, data_end, &saddr, now, ip6->hop_limit, is_monitor, 0) == CHECK_DROP)
             return XDP_DROP;
     }
 
@@ -3927,7 +3999,7 @@ static __always_inline int scrub_ipv6(struct xdp_md *ctx, struct ethhdr *eth, vo
                     emit_incident_v6(ctx, saddr, INCIDENT_MALFORMED, now);
                     return scrub_malformed(ctx, SCRUB_FAMILY_V6, is_monitor);
                 }
-                if (check_l4_v6(ctx, l4_proto, l4_hdr, is_frag, data_end, saddr, now, is_monitor, 1) == CHECK_DROP)
+                if (check_l4_v6(ctx, l4_proto, l4_hdr, is_frag, data_end, saddr, now, ip6->hop_limit, is_monitor, 1) == CHECK_DROP)
                     return scrub_drop(ctx, &rp, SCRUB_FAMILY_V6, 1);
             }
             if (scrub_syncookies && rv != RULE_VERDICT_PASS && rp.has_tcp) {
@@ -3967,7 +4039,7 @@ __attribute__((noinline)) int scrub_ipv4_entry(struct xdp_md *ctx, __u32 l3_off,
     // Bound the offset in asm: clang drops a C-level mask or check it can
     // prove redundant, leaving the verifier an unbounded packet offset. Callers
     // pass the offset parse_eth_vlan produced, at most eth + 2 parsed VLAN tags
-    // = 38 bytes, so masking to 6 bits keeps every legal value.
+    // = 26 bytes, so masking to 6 bits keeps every legal value.
     __u64 off = l3_off;
     asm volatile("%0 &= 0x3f" : "+r"(off));
     return scrub_ipv4(ctx, eth, data + off, data_end, off, tagged, is_monitor);
@@ -3984,7 +4056,7 @@ __attribute__((noinline)) int scrub_ipv6_entry(struct xdp_md *ctx, __u32 l3_off,
     // Bound the offset in asm: clang drops a C-level mask or check it can
     // prove redundant, leaving the verifier an unbounded packet offset. Callers
     // pass the offset parse_eth_vlan produced, at most eth + 2 parsed VLAN tags
-    // = 38 bytes, so masking to 6 bits keeps every legal value.
+    // = 26 bytes, so masking to 6 bits keeps every legal value.
     __u64 off = l3_off;
     asm volatile("%0 &= 0x3f" : "+r"(off));
     return scrub_ipv6(ctx, eth, data + off, data_end, off, tagged, is_monitor);

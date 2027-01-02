@@ -178,6 +178,41 @@ jobs:
       - name: Run kernel eBPF/XDP block-enforcement e2e test
         run: make e2e-ebpf-test
 
+  bpf-load-matrix:
+    # Verifier compatibility: load the compiled object on the kernels of the
+    # two Ubuntu LTS releases we target (22.04 = Linux 5.15, 24.04 = Linux
+    # 6.8). GitHub runners carry exactly those kernels, so a verifier change
+    # that breaks an old LTS fails here before rollout (PR #185 feedback
+    # item 1).
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-22.04, ubuntu-24.04]
+    runs-on: ${{ matrix.runner }}
+    continue-on-error: true
+    if: github.ref_type != 'tag'
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang llvm libbpf-dev linux-libc-dev
+
+      - name: Build and load eBPF programs
+        run: |
+          make bpf
+          sudo -E env "PATH=$$PATH" go test -tags e2e_ebpf -count=1 \
+            -run 'TestAllProgramsLoad|TestScrubChecksStackFitsOldKernels' -v ./pkg/collector
+
   scrub-regress:
     # xdp_scrub must decide every packet of a fixed corpus like the PR base
     # does. A change that alters verdicts on purpose turns this red; the PR

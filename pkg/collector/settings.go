@@ -24,6 +24,7 @@ import (
 type settingsMaps interface {
 	SetUDPSourcePPS(pps uint32) error
 	SetICMPSourcePPS(pps uint32) error
+	SetICMP6ErrorSourcePPS(pps uint32) error
 	SetUDPFragMode(mode uint32) error
 	SetBadFlagsCheck(enabled bool) error
 	SetScrubSlowPathPPS(total uint32) error
@@ -96,6 +97,13 @@ func (e *settingsEngine) Apply(u *apiv1.ScrubSettingsUpdate) (changed bool, errs
 			fail("icmp_pps_per_source", err)
 		} else {
 			cur.IcmpPpsPerSource = want.IcmpPpsPerSource
+		}
+	}
+	if want.GetIcmp6ErrorPpsPerSource() != cur.GetIcmp6ErrorPpsPerSource() {
+		if err := e.maps.SetICMP6ErrorSourcePPS(want.GetIcmp6ErrorPpsPerSource()); err != nil {
+			fail("icmp6_error_pps_per_source", err)
+		} else {
+			cur.Icmp6ErrorPpsPerSource = want.Icmp6ErrorPpsPerSource
 		}
 	}
 	if want.GetUdpFragmentMode() != cur.GetUdpFragmentMode() {
@@ -354,6 +362,13 @@ func parseIPNet(cidr string) (*net.IPNet, error) {
 	if err != nil {
 		return nil, err
 	}
+	// Go's IPNet renders an IPv4-mapped IPv6 prefix of /96 or shorter as
+	// 0.0.0.0/0, so userspace Contains would exempt or block every IPv4
+	// source while the kernel trie only holds the mapped IPv6 key. Reject it
+	// loudly, as the -allowlist flag path does.
+	if p.Addr().Is4In6() && p.Bits() <= 96 {
+		return nil, fmt.Errorf("%s is an IPv4-mapped IPv6 prefix of /96 or shorter; it would apply to every IPv4 address in userspace; use the plain IPv4 prefix instead", cidr)
+	}
 	return &net.IPNet{IP: p.Addr().AsSlice(), Mask: net.CIDRMask(p.Bits(), p.Addr().BitLen())}, nil
 }
 
@@ -403,19 +418,20 @@ func (c *Collector) startupSettings() *apiv1.ScrubSettings {
 		style = apiv1.SynCookieStyle_SYN_COOKIE_STYLE_RESET
 	}
 	s := &apiv1.ScrubSettings{
-		UdpPpsPerSource:      proto.Uint32(ebpf.DefaultUDPSourcePPS),
-		IcmpPpsPerSource:     proto.Uint32(ebpf.DefaultICMPSourcePPS),
-		UdpFragmentMode:      frag.Enum(),
-		DropBadTcpFlags:      proto.Bool(true),
-		SlowPathPps:          proto.Uint32(c.Config.ScrubSlowPathPPS),
-		SynCookieMode:        mode.Enum(),
-		SynCookieStyle:       style.Enum(),
-		SynCookieSynPps:      proto.Uint32(c.Config.SynCookieSynPPS),
-		SynCookieMaxPps:      proto.Uint32(c.Config.SynCookieMaxPPS),
-		SynCookieTotalSynPps: proto.Uint32(c.Config.SynCookieTotalSynPPS),
-		SynCookieTtlSeconds:  proto.Uint32(uint32(c.Config.SynCookieTTL / time.Second)),
-		Allowlist:            &apiv1.CidrList{},
-		Policy:               &apiv1.PolicyList{},
+		UdpPpsPerSource:        proto.Uint32(ebpf.DefaultUDPSourcePPS),
+		IcmpPpsPerSource:       proto.Uint32(ebpf.DefaultICMPSourcePPS),
+		Icmp6ErrorPpsPerSource: proto.Uint32(ebpf.DefaultICMP6ErrorSourcePPS),
+		UdpFragmentMode:        frag.Enum(),
+		DropBadTcpFlags:        proto.Bool(true),
+		SlowPathPps:            proto.Uint32(c.Config.ScrubSlowPathPPS),
+		SynCookieMode:          mode.Enum(),
+		SynCookieStyle:         style.Enum(),
+		SynCookieSynPps:        proto.Uint32(c.Config.SynCookieSynPPS),
+		SynCookieMaxPps:        proto.Uint32(c.Config.SynCookieMaxPPS),
+		SynCookieTotalSynPps:   proto.Uint32(c.Config.SynCookieTotalSynPPS),
+		SynCookieTtlSeconds:    proto.Uint32(uint32(c.Config.SynCookieTTL / time.Second)),
+		Allowlist:              &apiv1.CidrList{},
+		Policy:                 &apiv1.PolicyList{},
 	}
 	allowed := map[string]bool{}
 	c.allowedNetsMu.RLock()

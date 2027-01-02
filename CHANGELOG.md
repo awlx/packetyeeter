@@ -4,11 +4,16 @@
 
 - Fixed: the host-mode ICMPv6 rate limiter dropped all ICMPv6 above the shared
   limit, including Neighbor and Router Solicitation/Advertisement and MLD, which
-  can break neighbour discovery on a busy host. ICMPv6 control messages (types
-  130-136) and error messages (types 1-4) are now exempt; echo request/reply and
-  other informational messages stay rate-limited. Floods of exempt types do not
-  count against the limit, so verify NICs on the same LAN cannot be saturated
-  with NDP alone by this change.
+  can break neighbour discovery on a busy host. ICMPv6 control messages are now
+  exempt, but only under the conditions their RFCs require: Neighbor Discovery
+  (types 133-137) only with hop limit 255, MLD (types 130-132, 143) only with
+  hop limit 1 from a link-local or unspecified source. ICMPv6 errors (types
+  1-4) are no longer exempt: they get their own per-source limit
+  (`icmp6_error_pps_per_source`, default 1000 pps, adjustable with
+  `UpdateScrubSettings`), so spoofed or excessive errors count instead of
+  riding the shared limit unlimited. Echo request/reply and the remaining
+  informational messages stay rate-limited on the shared limit. Scrub mode
+  keeps no exemption at all, so forwarded traffic cannot bypass rate limiting.
 - TC ingress/egress now parse IPv4/IPv6 behind VLAN tags and, for IPv6, behind
   Hop-by-Hop, Routing, and Destination Options headers, so TCP there is visible
   to handshake tracking, JA4T, and JA4L (XDP already did this). Packets behind
@@ -17,17 +22,26 @@
   the verifier happy now that VLAN tags and extension headers move the TCP
   header, and it no longer treats a minimal-header SYN's first payload bytes as
   TCP options or accepts a declared header that is truncated in the packet, so
-  timestamps come from the declared options area only.
+  timestamps come from the declared options area only. The option walk now
+  reads from per-CPU map scratch instead of a stack buffer, because Linux
+  5.15 and 6.8 reject variable-offset stack reads; a new CI job loads the
+  compiled programs on both kernels to catch verifier regressions.
 - Kernel allowlist lookups now canonicalize IPv4-mapped IPv6 input:
   `::ffff:a.b.c.d/128` allowlist entries land in the IPv4 trie, block
   commands for `::ffff:a.b.c.d` carry the plain IPv4 bytes, and mapped signal
   addresses converge with plain IPv4 in reputation and entity keys. Analyzer
   string entity keys (feedback allowlist, learning window, inspector) are
   canonicalized so `2001:DB8::1` and `2001:db8::1` are the same key.
-- The packaged analyzer default now listens on `[::]:9090` and the collector
-  default connects to `[::1]:9090`, so the packaged pair works on IPv6-only
-  hosts; the deploy.sh installer now generates the same defaults. CLI flag
-  defaults are unchanged.
+- The packaged analyzer default now listens on `[::]:9090` (dual-stack on
+  Linux, so it also accepts IPv4 connections; firewall both families — see
+  docs/operations.md), and the packaged collector default connects to
+  `127.0.0.1:9090`, which also works on hosts with IPv6 disabled (set
+  `ANALYZER_ADDR=[::1]:9090` for an IPv6-only analyzer host). deploy.sh no
+  longer overwrites an existing `/etc/default` config on re-deploy, and CLI
+  flag defaults are unchanged.
+- The settings API now rejects IPv4-mapped IPv6 allowlist prefixes shorter
+  than /96 (`::ffff:0:0/96` and broader), matching the IPv4 /8 rule instead of
+  letting one prefix pass or block the whole mapped space.
 - Try rate-limit or allowlist changes with `-dry-run` first.
 
 ## 2027-01-01 - SYN cookies for floods spread over many destinations

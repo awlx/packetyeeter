@@ -181,6 +181,10 @@ const (
 	configKeyICMPLimit   uint32 = 0
 	configKeyUDPLimit    uint32 = 2
 	configKeyBadFlagsOff uint32 = 12
+	// CONFIG_KEY_ICMP6_ERR_LIMIT in protector.bpf.c: ICMPv6 error messages
+	// (types 1-4) get their own, higher limit because path and PMTU errors
+	// are legitimate bursts.
+	configKeyICMP6ErrLimit uint32 = 16
 )
 
 // Default per-source rate limits, mirroring DEFAULT_*_LIMIT in
@@ -188,6 +192,8 @@ const (
 const (
 	DefaultICMPSourcePPS uint32 = 100
 	DefaultUDPSourcePPS  uint32 = 2500
+	// DEFAULT_ICMP6_ERR_LIMIT in protector.bpf.c.
+	DefaultICMP6ErrorSourcePPS uint32 = 1000
 )
 
 // SetICMPSourcePPS sets the ICMP/ICMPv6 packets per second one source may
@@ -199,6 +205,13 @@ func (m *Maps) SetICMPSourcePPS(pps uint32) error {
 // SetUDPSourcePPS is SetICMPSourcePPS for UDP.
 func (m *Maps) SetUDPSourcePPS(pps uint32) error {
 	return m.putSourceLimit(configKeyUDPLimit, pps)
+}
+
+// SetICMP6ErrorSourcePPS sets the per-source limit for ICMPv6 error messages
+// (types 1-4). Errors share the ICMP limit's rate map, so a source flooding
+// both is stopped by whichever limit it crosses first.
+func (m *Maps) SetICMP6ErrorSourcePPS(pps uint32) error {
+	return m.putSourceLimit(configKeyICMP6ErrLimit, pps)
 }
 
 func (m *Maps) putSourceLimit(key, pps uint32) error {

@@ -3,6 +3,10 @@
 
 # gRPC listen address for collectors. [::] binds IPv6 and IPv4 together
 # (dual-stack on Linux) so IPv6-only collector hosts can connect.
+# SECURITY: this is a plaintext, unauthenticated gRPC API on BOTH address
+# families; on Linux, [::] also accepts IPv4 connections, so the usual
+# "IPv6-only firewall rule" leaves the IPv4 side open. Restrict LISTEN_ADDR
+# and firewall it (see docs/operations.md listener table).
 LISTEN_ADDR=[::]:9090
 
 # Prometheus metrics HTTP listen address. Bind to loopback or a trusted

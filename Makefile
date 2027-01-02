@@ -110,7 +110,7 @@ e2e-test: proto
 # because sudo's secure_path would otherwise pick the system go, not the
 # toolchain setup-go installed.
 e2e-ebpf-test: proto bpf
-	sudo -E env "PATH=$$PATH" $(GO) test -tags e2e_ebpf -run 'TestKernelBlockEnforcement|TestScrubSourceVerified|TestXDPVerdicts|Fragment|ScrubChecks|AllowlistRules|TestScrubConnections' -v ./pkg/collector/...
+	sudo -E env "PATH=$$PATH" $(GO) test -tags e2e_ebpf -run 'TestKernelBlockEnforcement|TestScrubSourceVerified|TestXDPVerdicts|Fragment|ScrubChecks|AllowlistRules|TestScrubConnections|TCPTime|TCVlanExtension|TestAllProgramsLoad|TestScrubChecksStackFitsOldKernels' -v ./pkg/collector/...
 
 # Check against the real kernel maps that a collector whose -dry-run,
 # -allowlist or -policy cannot be applied does not attach. Same requirements as

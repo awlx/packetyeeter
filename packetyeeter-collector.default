@@ -4,11 +4,10 @@
 # Network interface to attach eBPF programs to
 INTERFACE=eth0
 
-# Address of the analyzer daemon (host:port). [::1] connects over IPv6
-# loopback, which only reaches an analyzer listening on [::] (the packaged
-# analyzer default) or [::1]. If the analyzer was started with an IPv4-only
-# address like 0.0.0.0:9090, set ANALYZER_ADDR=127.0.0.1:9090 to match.
-ANALYZER_ADDR=[::1]:9090
+# Address of the analyzer daemon (host:port). 127.0.0.1 works on hosts with
+# IPv6 disabled; set ANALYZER_ADDR=[::1]:9090 instead if the analyzer listens
+# on [::] (its packaged default) and this host is IPv6-only.
+ANALYZER_ADDR=127.0.0.1:9090
 
 # Prometheus metrics HTTP listen address. Bind to loopback or a trusted
 # management network unless Prometheus reaches this host over protected links.

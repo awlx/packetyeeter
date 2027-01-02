@@ -447,6 +447,9 @@ func (c *Collector) Start(ctx context.Context) error {
 		if err := c.Maps.SetICMPSourcePPS(ebpf.DefaultICMPSourcePPS); err != nil {
 			return fmt.Errorf("failed to set the ICMP rate limit: %w", err)
 		}
+		if err := c.Maps.SetICMP6ErrorSourcePPS(ebpf.DefaultICMP6ErrorSourcePPS); err != nil {
+			return fmt.Errorf("failed to set the ICMPv6 error rate limit: %w", err)
+		}
 		if err := c.syncLocalAddrs(); err != nil {
 			return fmt.Errorf("failed to populate local_addrs: %w", err)
 		}

@@ -425,6 +425,9 @@ message ScrubSettings {
   // Auto mode: SYNs per second to all destinations together, without those over
   // syn_cookie_syn_pps, that start challenges for all of them. 0: off.
   optional uint32 syn_cookie_total_syn_pps = 13;
+  // ICMPv6 error messages (types 1-4) per source address, above 0. Higher than
+  // icmp_pps_per_source because path and PMTU errors are legitimate bursts.
+  optional uint32 icmp6_error_pps_per_source = 14;
 }
 
 message CidrList {
