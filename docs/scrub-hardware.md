@@ -513,9 +513,9 @@ A rule can go into the card if all of this holds:
 Filters with ports or TCP flags never match fragments; XDP drops those.
 
 `mlx5_core` makes every filter match only frames without a VLAN tag, so XDP has to drop
-tagged ones. That is from the driver's source, and for 802.1Q also seen on the emulated
-card, but not yet tried on a real one. A card that looked behind the tag would do no
-harm, because XDP applies the same rules there.
+tagged ones. That is how the driver's source reads, and a real ConnectX-5 did the same
+with 802.1Q and 802.1ad tags. A card that looked behind the tag would do no harm,
+because XDP applies the same rules there.
 
 The card gets at most 1024 filters, and at most 64 a second, since rule changes wait
 meanwhile. By default every rule that fits goes in at once, by `priority`, so that the
@@ -614,6 +614,10 @@ also reported on its own; see
   qdisc was gone after each of six normal stops.
 - One IPv6 and one IPv4 rule together on that card, at 10 Gbit/s of mixed sizes: it
   dropped what both matched.
+- Frames with a VLAN tag on that card (firmware 16.35.1012), 1,000 of each kind to an
+  address with a `DROP` rule, sent once: the card dropped all without a tag, and none with an
+  802.1Q or 802.1ad tag. XDP dropped those, all 1,000 of each. The build also had another
+  change that is not in this version.
 - **Not on a real card:** longer runs, many filters, IPv6 floods at line rate, TCP or
   fragmented floods, how long filters take to go in, a rule that leaves the card during
   a flood, and a killed collector.
