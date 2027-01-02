@@ -357,3 +357,17 @@ func TestDestinationSignalOnlyFromListedCollectors(t *testing.T) {
 		t.Fatal("report of a listed collector ignored")
 	}
 }
+
+func TestAutoTuneIgnoresDropsInTheNetworkCard(t *testing.T) {
+	now, dst := time.Now(), netip.MustParseAddr("192.0.2.1")
+	tuner := newAutoTuner(AutoTuneConfig{Mode: AutoTuneRecord, DropPPS: 1000})
+	tuner.record("a", "", dst, &apiv1.ScrubDestination{DroppedPackets: 5000, HardwarePackets: 4500, IntervalMs: 1000}, now)
+	if got := tuner.rates(now)[dst].dropped; got != 500 {
+		t.Errorf("dropped %v/s, want 500", got)
+	}
+	// Garbage must not wrap around.
+	tuner.record("a", "", dst, &apiv1.ScrubDestination{DroppedPackets: 5, HardwarePackets: 6, IntervalMs: 1000}, now)
+	if got := tuner.rates(now)[dst].dropped; got != 0 {
+		t.Errorf("dropped %v/s, want 0", got)
+	}
+}

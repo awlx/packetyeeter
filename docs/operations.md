@@ -1007,6 +1007,10 @@ Last counts are lost if the connection to the analyzer breaks at that moment, if
 the collector stays disconnected while more than 8192 rules go, or if a
 controller is too slow for its buffer.
 
+With [`-scrub-hw-predrop`](#drops-in-the-network-card) the counts include what the
+network card dropped, which is always 2.5 seconds old, and `hardware_packets` says how
+much that is. When a rule leaves the card, up to a second of its drops is missing.
+
 Each collector counts for itself. `node` is its host name; `collector_id` changes
 when it reconnects.
 
@@ -1188,9 +1192,8 @@ one. The analyzer checks every 10 seconds, on totals over the last
   over a whole prefix, with little per address, is not detected; push a rule for
   the prefix instead.
 - It needs collectors of this release with `-fingerprint-interval` above 0 and
-  different host names. While a
-  flood fills the fingerprint map, the totals are estimates, unless the collector
-  runs with [`-fingerprint-exact-totals`](#fingerprints).
+  different host names. While a flood fills the fingerprint map, the totals are
+  estimates, unless the collector runs with [`-fingerprint-exact-totals`](#fingerprints).
 - `packetyeeter_auto_tune_destinations` shows how many destinations are tuned.
 
 ### Connection tracking
@@ -1621,6 +1624,93 @@ keeps the answers for up to 1024 destinations and reuses them until the current
     connection can move to another one every 67 ms.
 - Only successful lookups are kept. Packets for the kernel slow path, and
   packets larger than the route's MTU, are looked up every time.
+
+### Drops in the network card
+
+With `-scrub-hw-predrop` (off by default), simple `DROP` rules are also installed as
+filters in the network card. The card then drops their packets before they cost CPU
+time, for floods of more small packets than the cores can receive. XDP keeps every
+rule, so whatever the card does not take is dropped there as before.
+
+It needs an NVIDIA/Mellanox card (`mlx5_core`) as the outside port, and tc offload:
+
+```bash
+ethtool -K <outside> hw-tc-offload on
+```
+
+The kernel must be built with `CONFIG_MLX5_CLS_ACT`. **Debian 13 leaves it out** (seen
+in its 6.12 kernels and in 7.3.11), so the flag has no use there; Ubuntu's 7.0 kernel
+has it. `hw-tc-offload: on` proves nothing, because some cards also have it for another
+feature. To check: `grep MLX5_CLS_ACT /boot/config-$(uname -r)`.
+
+The collector does not turn the offload on by itself. Without it,
+`packetyeeter_scrub_hw_up` is 0 and the log says why. The collector uses ingress
+priority 1 of tc on the outside port and does nothing if someone else has filters
+there. `-dry-run` installs none. When it stops, it also removes the `clsact` qdisc if
+the same run added it and nobody has filters there. The port stops sending for a moment
+then, as it does when the qdisc is added. After a crash the empty qdisc stays, which
+does no harm: `tc qdisc del dev <outside> clsact` removes it with all filters in it, so
+look for those first (`tc filter show dev <outside> ingress`, and `egress`).
+
+Every rule that fits moves into the card, up to 64 filters a second and 1024 in all;
+most rules need one. The senders of its packets are then unknown, also in small
+attacks. To keep them, set `-scrub-hw-predrop-min-pps`, for example to `1000000`: a
+rule then moves in once it drops that many packets/s, and back after a minute below
+half of that. Set it too if your rules need more than 1024 filters, so that the busy
+ones get the room.
+
+Not every rule fits: `pkt_len`, an earlier rule that can match the same packets, or a
+destination that contains the node's own addresses keep it in XDP. The card
+leaves frames with a VLAN tag to XDP, so the flag is of no use for tagged traffic. See
+[the design](scrub-hardware.md#which-rules) for the full list.
+
+What changes for a rule in the card:
+
+- **Counters stay complete.** The card's drops are included in
+  `packetyeeter_scrub_packets_total{verdict="drop"}`,
+  `packetyeeter_scrub_bytes_total{verdict="drop"}` and
+  `packetyeeter_scrub_rule_matches_total{action="drop"}`, and shown on their own in
+  `packetyeeter_scrub_hw_packets_total`. The [counters of each rule](#rule-counters)
+  include them too, with the card's part in `hardware_packets`. They are
+  always 2.5 seconds old, so that rates over a few seconds are right, except for the
+  last count of a rule that ended, which has everything. So just after a rule has moved
+  into the card its rate looks too low, and just after it has left, too high. Up to a
+  second of drops is lost when a rule leaves the card.
+- **Totals per destination** (`SIGNAL_SCRUB_DESTINATION`) include them for rules with a
+  single address as `dst_prefix`, and `hardware_packets` says how many. They were
+  dropped 2.5 seconds before the interval. For wider prefixes the card does not say
+  which address was hit.
+- **Fingerprints and incidents do not see them.** Senders, ports, sizes and TTLs of
+  packets that the card drops are unknown. A controller must not take a missing
+  fingerprint as the end of an attack.
+- `-auto-tune` ignores them, since they cost the node nothing to record. An older analyzer
+  counts them, so upgrade the analyzer before you set the flag.
+
+If the collector is killed (`kill -9`, a crash, the OOM killer), the filters stay in
+the card and **go on dropping**, unlike the XDP program. The next start removes them,
+also without the flag. If the collector stays off, remove them by hand. Look first,
+because the second command also removes filters of others with priority 1:
+
+```bash
+tc filter show dev <outside> ingress
+tc filter del dev <outside> ingress pref 1
+```
+
+If the card does not let go of a filter, `packetyeeter_scrub_hw_stuck_filters` is above 0
+and a rule change that the filter would overrule is refused with "does not let go of",
+with everything else in that change. After a start, this can also be a filter of an
+earlier run ("cannot tell" if the filters cannot be listed). 30 seconds after the first refusal, changes go
+through again (an analyzer sends its rules every minute), but **the filter goes on dropping, also what a new rule lets pass**. If
+it stays like this, restart the collector without the flag, which tries again to remove
+all filters, and look whether any is left: `tc filter show dev <outside> ingress`.
+
+To turn the feature off, restart the collector without the flag before
+`ethtool -K <outside> hw-tc-offload off`, which is refused while filters are installed.
+
+To try it, start with one node and a rule for an address you can flood, and compare
+`packetyeeter_scrub_hw_packets_total` with what you send. To check what the card
+holds: `tc -s filter show dev <outside> ingress`. Those counts move only about once a
+second, so read them over a minute or more.
 
 ### Fingerprints
 

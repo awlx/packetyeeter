@@ -47,6 +47,8 @@ func main() {
 		handshakeMin    = flag.Uint("scrub-handshake-min-syns", 0, "Scrub mode: track only one in 16 handshakes of sources that send at most this many SYNs per second, up to 1000; much cheaper under SYN floods, but hides slow attackers (0 = track all)")
 		fpExactTotals   = flag.Bool("fingerprint-exact-totals", false, "Scrub mode: once a flood fills the fingerprint map, count further packets with less detail instead of estimating the totals per destination; floods from random sources and ports cost more, and analyzers must be upgraded first")
 		routeCache      = flag.Bool("scrub-route-cache", false, "Scrub mode: reuse a destination's route and neighbour for up to 67 ms instead of looking them up for every packet; not for nodes with source-based routing or several stateful next hops")
+		hwPredrop       = flag.Bool("scrub-hw-predrop", false, "Scrub mode: also drop the packets of simple DROP rules in the network card, before they cost CPU time. mlx5 cards only; needs 'ethtool -K <outside> hw-tc-offload on'. Not in -dry-run")
+		hwPredropPPS    = flag.Uint64("scrub-hw-predrop-min-pps", 0, "Scrub mode: with -scrub-hw-predrop, only move rules into the network card that drop at least this many packets/s; smaller attacks then keep their senders in the fingerprints (0 = every rule the card can match exactly)")
 		analyzerAddr    = flag.String("analyzer-addr", "127.0.0.1:9090", "Analyzer gRPC address")
 		analyzerTLSCA   = flag.String("analyzer-tls-ca", "", "PEM CA bundle that verifies the analyzer's certificate; enables TLS. Re-read on change")
 		analyzerTLSCert = flag.String("analyzer-tls-cert", "", "PEM client certificate for mTLS to the analyzer (requires -analyzer-tls-key and -analyzer-tls-ca). Re-read on change")
@@ -164,6 +166,9 @@ func main() {
 		ScrubHandshakeMinSYNs: uint32(min(*handshakeMin, math.MaxUint32)),
 		ScrubRouteCache:       *routeCache,
 
+		ScrubHWPredrop:       *hwPredrop,
+		ScrubHWPredropMinPPS: *hwPredropPPS,
+
 		FingerprintExactTotals: *fpExactTotals,
 	}
 
@@ -208,5 +213,8 @@ func main() {
 		logger.Info("Collector stopped gracefully")
 	case <-time.After(stopTimeout):
 		logger.Warn("Shutdown timeout - forcing exit")
+		if cfg.ScrubHWPredrop && cfg.Mode == ebpf.ModeScrub && !cfg.DryRun {
+			logger.Warn("Filters may be left in the network card and go on dropping until the next start; see docs/operations.md#drops-in-the-network-card")
+		}
 	}
 }

@@ -104,6 +104,8 @@ func TestValidateModeConfig(t *testing.T) {
 		"exact totals":                {func(c *Config) { c.FingerprintExactTotals = true }, true, 0},
 		"host with exact totals":      {func(c *Config) { host(c); c.FingerprintExactTotals = true }, true, 1},
 		"host with route cache":       {func(c *Config) { host(c); c.ScrubRouteCache = true }, true, 1},
+		"hardware drops":              {func(c *Config) { c.ScrubHWPredrop = true }, true, 0},
+		"host with hardware drops":    {func(c *Config) { host(c); c.ScrubHWPredrop, c.ScrubHWPredropMinPPS = true, 5 }, true, 2},
 	} {
 		cfg := scrub
 		tc.mutate(&cfg)

@@ -399,8 +399,10 @@ time:
   `local` (the node's own, multicast or link-local traffic); `family` is
   `ipv4`, `ipv6` or `other`. `drop` includes blocked or policy-matched traffic
   to the node's own addresses, slow-path packets over `-scrub-slow-path-pps`,
-  and the rare frames the redirect itself rejects. Bytes count only the linear
-  part of each frame (multi-buffer/jumbo frames are undercounted, because the
+  and the rare frames the redirect itself rejects. Bytes are those of the frame,
+  with its Ethernet header, in XDP and for drops in the network card alike; rule
+  counters and fingerprints count from the IP header on. In XDP they count only the
+  linear part of each frame (multi-buffer/jumbo frames are undercounted, because the
   helper that would include fragments needs Linux 5.18).
 - `packetyeeter_scrub_slow_path_total{reason}` (counter): why packets took the
   kernel path: `no_neigh`, `ttl`, `mtu`, `fib_fail`, `egress_other` (route out
@@ -451,6 +453,30 @@ time:
   else than requested; `yeetctl settings get` shows the reason.
 - `packetyeeter_scrub_rules_active{family}` (gauge): rules installed, `ipv4`
   or `ipv6`.
+- With `-scrub-hw-predrop`, see
+  [drops in the network card](operations.md#drops-in-the-network-card):
+  - `packetyeeter_scrub_hw_up` (gauge): 1 while the network card can be used, 0
+    while XDP has to drop everything (the log says why).
+  - `packetyeeter_scrub_hw_packets_total{family}` and
+    `packetyeeter_scrub_hw_bytes_total{family}` (counters): dropped in the card.
+    They are already part of `packetyeeter_scrub_packets_total{verdict="drop"}`,
+    `packetyeeter_scrub_bytes_total{verdict="drop"}` and
+    `packetyeeter_scrub_rule_matches_total{action="drop"}`, so do not add them up.
+  - `packetyeeter_scrub_hw_rules` and `packetyeeter_scrub_hw_filters` (gauges):
+    rules in the card and the filters they need.
+  - `packetyeeter_scrub_hw_stuck_filters` (gauge): filters that could not be
+    removed and still drop. Alert on anything above 0.
+  - `packetyeeter_scrub_hw_skipped_rules{reason}` (gauge): rules that stay in XDP although
+    they drop at least `-scrub-hw-predrop-min-pps`: `condition` (the card cannot
+    match it exactly, or only with more than 64 filters), `overlap` (an earlier
+    rule can match the same packets), `local` (covers the node's own, multicast or
+    link-local addresses), `capacity` (all 1024 filters are in use), `refused` (the
+    card refused or lost it, which also happens when it is full; the log has the
+    reason) or `waiting` (its turn has not come yet).
+  - The packets and bytes, here and in the drop totals, are always 2.5 seconds old, so
+    that rates over a few seconds are right.
+  - `packetyeeter_scrub_hw_errors_total{op}` (counter): failed operations on the card
+    (`open`, `install`, `remove`, `read`).
 - `packetyeeter_scrub_fingerprint_buckets` (gauge): fingerprint buckets read
   in the last `-fingerprint-interval`, before the caps, including those
   [with less detail](operations.md#fingerprints). Those that only hold a total
@@ -460,8 +486,8 @@ time:
   rarely, because the insert lost a bucket-lock race or a bucket reached 2^32
   packets on one CPU within an interval. A full map or a
   timed-out bucket lock stops new buckets on that CPU until the next interval;
-  existing buckets keep counting. A rising rate is expected under spoofed-source floods; the sent top buckets
-  then reflect the earliest traffic of each interval. With
+  existing buckets keep counting. A rising rate is expected under spoofed-source
+  floods; the sent top buckets then reflect the earliest traffic of each interval. With
   [`-fingerprint-exact-totals`](operations.md#fingerprints) it stays near zero
   unless a flood is spread over more than about 16,000 destination addresses
   (8,000 if some of the packets to each are dropped). While it rises then, totals

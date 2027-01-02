@@ -92,7 +92,7 @@ test: proto
 
 # Run portable tests that do not require Linux eBPF support.
 portable-test: proto
-	$(GO) test -v ./pkg/analyzer/... ./pkg/ml/... ./pkg/integration_test ./pkg/collector ./pkg/grpctls/... ./pkg/nic ./pkg/metrics ./pkg/collector/ebpf ./cmd/yeetctl
+	$(GO) test -v ./pkg/analyzer/... ./pkg/ml/... ./pkg/integration_test ./pkg/collector ./pkg/collector/hwdrop ./pkg/grpctls/... ./pkg/nic ./pkg/metrics ./pkg/collector/ebpf ./cmd/yeetctl
 
 # Run end-to-end tests that spawn a real haproxy binary to validate the
 # collector's SPOE agent against actual haproxy wire behavior. Requires
@@ -120,6 +120,14 @@ e2e-startup-test: proto bpf
 	sudo -E env "PATH=$$PATH" $(GO) test -tags e2e_ebpf -run TestSafetySettings -v ./pkg/collector/
 
 e2e-ebpf-test: e2e-startup-test
+
+# Check that the kernel's tc flower filters match what -scrub-hw-predrop expects.
+# Requires root and the sch_ingress, cls_flower and act_gact modules. Matches in
+# software on a veth pair; with HWDROP_TX and HWDROP_RX set to two connected
+# ports, in the card of HWDROP_RX (mlx5_core, hw-tc-offload on).
+.PHONY: e2e-hwdrop-test
+e2e-hwdrop-test: proto
+	sudo -E env "PATH=$$PATH" $(GO) test -tags e2e_hwdrop -count=1 -run TestKernel -v ./pkg/collector/hwdrop
 
 # Run the scrub-mode end-to-end test across three network namespaces. Requires
 # root, Linux 5.15+, curl, python3, ethtool and bpftool; the SYN cookie checks

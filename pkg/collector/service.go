@@ -17,6 +17,7 @@ import (
 	apiv1 "PacketYeeter/api/proto/v1"
 	"PacketYeeter/pkg/collector/ebpf"
 	"PacketYeeter/pkg/collector/haproxy/spoe"
+	"PacketYeeter/pkg/collector/hwdrop"
 	"PacketYeeter/pkg/geoip"
 	"PacketYeeter/pkg/grpctls"
 	"PacketYeeter/pkg/metrics"
@@ -134,6 +135,10 @@ type Config struct {
 	// ScrubRouteCache lets xdp_scrub reuse a destination's route for up to
 	// 67 ms instead of looking it up for every packet.
 	ScrubRouteCache bool
+	// ScrubHWPredrop also drops the packets of DROP rules in the network card,
+	// for rules that drop at least ScrubHWPredropMinPPS (0: all it can match).
+	ScrubHWPredrop       bool
+	ScrubHWPredropMinPPS uint64
 }
 
 // Collector is a thin relay layer that:
@@ -234,7 +239,8 @@ type Collector struct {
 	// tuneProblems are the TUNE options of the installed rules that this node
 	// could not follow; same goroutine.
 	tuneProblems    []string
-	fingerprints    *fingerprinter // scrub mode with -fingerprint-interval only
+	hw              *hwdrop.Manager // nil without -scrub-hw-predrop
+	fingerprints    *fingerprinter  // scrub mode with -fingerprint-interval only
 	collectorID     string
 	readinessChecks []readinessCheck
 	analyzerReady   *analyzerReadiness
@@ -325,6 +331,7 @@ func New(cfg Config, logger *logrus.Logger) (*Collector, error) {
 // Start starts the collector
 func (c *Collector) Start(ctx context.Context) error {
 	c.ctx, c.cancel = context.WithCancel(ctx)
+	c.removeStaleHardwareDrops()
 
 	// Host mode has no SYN cookie challenge of its own: a transparent
 	// XDP-layer syncookie would require silently splicing the client's
@@ -490,6 +497,7 @@ func (c *Collector) Start(ctx context.Context) error {
 		c.readinessChecks = c.scrubReadinessChecks()
 		c.rules = newRuleEngine(c.Maps)
 		c.rules.conns = c.Config.ScrubConnections > 0
+		c.startHardwareDrops()
 		c.settings = newSettingsEngine(c.Maps, c.startupSettings(), c.synCookiesEnabled(), c.allowNet, c.disallowNet)
 		c.Logger.WithFields(logrus.Fields{
 			"outside": c.Config.Interface,
@@ -800,6 +808,9 @@ func (c *Collector) Stop() {
 		time.Sleep(c.Config.ReadyzDrain)
 	}
 	c.cancel()
+	// Early, since main ends the process if this takes too long, and filters
+	// left in the network card would go on dropping.
+	c.stopHardwareDrops()
 
 	c.mu.Lock()
 	if c.signalStream != nil {
@@ -2400,6 +2411,9 @@ func (c *Collector) startCollectorMetricsServer() *http.Server {
 			ruleCounts:  c.rules.Counts,
 			settings:    c.settings.overrideCounts,
 			logger:      c.Logger,
+		}
+		if c.hw != nil {
+			sm.hardware = c.hw
 		}
 		if c.Config.ScrubConnections > 0 {
 			sm.connections = c.Maps.ReadConnectionStats

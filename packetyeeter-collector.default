@@ -105,6 +105,12 @@ BLOCK_DURATION=300s
 # several stateful next hops. See docs/operations.md#route-cache.
 # EXTRA_ARGS=-mode scrub -inside-if eth1 -scrub-route-cache
 #
+# Scrub mode, drops in the network card: the card also drops the packets of
+# simple DROP rules (mlx5 only). Needs
+# ethtool -K <outside> hw-tc-offload on. Filters stay in the card if the
+# collector is killed. See docs/operations.md#drops-in-the-network-card.
+# EXTRA_ARGS=-mode scrub -inside-if eth1 -scrub-hw-predrop
+#
 # Fragmented UDP / IPv6 Fragment policy. Default is rate (no hard-drop solely
 # for fragmentation). Use drop only if you intentionally want the legacy
 # unconditional drop behavior.

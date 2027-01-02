@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"PacketYeeter/pkg/collector/ebpf"
+	"PacketYeeter/pkg/collector/hwdrop"
 	"PacketYeeter/pkg/metrics"
 
 	"github.com/prometheus/client_golang/prometheus"
@@ -171,6 +172,12 @@ func validateModeConfig(cfg Config) (warnings []string, err error) {
 		}
 		if cfg.ScrubRouteCache {
 			warnings = append(warnings, "-scrub-route-cache has no effect in host mode")
+		}
+		if cfg.ScrubHWPredrop {
+			warnings = append(warnings, "-scrub-hw-predrop has no effect in host mode")
+		}
+		if cfg.ScrubHWPredropMinPPS != 0 {
+			warnings = append(warnings, "-scrub-hw-predrop-min-pps has no effect in host mode")
 		}
 		return warnings, nil
 	}
@@ -555,9 +562,17 @@ func readyzHandler(ready, degraded func() error) http.HandlerFunc {
 // the kernel (counted as slow_path{reason="not_fwded"}); the map only limits
 // it to the policy and blocklist checks.
 func (c *Collector) syncLocalAddrs() error {
+	ips, err := nodeIPs()
+	if err != nil {
+		return err
+	}
+	return c.Maps.SyncLocalAddrs(ips)
+}
+
+func nodeIPs() ([]net.IP, error) {
 	addrs, err := net.InterfaceAddrs()
 	if err != nil {
-		return fmt.Errorf("list local addresses: %w", err)
+		return nil, fmt.Errorf("list local addresses: %w", err)
 	}
 	ips := make([]net.IP, 0, len(addrs))
 	for _, a := range addrs {
@@ -565,7 +580,7 @@ func (c *Collector) syncLocalAddrs() error {
 			ips = append(ips, ipn.IP)
 		}
 	}
-	return c.Maps.SyncLocalAddrs(ips)
+	return ips, nil
 }
 
 // reportLocalAddrsSync logs a poll-time sync failure only when it changes, and
@@ -586,6 +601,9 @@ func (c *Collector) reportLocalAddrsSync(err error) {
 	c.lastLocalAddrsErr = msg
 }
 
+// scrubVerdictDrop is the index of drop in ebpf.ScrubVerdictNames.
+const scrubVerdictDrop = 1
+
 // scrubMetrics reads the kernel counters at scrape time, so the exported
 // counters are exact rather than sampled by a poll loop.
 type scrubMetrics struct {
@@ -598,6 +616,7 @@ type scrubMetrics struct {
 	synCookies  func() (ebpf.SynCookieStats, error) // nil: SYN cookies off
 	verified    func() (v4, v6 int, err error)
 	connections func() (ebpf.ConnectionStats, error) // nil: connections not tracked
+	hardware    hardwareCounts                       // nil: no drops in the network card
 	logger      *logrus.Logger
 }
 
@@ -617,6 +636,7 @@ func (s *scrubMetrics) Describe(ch chan<- *prometheus.Desc) {
 	ch <- metrics.ScrubSynCookieDesc
 	ch <- metrics.ScrubSynCookieVerifiedDesc
 	ch <- metrics.ScrubConnectionPacketsDesc
+	describeHardware(ch)
 }
 
 func (s *scrubMetrics) Collect(ch chan<- prometheus.Metric) {
@@ -645,10 +665,17 @@ func (s *scrubMetrics) Collect(ch chan<- prometheus.Metric) {
 		ch <- prometheus.MustNewConstMetric(metrics.ScrubSettingsOverriddenDesc, prometheus.GaugeValue, float64(overridden))
 		ch <- prometheus.MustNewConstMetric(metrics.ScrubSettingsFailedDesc, prometheus.GaugeValue, float64(failed))
 	}
+	// What the card dropped is missing from the kernel's counters.
+	var hw [2]hwdrop.Counts
+	if s.hardware != nil {
+		hw = s.hardware.Totals()
+		collectHardware(ch, hw, s.hardware.Status())
+	}
 	if s.ruleMatches != nil {
 		if matches, err := s.ruleMatches(); err != nil {
 			s.logger.WithError(err).Warn("Failed to read rule match counters")
 		} else {
+			matches[ebpf.RuleActionDrop] += hw[0].Packets + hw[1].Packets
 			for action, name := range ebpf.RuleActionNames {
 				ch <- prometheus.MustNewConstMetric(metrics.ScrubRuleMatchesDesc, prometheus.CounterValue, float64(matches[action]), name)
 			}
@@ -662,6 +689,11 @@ func (s *scrubMetrics) Collect(ch chan<- prometheus.Metric) {
 	if err != nil {
 		s.logger.WithError(err).Warn("Failed to read scrub counters")
 		return
+	}
+	for f, n := range hw {
+		drop := &st.Verdicts[scrubVerdictDrop][f]
+		drop.Packets += n.Packets
+		drop.Bytes += n.FrameBytes // xdp_scrub's scrub_count adds up whole frames too
 	}
 	for v, verdict := range ebpf.ScrubVerdictNames {
 		for f, family := range ebpf.ScrubFamilyNames {

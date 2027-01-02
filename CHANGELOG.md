@@ -16,6 +16,28 @@
 - Try it with `-dry-run` first. See
   [docs/operations.md](docs/operations.md#syn-cookies).
 
+## 2026-12-31 - Drop simple rules in the network card
+
+- New collector flag `-scrub-hw-predrop`, off by default: `DROP` rules are also
+  installed as filters in the network card, so their packets cost no CPU time. Only
+  `mlx5_core` cards with `hw-tc-offload` on, only rules that the card can match
+  exactly, and XDP keeps every rule. `-scrub-hw-predrop-min-pps` limits it to rules
+  that drop at least that many packets/s. On a ConnectX-5 with 64-byte packets at 37 Mpps,
+  clean traffic lost at most 0.01% with the flag and 16 to 17% without it (measured
+  over about 10 seconds, three rules), and over whole floods of 55 seconds the drop
+  counts matched the port counters to the packet.
+- The existing drop counters include what the card drops. New
+  `packetyeeter_scrub_hw_*` metrics show it on its own, and `ScrubDestination` and
+  `RuleCounters` have a new field `hardware_packets`. Fingerprints do not see these
+  packets.
+- If the collector is killed, the filters stay in the card and go on dropping until
+  the next start, or until they are removed by hand.
+- If the card does not let go of a filter that would overrule the new rules, the
+  rule change is refused for up to 30 seconds.
+- Fixed, also without the flag: if neither the new IPv6 rules nor the previous IPv4
+  rules could be installed, a later change could write over rules still in use.
+- See [docs/operations.md](docs/operations.md#drops-in-the-network-card).
+
 ## 2026-12-31 - Exact scrub totals in floods from random sources
 
 - New `-fingerprint-exact-totals`, off by default. Once a flood has filled the

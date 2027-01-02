@@ -14,6 +14,7 @@ import (
 
 	apiv1 "PacketYeeter/api/proto/v1"
 	"PacketYeeter/pkg/collector/ebpf"
+	"PacketYeeter/pkg/collector/hwdrop"
 	"PacketYeeter/pkg/scrubrules"
 
 	"github.com/sirupsen/logrus"
@@ -45,6 +46,8 @@ type retiredSlot struct {
 	at    time.Time
 	id    string // the rule that had it; empty if it was never committed
 	since time.Time
+	hw    hwdrop.Counts // what the network card dropped for the rule
+	live  bool          // XDP may use it until the next swap of the IPv4 rules
 }
 
 // ruleCount is what one rule matched and dropped since it was installed.
@@ -52,6 +55,15 @@ type ruleCount struct {
 	id    string
 	since time.Time
 	ebpf.RuleCounter
+	hardware uint64 // packets dropped by the network card, included above
+}
+
+func newRuleCount(id string, since time.Time, n ebpf.RuleCounter, hw hwdrop.Counts) ruleCount {
+	n.Packets += hw.Packets
+	n.Bytes += hw.IPBytes()
+	n.DroppedPackets += hw.Packets
+	n.DroppedBytes += hw.IPBytes()
+	return ruleCount{id: id, since: since, RuleCounter: n, hardware: hw.Packets}
 }
 
 // maxRemovedCounts bounds the last counts kept for a report that cannot be
@@ -70,6 +82,9 @@ type ruleEngine struct {
 	retired   []retiredSlot
 	removed   []ruleCount // last counts of rules that are gone
 	countErr  error       // why some are missing there
+	unsure    bool        // XDP has IPv4 rules that are not in rules
+
+	hw *hardwareDrops // nil: no rules in the network card
 
 	// Read by metrics scrapes, which must not wait for a rebuild.
 	activeV4, activeV6 atomic.Int64
@@ -140,7 +155,7 @@ func (e *ruleEngine) apply(delta *apiv1.RuleSetDelta, now time.Time, adjust func
 			}
 		}
 	}
-	if err := e.install(next, now); err != nil {
+	if err := e.install(next, now, false); err != nil {
 		return ruleApplyResult{}, err
 	}
 	res := ruleApplyResult{Upserted: len(seen), Removed: removed}
@@ -167,7 +182,7 @@ func (e *ruleEngine) Expire(now time.Time) ([]string, error) {
 	for _, id := range expired {
 		delete(next, id)
 	}
-	if err := e.install(next, now); err != nil {
+	if err := e.install(next, now, true); err != nil {
 		return nil, err
 	}
 	slices.Sort(expired)
@@ -179,8 +194,15 @@ func (e *ruleEngine) Counts() (v4, v6 int) {
 }
 
 // install makes next the active rule set. On error the kernel keeps the
-// previous tries and e.rules is unchanged.
-func (e *ruleEngine) install(next map[string]*scrubrules.Rule, now time.Time) error {
+// previous tries and e.rules is unchanged. Rules also expire if the network card
+// does not let go of their filters: keeping them would only drop more.
+func (e *ruleEngine) install(next map[string]*scrubrules.Rule, now time.Time, expiry bool) error {
+	// Before new rules take slots: a large set may need those that are in use
+	// since a failed restore. If it fails again, the swap below may still work.
+	var ferr error
+	if e.unsure {
+		ferr = e.restoreV4(now)
+	}
 	e.releaseRetired(now)
 
 	v4, v6 := scrubrules.SplitFamilies(next)
@@ -211,7 +233,11 @@ func (e *ruleEngine) install(next map[string]*scrubrules.Rule, now time.Time) er
 		}
 		if len(e.free) == 0 {
 			rollback()
-			return errors.New("no free rule slots; retry once replaced rules are released")
+			err := errors.New("no free rule slots; retry once replaced rules are released")
+			if ferr != nil {
+				return fmt.Errorf("%w (restoring the previous IPv4 rules failed: %v)", err, ferr)
+			}
+			return err
 		}
 		slot := e.free[len(e.free)-1]
 		e.free = e.free[:len(e.free)-1]
@@ -231,25 +257,34 @@ func (e *ruleEngine) install(next map[string]*scrubrules.Rule, now time.Time) er
 		slots[id] = slot
 	}
 
+	// First, because a new rule may let packets pass that the card drops. This
+	// only takes rules out, so until the next tick the card has none that do not
+	// fit both sets, and it does not matter which of them XDP ends up with. If a
+	// swap fails, XDP drops for the rules that left the card, and the next tick
+	// goes by e.rules, or adds nothing while it is unsure.
+	if e.hw != nil {
+		if err := e.hw.retain(e.rules, next, expiry); err != nil {
+			rollback()
+			return err
+		}
+	}
+
 	// Each family's trie is swapped in one map update; a packet is only ever
 	// matched against one family.
 	if err := e.maps.SwapRules(false, slotEntries(entries4, slots)); err != nil {
 		rollback()
 		return err
 	}
+	e.swappedV4(now)
 	if err := e.maps.SwapRules(true, slotEntries(entries6, slots)); err != nil {
 		// Put the previous IPv4 rules back. If that fails too, the next
-		// successful install rebuilds both tries from scratch.
-		old4, _ := scrubrules.SplitFamilies(e.rules)
-		prev, ferr := scrubrules.Flatten(old4)
-		if ferr == nil {
-			ferr = e.maps.SwapRules(false, slotEntries(prev, e.installedSlots()))
-		}
-		if ferr != nil {
-			// The live IPv4 trie may still point at the fresh slots, so they
-			// must not be handed out again before the grace period.
+		// install tries it again.
+		if ferr := e.restoreV4(now); ferr != nil {
+			e.unsure = true
+			// The live IPv4 trie still points at the fresh slots, so they must
+			// not be handed out again before it is replaced.
 			for _, slot := range fresh {
-				e.retired = append(e.retired, retiredSlot{slot: slot, at: now})
+				e.retired = append(e.retired, retiredSlot{slot: slot, at: now, live: true})
 			}
 			return fmt.Errorf("%w (restoring the previous IPv4 rules also failed: %v)", err, ferr)
 		}
@@ -258,6 +293,30 @@ func (e *ruleEngine) install(next map[string]*scrubrules.Rule, now time.Time) er
 	}
 	e.commit(next, slots, now)
 	return nil
+}
+
+// restoreV4 makes XDP use the IPv4 rules of e.rules again.
+func (e *ruleEngine) restoreV4(now time.Time) error {
+	old4, _ := scrubrules.SplitFamilies(e.rules)
+	prev, err := scrubrules.Flatten(old4)
+	if err != nil {
+		return err
+	}
+	if err := e.maps.SwapRules(false, slotEntries(prev, e.installedSlots())); err != nil {
+		return err
+	}
+	e.unsure = false
+	e.swappedV4(now)
+	return nil
+}
+
+// swappedV4 starts the grace period of slots that only the previous IPv4 trie had.
+func (e *ruleEngine) swappedV4(now time.Time) {
+	for i := range e.retired {
+		if r := &e.retired[i]; r.live {
+			r.live, r.at = false, now
+		}
+	}
 }
 
 func (e *ruleEngine) installedSlots() map[string]uint16 {
@@ -282,9 +341,15 @@ func (e *ruleEngine) commit(next map[string]*scrubrules.Rule, slots map[string]u
 	}
 	for id, cur := range e.installed {
 		if n, ok := installed[id]; !ok || n.slot != cur.slot {
-			e.retired = append(e.retired, retiredSlot{slot: cur.slot, at: now, id: id, since: cur.since})
+			r := retiredSlot{slot: cur.slot, at: now, id: id, since: cur.since}
+			if e.hw != nil {
+				r.hw = e.hw.manager.Final(id)
+				e.hw.manager.Forget(id)
+			}
+			e.retired = append(e.retired, r)
 		}
 	}
+	e.unsure = false
 	e.installed = installed
 	e.rules = next
 	v4, v6 := scrubrules.SplitFamilies(next)
@@ -295,7 +360,7 @@ func (e *ruleEngine) commit(next map[string]*scrubrules.Rule, slots map[string]u
 func (e *ruleEngine) releaseRetired(now time.Time) {
 	kept := e.retired[:0]
 	for _, r := range e.retired {
-		if now.Sub(r.at) < slotGrace {
+		if r.live || now.Sub(r.at) < slotGrace {
 			kept = append(kept, r)
 			continue
 		}
@@ -304,7 +369,7 @@ func (e *ruleEngine) releaseRetired(now time.Time) {
 			if n, err := e.maps.ReadRuleCounter(r.slot); err != nil {
 				e.countErr = fmt.Errorf("last count of rule %q: %w", r.id, err)
 			} else {
-				e.addRemoved(ruleCount{id: r.id, since: r.since, RuleCounter: n})
+				e.addRemoved(newRuleCount(r.id, r.since, n, r.hw))
 			}
 		}
 		e.free = append(e.free, r.slot)
@@ -327,6 +392,7 @@ func (e *ruleEngine) Counters() (active, removed []ruleCount, err error) {
 	defer e.mu.Unlock()
 	err, e.countErr = e.countErr, nil
 	active = make([]ruleCount, 0, len(e.installed))
+	hw := e.hw.counts()
 	for _, id := range slices.Sorted(maps.Keys(e.installed)) {
 		ir := e.installed[id]
 		n, readErr := e.maps.ReadRuleCounter(ir.slot)
@@ -334,7 +400,7 @@ func (e *ruleEngine) Counters() (active, removed []ruleCount, err error) {
 			active, err = nil, errors.Join(err, fmt.Errorf("count of rule %q: %w", id, readErr))
 			break
 		}
-		active = append(active, ruleCount{id: id, since: ir.since, RuleCounter: n})
+		active = append(active, newRuleCount(id, ir.since, n, hw[id]))
 	}
 	removed, e.removed = e.removed, nil
 	return active, removed, err
@@ -431,6 +497,7 @@ func (c *Collector) runRuleExpiry() {
 			if len(expired) > 0 {
 				c.Logger.WithField("rules", expired).Info("Removed expired rules")
 			}
+			c.rules.tickHardware()
 		}
 	}
 }
@@ -512,6 +579,8 @@ func (c *Collector) ruleCounterSignal(counts []ruleCount, removed bool) *apiv1.S
 			MatchedBytes:   n.Bytes,
 			DroppedPackets: n.DroppedPackets,
 			DroppedBytes:   n.DroppedBytes,
+
+			HardwarePackets: n.hardware,
 		})
 	}
 	return &apiv1.Signal{

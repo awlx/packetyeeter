@@ -129,8 +129,9 @@ func (t *autoTuner) record(stream, node string, dst netip.Addr, d *apiv1.ScrubDe
 	}
 	t.reports[key] = destinationReport{
 		floodRates: floodRates{
-			syn:     float64(d.GetSynPackets()) / interval.Seconds(),
-			dropped: float64(d.GetDroppedPackets()) / interval.Seconds(),
+			syn: float64(d.GetSynPackets()) / interval.Seconds(),
+			// What the network card drops costs the node nothing to record.
+			dropped: float64(d.GetDroppedPackets()-min(d.GetHardwarePackets(), d.GetDroppedPackets())) / interval.Seconds(),
 		},
 		stream: stream,
 		// Until the next report is overdue.
