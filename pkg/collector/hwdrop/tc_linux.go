@@ -53,13 +53,13 @@ func OpenTC(iface string) (Card, error) {
 	driver, err := os.Readlink(filepath.Join("/sys/class/net", iface, "device/driver"))
 	if err != nil {
 		err = fmt.Errorf("%s has no hardware driver: %w", iface, err)
-		if _, ierr := os.Lstat(filepath.Join("/sys/class/net", iface)); errors.Is(ierr, os.ErrNotExist) {
-			return nil, &CleanError{err} // its filters went with it
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, &CleanError{err} // or is gone, and its filters with it
 		}
 		return nil, err
 	}
 	if name := filepath.Base(driver); !drivers[name] {
-		return nil, fmt.Errorf("driver %s of %s is not supported (needs mlx5_core)", name, iface)
+		return nil, &CleanError{fmt.Errorf("driver %s of %s is not supported (needs mlx5_core)", name, iface)}
 	}
 	return openTC(iface, false)
 }
@@ -87,9 +87,7 @@ func (c *tcCard) prepare() error {
 	if err := errors.Join(sock.SetSendTimeout(&tv), sock.SetReceiveTimeout(&tv), sock.SetExtAck(true)); err != nil {
 		return fmt.Errorf("set up netlink: %w", err)
 	}
-	if err := c.addQdisc(); err != nil {
-		return err
-	}
+	// Before anything that can fail: what an earlier run left goes on dropping.
 	found, foreign, err := c.dump()
 	if err != nil {
 		return fmt.Errorf("list tc filters: %w", err)
@@ -99,6 +97,9 @@ func (c *tcCard) prepare() error {
 	}
 	if foreign {
 		return &CleanError{ErrForeignFilter}
+	}
+	if err := c.addQdisc(); err != nil {
+		return &CleanError{err}
 	}
 	if err := c.Check(); err != nil {
 		var left *LeftoverError
@@ -114,38 +115,43 @@ func (c *tcCard) prepare() error {
 // not all.
 func (c *tcCard) removeAll(found map[uint32]tcFilter) (int, error) {
 	var last error
-	left := 0
+	var left []uint32
+	hangs := false
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	for handle := range found {
 		c.ours[handle] = true
+		if hangs { // do not wait for each of them
+			left = append(left, handle)
+			continue
+		}
+		start := time.Now()
 		if err := c.remove(handle); err != nil {
+			hangs = time.Since(start) >= time.Second
 			last = err
-			left++
+			left = append(left, handle)
 		}
 	}
-	if left > 0 {
-		return len(found) - left, &LeftoverError{Filters: left, Err: last}
+	if len(left) > 0 {
+		return len(found) - len(left), &LeftoverError{Handles: left, Err: last}
 	}
 	return len(found), nil
 }
 
-// Check puts a filter into the card that no packet should ever match, for the
-// discard prefix of RFC 6666 and a protocol for experiments.
+// Check puts a filter into the card that no packet should ever match.
 func (c *tcCard) Check() error {
 	c.mu.Lock() // to the end, so that Close cannot leave the filter behind
 	defer c.mu.Unlock()
-	m := Match{Dst: netip.MustParsePrefix("100::/128"), Proto: 253}
-	if err := c.install(checkHandle, m); err != nil {
+	if err := c.install(checkHandle, checkMatch); err != nil {
 		// The kernel may have it, and only the answer got lost.
 		if rerr := c.remove(checkHandle); rerr != nil {
-			return &LeftoverError{Filters: 1, Err: errors.Join(err, rerr)}
+			return &LeftoverError{Handles: []uint32{checkHandle}, Err: errors.Join(err, rerr)}
 		}
 		return fmt.Errorf("the card takes no filters (needs ethtool -K <interface> hw-tc-offload on, and a kernel with CONFIG_MLX5_CLS_ACT): %w", err)
 	}
 	counted, err := c.read()
 	if rerr := c.remove(checkHandle); rerr != nil {
-		return &LeftoverError{Filters: 1, Err: errors.Join(err, rerr)}
+		return &LeftoverError{Handles: []uint32{checkHandle}, Err: errors.Join(err, rerr)}
 	}
 	if err != nil {
 		return fmt.Errorf("list tc filters: %w", err)
@@ -173,7 +179,21 @@ func RemoveStale(iface string) (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	return c.removeAll(found)
+	n := 0
+	for range 3 { // removeAll does not try all of them if the card hangs
+		removed := 0
+		removed, err = c.removeAll(found)
+		n += removed
+		var left *LeftoverError
+		if !errors.As(err, &left) {
+			break
+		}
+		clear(found)
+		for _, handle := range left.Handles {
+			found[handle] = tcFilter{}
+		}
+	}
+	return n, err
 }
 
 func (c *tcCard) Close() error {

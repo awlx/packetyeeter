@@ -1661,7 +1661,8 @@ tc filter del dev <outside> ingress pref 1
 
 If the card does not let go of a filter, `packetyeeter_scrub_hw_stuck_filters` is above 0
 and a rule change that the filter would overrule is refused with "does not let go of",
-with everything else in that change. 30 seconds after the first refusal, changes go
+with everything else in that change. After a start, this can also be a filter of an
+earlier run ("cannot tell" if the filters cannot be listed). 30 seconds after the first refusal, changes go
 through again (an analyzer sends its rules every minute), but **the filter goes on dropping, also what a new rule lets pass**. If
 it stays like this, restart the collector without the flag, which tries again to remove
 all filters, and look whether any is left: `tc filter show dev <outside> ingress`.

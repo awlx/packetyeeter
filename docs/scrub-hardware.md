@@ -545,19 +545,26 @@ drops for these rules. If XDP's previous rules cannot be restored either, no rul
 goes into the card until a change succeeds. Filters are only added once a second,
 after XDP has the rule.
 
-If the card does not let go of a filter that would drop what the new rules let
-through, the whole change is refused and XDP keeps the previous rules. So XDP and the
-card agree, and whoever sent the change is told. The removal is tried again every
-second, and no further rule goes into the card until it works. A change is not refused:
+If the card does not let go of a filter, a change that lets packets through which the
+filter goes on dropping and XDP drops so far is refused as a whole, and XDP keeps the
+previous rules. So XDP and the card agree, and whoever sent the change is told. This
+goes by what the filter matches, whether its rule is still there, has expired, or is
+from an earlier run. The collector does not know what filters of an earlier run match,
+so as long as one is left, or the filters cannot be listed after the start, every change
+counts that lets through what XDP drops. The same goes for more than 64 different
+filters, as comparing each takes too long. Some changes are refused needlessly, for
+example if several rules together replace one, if only the rate of a `RATE_LIMIT` rule
+changes, or if a rule goes that had no effect behind a `PASS` rule. The removal is tried again every second,
+and no further rule goes into the card until it works. A change is not refused:
 
 - From **30 seconds after the first refusal** on, until a change finds no filter stuck.
   An analyzer sends all its rules in one change, every minute, so a faulty card would
   otherwise keep every new rule out, and rules would expire because their renewal is
   refused. The filter then overrules XDP until it is gone, which is logged.
-- If the filter's rule stays and no other rule comes in front that can match its packets.
+- If it only adds rules that drop or count, or only lets through what the filter does not match.
+- If XDP lets the packets through already. The card then drops them either way, and the
+  other rules in the change are needed. So the first rules after a start always go in.
 - When rules expire. Keeping them would only drop more.
-- If the filter was wrong before: its rule has expired, an earlier run left it, or its
-  prefix now contains an address of the node.
 
 All filters share one priority (1) and one chain (0): cards that cannot chain flow
 tables accept no other. A priority holds filters of one protocol, so IPv4 and IPv6
@@ -592,7 +599,7 @@ also reported on its own; see
 | Device reset, filters gone or no longer counted | noticed at the next read; the rule can move in again after 30 seconds |
 | Counters unreadable three times in a row | all rules leave the card for 30 seconds |
 | Filter cannot be removed | it goes on dropping; logged, `packetyeeter_scrub_hw_stuck_filters` is above 0, tried again every second, and if the card was given up, after 1, 2, 4 seconds and so on up to 30. Changes that it would overrule are refused at first, and no further rule goes into the card |
-| Card or driver hangs | a rule change that takes a filter out waits for it, and so does a stop; other changes, and the end of rules that expire, only wait while the collector reads or moves filters or opens the card again |
+| Card or driver hangs | a rule change that takes a filter out waits for it, and so does a stop, but not for each filter: after one that failed and took over a second, a rule change leaves the others for later, and a stop tries once more; other changes, and the end of rules that expire, only wait while the collector reads or moves filters or opens the card again |
 | Collector stops | filters are removed first |
 | Collector is killed, or a stop takes over 5 seconds | **filters stay and go on dropping**, unlike XDP; the next start removes them before anything else, in every mode and with or without the flag |
 
