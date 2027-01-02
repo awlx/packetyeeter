@@ -113,8 +113,9 @@ e2e-ebpf-test: proto bpf
 	sudo -E env "PATH=$$PATH" $(GO) test -tags e2e_ebpf -run 'TestKernelBlockEnforcement|TestScrubSourceVerified|TestXDPVerdicts|Fragment|ScrubChecks|AllowlistRules|TestScrubConnections|TCPTime|TCVlanExtension|TestAllProgramsLoad|TestScrubChecksStackFitsOldKernels' -v ./pkg/collector/...
 
 # Load-test the compiled programs on this kernel (needs root + BPF).
-# Verifier failures on specific kernels surface here; CI runs this target on
-# ubuntu-22.04 (Linux 5.15) and ubuntu-24.04 (Linux 6.8) runners.
+# CI runs this target on GitHub runner kernels (logged with `uname -r` in
+# the bpf-load-matrix job); hosted runners currently ship no 5.15 kernel,
+# so a genuine 5.15 check needs a self-hosted runner or a lab host.
 bpf-load-test: bpf
 	sudo -E env "PATH=$$PATH" $(GO) test -tags e2e_ebpf -count=1 -run 'TestAllProgramsLoad|TestScrubChecksStackFitsOldKernels' -v ./pkg/collector
 

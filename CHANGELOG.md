@@ -24,8 +24,12 @@
   TCP options or accepts a declared header that is truncated in the packet, so
   timestamps come from the declared options area only. The option walk now
   reads from per-CPU map scratch instead of a stack buffer, because Linux
-  5.15 and 6.8 reject variable-offset stack reads; a new CI job loads the
-  compiled programs on both kernels to catch verifier regressions.
+  5.15 and 6.8 reject variable-offset stack reads; the copy loop must stay
+  a loop and the walk's bounds must stay constant-size, because unrolling
+  or runtime bounds tip verifiers over the 1M-instruction budget. CI now
+  loads the compiled programs on GitHub runner kernels (logged with
+  `uname -r`); hosted runners ship no 5.15 kernel, so a genuine 5.15 check
+  still needs a self-hosted runner or lab host.
 - Kernel allowlist lookups now canonicalize IPv4-mapped IPv6 input:
   `::ffff:a.b.c.d/128` allowlist entries land in the IPv4 trie, block
   commands for `::ffff:a.b.c.d` carry the plain IPv4 bytes, and mapped signal

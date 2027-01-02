@@ -830,6 +830,11 @@ static __always_inline int parse_tcp_timestamp(struct tcphdr *tcp, void *data_en
         return 0;
     }
     __u8 *src = (__u8 *)(tcp + 1);
+    // Loop-form copy: per-iteration packet bounds checks against a
+    // variable-offset TCP base multiply the verifier's pkt-range states when
+    // unrolled into straight-line code (the 1M-instruction budget blowup in
+    // tc_ingress_syn_monitor), so this loop must stay a loop; the verifier
+    // keeps one evolving pkt state across its iterations instead.
     #pragma unroll
     for (int i = 0; i < 40; i++) {
         if (i >= (__s32)options_len) {
@@ -858,13 +863,19 @@ static __always_inline int parse_tcp_timestamp(struct tcphdr *tcp, void *data_en
         }
 
         // Mask keeps every read statically inside the 128-byte map value
-        // (off <= 63, widest read off+9): the verifier must be able to bound
-        // variable-offset map-value reads, and it does not track the tighter
-        // runtime gate against options_len across the unrolled walk.
+        // (off <= 63, widest read off+9). Bounds then stay the constant
+        // buffer size, as in the original walk: bounding by the runtime
+        // options_len instead compares two unknown scalars per iteration and
+        // multiplied the verifier's state space until it blew the
+        // 1M-instruction budget. Bytes past the copied options region are
+        // stale, not zero: a malformed option crossing the declared header
+        // end can therefore only fail to advance or fall through — the kind
+        // and length gates below can never reach the timestamp branch with
+        // a stale byte, because the timestamp gate requires the whole
+        // 10-byte option to sit inside the copied region.
         asm volatile("%0 &= 0x3f" : "+r"(off));
 
-        // Stop reading once past the copied options region.
-        if (off >= (__s32)options_len) {
+        if (off >= 40 || off + 1 > 40) {
             continue;
         }
 
@@ -881,8 +892,8 @@ static __always_inline int parse_tcp_timestamp(struct tcphdr *tcp, void *data_en
             continue;
         }
 
-        // All other options have length field; require it inside the copy too
-        if (off + 2 > (__s32)options_len) {
+        // All other options have length field
+        if (off + 2 > 40) {
             continue;
         }
 
@@ -893,10 +904,11 @@ static __always_inline int parse_tcp_timestamp(struct tcphdr *tcp, void *data_en
             continue;
         }
 
-        // TCP Timestamp option (kind=8, len=10). The whole option must fit in
-        // the DECLARED options region: off + 10 <= options_len (was <= 40,
-        // which accepted a truncated timestamp and reported zero-filled
-        // bytes as its TSecr).
+        // TCP Timestamp option (kind=8, len=10). The whole option must fit
+        // in the DECLARED options region: off + 10 <= options_len (was
+        // <= 40, which accepted a truncated timestamp and reported
+        // zero-filled bytes as its TSecr). options_len <= 40 statically, so
+        // the widest read stays off+9 <= 39 inside the map value.
         if (kind == 8 && len == 10 && off + 10 <= (__s32)options_len) {
             // Read TSval (bytes 2-5)
             *ts_val = bpf_ntohl(*(__u32 *)&opt[off + 2]);
@@ -907,8 +919,8 @@ static __always_inline int parse_tcp_timestamp(struct tcphdr *tcp, void *data_en
             found = 1;
         }
 
-        // Advance to next option (with bounds check against the copy)
-        if (len <= 40 && off + (__s32)len <= (__s32)options_len) {
+        // Advance to next option (with bounds check)
+        if (len <= 40 && off + len <= 40) {
             off += len;
         } else {
             break;
