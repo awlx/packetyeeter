@@ -55,11 +55,12 @@ func (f *fakeSettingsMaps) del(kind string, n *net.IPNet) error {
 	return nil
 }
 
-func (f *fakeSettingsMaps) SetUDPSourcePPS(v uint32) error     { return f.call("udp %d", v) }
-func (f *fakeSettingsMaps) SetICMPSourcePPS(v uint32) error    { return f.call("icmp %d", v) }
-func (f *fakeSettingsMaps) SetUDPFragMode(v uint32) error      { return f.call("frag %d", v) }
-func (f *fakeSettingsMaps) SetBadFlagsCheck(v bool) error      { return f.call("flags %v", v) }
-func (f *fakeSettingsMaps) SetScrubSlowPathPPS(v uint32) error { return f.call("slow %d", v) }
+func (f *fakeSettingsMaps) SetUDPSourcePPS(v uint32) error        { return f.call("udp %d", v) }
+func (f *fakeSettingsMaps) SetICMPSourcePPS(v uint32) error       { return f.call("icmp %d", v) }
+func (f *fakeSettingsMaps) SetICMP6ErrorSourcePPS(v uint32) error { return f.call("icmp6err %d", v) }
+func (f *fakeSettingsMaps) SetUDPFragMode(v uint32) error         { return f.call("frag %d", v) }
+func (f *fakeSettingsMaps) SetBadFlagsCheck(v bool) error         { return f.call("flags %v", v) }
+func (f *fakeSettingsMaps) SetScrubSlowPathPPS(v uint32) error    { return f.call("slow %d", v) }
 func (f *fakeSettingsMaps) SetSynCookies(c ebpf.SynCookieConfig) error {
 	return f.call("cookies %s %s %d %d %d %s", c.Mode, c.Style, c.SynPPS, c.TotalSynPPS, c.MaxPPS, c.TTL)
 }
@@ -122,13 +123,14 @@ func TestSettingsApplyAndRevert(t *testing.T) {
 	wantCalls(t, f)
 
 	over := &apiv1.ScrubSettings{
-		UdpPpsPerSource:  proto.Uint32(500),
-		IcmpPpsPerSource: proto.Uint32(50),
-		UdpFragmentMode:  apiv1.UdpFragmentMode_UDP_FRAGMENT_MODE_DROP.Enum(),
-		DropBadTcpFlags:  proto.Bool(false),
-		SlowPathPps:      proto.Uint32(0),
-		SynCookieMode:    apiv1.SynCookieMode_SYN_COOKIE_MODE_ON.Enum(),
-		Allowlist:        &apiv1.CidrList{Cidrs: []string{"192.0.2.0/24"}},
+		UdpPpsPerSource:        proto.Uint32(500),
+		IcmpPpsPerSource:       proto.Uint32(50),
+		Icmp6ErrorPpsPerSource: proto.Uint32(2000),
+		UdpFragmentMode:        apiv1.UdpFragmentMode_UDP_FRAGMENT_MODE_DROP.Enum(),
+		DropBadTcpFlags:        proto.Bool(false),
+		SlowPathPps:            proto.Uint32(0),
+		SynCookieMode:          apiv1.SynCookieMode_SYN_COOKIE_MODE_ON.Enum(),
+		Allowlist:              &apiv1.CidrList{Cidrs: []string{"192.0.2.0/24"}},
 		Policy: &apiv1.PolicyList{Entries: []*apiv1.PolicyEntry{
 			{Cidr: "203.0.113.0/24", Action: apiv1.PolicyAction_POLICY_ACTION_MONITOR},
 			{Cidr: "2001:db8::/32", Action: apiv1.PolicyAction_POLICY_ACTION_BLOCK},
@@ -137,12 +139,12 @@ func TestSettingsApplyAndRevert(t *testing.T) {
 	if changed, errs := applyOverrides(e, over); !changed || errs != nil {
 		t.Fatalf("changed=%v errs=%v", changed, errs)
 	}
-	wantCalls(t, f, "udp 500", "icmp 50", "frag 1", "flags false", "slow 0", "cookies on oos 10000 0 0 10m0s",
+	wantCalls(t, f, "udp 500", "icmp 50", "icmp6err 2000", "frag 1", "flags false", "slow 0", "cookies on oos 10000 0 0 10m0s",
 		"+allow 192.0.2.0/24",
 		"+policy 2001:db8::/32=block", "+policy 203.0.113.0/24=monitor",
 		"-allow 10.0.0.0/8")
-	if n, failed := e.overrideCounts(); n != 8 || failed != 0 {
-		t.Errorf("overrideCounts = %d, %d, want 8, 0", n, failed)
+	if n, failed := e.overrideCounts(); n != 9 || failed != 0 {
+		t.Errorf("overrideCounts = %d, %d, want 9, 0", n, failed)
 	}
 
 	// The analyzer repeats the settings every minute.
@@ -155,7 +157,7 @@ func TestSettingsApplyAndRevert(t *testing.T) {
 	if changed, errs := e.Apply(nil); !changed || errs != nil {
 		t.Fatalf("revert: changed=%v errs=%v", changed, errs)
 	}
-	wantCalls(t, f, "udp 2500", "icmp 100", "frag 0", "flags true", "slow 100000", "cookies auto oos 10000 0 0 10m0s",
+	wantCalls(t, f, "udp 2500", "icmp 100", "icmp6err 1000", "frag 0", "flags true", "slow 100000", "cookies auto oos 10000 0 0 10m0s",
 		"+allow 10.0.0.0/8",
 		"+policy 203.0.113.0/24=block", "-policy 2001:db8::/32",
 		"-allow 192.0.2.0/24")
@@ -194,6 +196,25 @@ func TestSettingsRejectInvalidOverrides(t *testing.T) {
 		t.Fatalf("errs = %v, want one", errs)
 	}
 	wantCalls(t, f)
+	if _, errs := applyOverrides(e, &apiv1.ScrubSettings{Icmp6ErrorPpsPerSource: proto.Uint32(0)}); len(errs) != 1 {
+		t.Fatalf("icmp6 error limit errs = %v, want one", errs)
+	}
+	wantCalls(t, f)
+}
+
+// parseIPNet must refuse IPv4-mapped IPv6 prefixes of /96 or shorter: Go's
+// IPNet renders them as 0.0.0.0/0, so userspace Contains would exempt or block
+// every IPv4 source. Longer mapped prefixes are unambiguous and unwrap in the
+// kernel trie.
+func TestParseIPNetMappedPrefixes(t *testing.T) {
+	for _, cidr := range []string{"::ffff:198.51.100.0/96", "::ffff:198.51.100.0/64"} {
+		if _, err := parseIPNet(cidr); err == nil {
+			t.Errorf("parseIPNet(%q) accepted a mapped prefix of /96 or shorter", cidr)
+		}
+	}
+	if _, err := parseIPNet("::ffff:198.51.100.0/120"); err != nil {
+		t.Fatalf("parseIPNet(/120): %v", err)
+	}
 }
 
 func TestSettingsSynCookies(t *testing.T) {

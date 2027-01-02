@@ -3,6 +3,7 @@ package ebpf
 import (
 	"encoding/binary"
 	"errors"
+	"net"
 	"net/netip"
 	"testing"
 	"time"
@@ -292,5 +293,65 @@ func TestNonPositiveBlockDurationIsPermanent(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestBlockedKeyForIPMapsIPv4MappedIPv6(t *testing.T) {
+	mapped := net.ParseIP("::ffff:198.51.100.7")
+	plain := net.ParseIP("198.51.100.7")
+
+	mKey, mV6 := blockedKeyForIP(mapped)
+	pKey, pV6 := blockedKeyForIP(plain)
+	if mV6 != nil || pV6 != nil {
+		t.Fatalf("mapped/plain inputs produced IPv6 keys")
+	}
+	if mKey != pKey {
+		t.Fatalf("mapped key %d != plain key %d", mKey, pKey)
+	}
+	want := binary.LittleEndian.Uint32(net.ParseIP("198.51.100.7").To4())
+	if mKey != want {
+		t.Fatalf("key = %d, want %d", mKey, want)
+	}
+}
+
+func TestBlockedKeyForIPNativeIPv6(t *testing.T) {
+	native := net.ParseIP("2001:db8::1")
+	key, v6Key := blockedKeyForIP(native)
+	if v6Key == nil {
+		t.Fatal("native IPv6 produced no IPv6 key")
+	}
+	var want [16]byte
+	copy(want[:], net.ParseIP("2001:db8::1").To16())
+	if *v6Key != want {
+		t.Fatalf("v6 key = %v, want %v", *v6Key, want)
+	}
+	if key != 0 {
+		t.Fatalf("unexpected v4 key %d for IPv6 input", key)
+	}
+	// Different spelling must converge: full form vs compressed form.
+	_, fullV6 := blockedKeyForIP(net.ParseIP("2001:0db8:0000:0000:0000:0000:0000:0001"))
+	if fullV6 == nil || *fullV6 != *v6Key {
+		t.Fatalf("compressed and full spellings do not converge")
+	}
+}
+
+func TestListBlocksIPv6Keys(t *testing.T) {
+	var key [16]byte
+	copy(key[:], net.ParseIP("2001:db8::1").To16())
+	m := newFakeBlockMap[[16]byte]()
+	m.put(key, 100)
+
+	infos, err := listBlocks(m, v6KeyAddr, 200, 60*time.Second)
+	if err != nil {
+		t.Fatalf("listBlocks: %v", err)
+	}
+	if len(infos) != 1 {
+		t.Fatalf("got %d entries, want 1", len(infos))
+	}
+	if infos[0].IP != "2001:db8::1" {
+		t.Fatalf("IP = %q, want 2001:db8::1", infos[0].IP)
+	}
+	if infos[0].RemainingTTL != "1m0s" {
+		t.Fatalf("RemainingTTL = %q, want 1m0s", infos[0].RemainingTTL)
 	}
 }

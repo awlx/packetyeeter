@@ -178,6 +178,56 @@ jobs:
       - name: Run kernel eBPF/XDP block-enforcement e2e test
         run: make e2e-ebpf-test
 
+  bpf-load-matrix:
+    # Load the compiled object on the kernels of two GitHub runner images.
+    # The kernels come from the runners themselves and are logged with
+    # `uname -r`; they have changed before (ubuntu-22.04 moved from 5.15 to
+    # 6.8.0-azure), so treat what the log shows as the coverage, not this
+    # comment. Hosted runners currently ship no 5.15 kernel, so a genuine
+    # 5.15 check needs a self-hosted runner or a lab host (PR #185 feedback
+    # item 1).
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-22.04, ubuntu-24.04]
+    runs-on: ${{ matrix.runner }}
+    # Known findings from earlier runs are fixed at the root, not ignored:
+    # the ubuntu-22.04 image ships libbpf 1.0.1, whose headers do not
+    # declare the Linux 6.6 SYN cookie helpers (uapi ids 204-207), so clang
+    # compiled the syncookie calls as unresolved extern symbols; the
+    # Makefile now probes the headers and compiles such objects without the
+    # helpers, and the loader refuses -scrub-syn-cookies for them. The tc
+    # programs tipped over the verifier's 1M-instruction budget on one
+    # runner kernel before; the bounded walk and copy loop keep them under
+    # it. A failure here should still be investigated, not ignored.
+    continue-on-error: true
+    if: github.ref_type != 'tag'
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang llvm libbpf-dev linux-libc-dev
+
+      - name: Build and load eBPF programs
+        run: |
+          echo "Kernel: $(uname -r)"
+          YEET_BPF_VERIFY_LOG=/tmp/verifier.log make bpf-load-test
+
+      - name: Dump verifier log on failure
+        if: failure()
+        run: |
+          tail -n 800 /tmp/verifier.log 2>/dev/null || echo "no verifier log written"
+
   scrub-regress:
     # xdp_scrub must decide every packet of a fixed corpus like the PR base
     # does. A change that alters verdicts on purpose turns this red; the PR

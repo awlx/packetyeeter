@@ -7,6 +7,8 @@ import (
 	"math/rand/v2"
 	"net"
 	"testing"
+
+	"PacketYeeter/pkg/iputil"
 )
 
 func randomRecord(rng *rand.Rand, size int) []byte {
@@ -89,7 +91,9 @@ func TestSourceAddrMatchesNetIP(t *testing.T) {
 		}
 		var want net.IP
 		if meta.IsV6 == 1 {
-			want = net.IP(meta.SaddrV6[:])
+			// Mapped ::ffff:x events unmap to plain IPv4 so signals, block
+			// keys, and entity keys use one representation.
+			want = iputil.CanonicalIP(net.IP(meta.SaddrV6[:]))
 		} else {
 			want = make(net.IP, 4)
 			binary.LittleEndian.PutUint32(want, meta.SaddrV4)
@@ -101,5 +105,31 @@ func TestSourceAddrMatchesNetIP(t *testing.T) {
 		if got := addr.Unmap().String(); got != want.String() {
 			t.Fatalf("SourceAddr string = %q, want %q", got, want.String())
 		}
+	}
+}
+
+func TestSourceAddrUnmapsMappedIPv6(t *testing.T) {
+	plain := [16]byte{}
+	copy(plain[:], net.ParseIP("::ffff:198.51.100.7").To16())
+
+	meta := &EventMetadata{IsV6: 1, SaddrV6: plain}
+	addr := meta.SourceAddr()
+	if addr.Is4In6() {
+		t.Fatalf("SourceAddr kept the mapped form: %v", addr)
+	}
+	if !addr.Is4() || addr.String() != "198.51.100.7" {
+		t.Fatalf("SourceAddr = %v, want 198.51.100.7", addr)
+	}
+
+	inc := &IncidentEvent{IsV6: 1, SaddrV6: plain}
+	incAddr := inc.SourceAddr()
+	if incAddr.String() != "198.51.100.7" {
+		t.Fatalf("IncidentEvent.SourceAddr = %v, want 198.51.100.7", incAddr)
+	}
+
+	native := [16]byte{}
+	copy(native[:], net.ParseIP("2001:db8::1").To16())
+	if got := (&EventMetadata{IsV6: 1, SaddrV6: native}).SourceAddr().String(); got != "2001:db8::1" {
+		t.Fatalf("native v6 SourceAddr = %q, want 2001:db8::1", got)
 	}
 }

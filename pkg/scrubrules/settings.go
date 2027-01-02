@@ -34,6 +34,7 @@ func NormalizeSettings(s *apiv1.ScrubSettings) (*apiv1.ScrubSettings, error) {
 	}{
 		{"udp_pps_per_source", s.UdpPpsPerSource},
 		{"icmp_pps_per_source", s.IcmpPpsPerSource},
+		{"icmp6_error_pps_per_source", s.Icmp6ErrorPpsPerSource},
 		{"syn_cookie_syn_pps", s.SynCookieSynPps},
 		{"syn_cookie_ttl_seconds", s.SynCookieTtlSeconds},
 	} {
@@ -199,6 +200,7 @@ func dropStricter(startup, o *apiv1.ScrubSettings) {
 	}
 	higher(&o.UdpPpsPerSource, startup.GetUdpPpsPerSource(), false)
 	higher(&o.IcmpPpsPerSource, startup.GetIcmpPpsPerSource(), false)
+	higher(&o.Icmp6ErrorPpsPerSource, startup.GetIcmp6ErrorPpsPerSource(), false)
 	higher(&o.SlowPathPps, startup.GetSlowPathPps(), true)
 	higher(&o.SynCookieSynPps, startup.GetSynCookieSynPps(), false)
 	higher(&o.SynCookieTotalSynPps, startup.GetSynCookieTotalSynPps(), true)

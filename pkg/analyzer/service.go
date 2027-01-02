@@ -1,6 +1,7 @@
 package analyzer
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -39,6 +40,7 @@ import (
 	"PacketYeeter/pkg/analyzer/threatintel"
 	"PacketYeeter/pkg/geoip"
 	"PacketYeeter/pkg/grpctls"
+	"PacketYeeter/pkg/iputil"
 	"PacketYeeter/pkg/metrics"
 	"PacketYeeter/pkg/ml"
 	"PacketYeeter/pkg/patterns"
@@ -1168,7 +1170,13 @@ func (a *Analyzer) processSignal(sig *apiv1.Signal, cs *collectorStream) {
 		return
 	}
 
-	ip := net.IP(sig.Ip)
+	// Canonicalize at ingress: IPv4-mapped IPv6 signal bytes (::ffff:a.b.c.d)
+	// are unwrapped so entity keys and block commands use one representation.
+	// Replacing sig.Ip also canonicalizes the bytes forwarded in block commands.
+	ip := iputil.CanonicalIP(net.IP(sig.Ip))
+	if !bytes.Equal(ip, sig.Ip) {
+		sig.Ip = append([]byte(nil), ip...)
+	}
 	unproven := unprovenScrubEvidence(cs, sig)
 	if a.scrubEvidence != nil && cs.isTrustedScrub() && !unproven {
 		a.scrubEvidence.add(ip)

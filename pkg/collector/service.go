@@ -454,6 +454,9 @@ func (c *Collector) Start(ctx context.Context) error {
 		if err := c.Maps.SetICMPSourcePPS(ebpf.DefaultICMPSourcePPS); err != nil {
 			return fmt.Errorf("failed to set the ICMP rate limit: %w", err)
 		}
+		if err := c.Maps.SetICMP6ErrorSourcePPS(ebpf.DefaultICMP6ErrorSourcePPS); err != nil {
+			return fmt.Errorf("failed to set the ICMPv6 error rate limit: %w", err)
+		}
 		if err := c.syncLocalAddrs(); err != nil {
 			return fmt.Errorf("failed to populate local_addrs: %w", err)
 		}
@@ -2491,6 +2494,17 @@ func parseAllowlist(cidrs string, logger *logrus.Logger) []*net.IPNet {
 		_, ipNet, err := net.ParseCIDR(cidr)
 		if err != nil {
 			logger.WithError(err).WithField("cidr", cidr).Warn("Invalid CIDR in allowlist")
+			continue
+		}
+		// Go's IPNet renders an IPv4-mapped IPv6 prefix of /96 or shorter as
+		// 0.0.0.0/0, so userspace Contains would exempt every IPv4 source
+		// while the kernel trie only holds the mapped IPv6 key. Such entries
+		// are ambiguous operator input; reject them loudly instead of
+		// enforcing a widening nobody asked for.
+		if ones, bits := ipNet.Mask.Size(); bits == 128 && ones <= 96 &&
+			ipNet.IP.To4() != nil {
+			logger.WithField("cidr", cidr).Warn(
+				"Mapped IPv6 allowlist prefix of /96 or shorter exempts all IPv4 in userspace; rejecting it. Use the plain IPv4 prefix instead")
 			continue
 		}
 		nets = append(nets, ipNet)

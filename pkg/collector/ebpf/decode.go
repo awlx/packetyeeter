@@ -65,7 +65,9 @@ func (e *IncidentEvent) SourceAddr() netip.Addr {
 
 func sourceAddr(isV6 uint8, saddrV4 uint32, saddrV6 [16]byte) netip.Addr {
 	if isV6 == 1 {
-		return netip.AddrFrom16(saddrV6)
+		// Unmap IPv4-mapped IPv6 addresses so a ::ffff:x signal converges on
+		// the plain IPv4 form used by the blocklist and entity keys.
+		return netip.AddrFrom16(saddrV6).Unmap()
 	}
 	var v4 [4]byte
 	binary.LittleEndian.PutUint32(v4[:], saddrV4)

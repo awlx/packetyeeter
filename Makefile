@@ -15,6 +15,19 @@ BPF_OBJ := pkg/collector/ebpf/c/protector.bpf.o
 BPF_ARCH ?= $(shell uname -m | sed 's/x86_64/x86/' | sed 's/aarch64/arm64/')
 BPF_CFLAGS ?= -I/usr/include/$(shell gcc -dumpmachine 2>/dev/null)
 
+# Linux 6.6 added the SYN cookie helpers as uapi ids 204-207. libbpf headers
+# older than 1.3 do not declare them; with such headers clang compiled the
+# syncookie calls as unresolved extern symbols and cilium/ebpf rejected the
+# object at load time on every kernel (the ubuntu-22.04 runner ships
+# libbpf 1.0.1). Probe the headers we compile against and leave the helpers
+# out when they are missing, so the object always loads; the loader then
+# refuses -scrub-syn-cookies for such objects (scrub_syncookie_helpers).
+BPF_HELPERS_DEF := $(firstword $(wildcard /usr/include/$(shell gcc -dumpmachine 2>/dev/null)/bpf/bpf_helper_defs.h /usr/include/bpf/bpf_helper_defs.h))
+HAVE_SYNCOOKIE_HELPERS ?= $(shell test -n "$(BPF_HELPERS_DEF)" && grep -qs bpf_tcp_raw_gen_syncookie_ipv4 $(BPF_HELPERS_DEF) && echo 1 || echo 0)
+ifeq ($(HAVE_SYNCOOKIE_HELPERS),0)
+BPF_CFLAGS += -DYEET_NO_SYNCOOKIE=1
+endif
+
 DIST_DIR := dist
 
 VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
@@ -26,7 +39,7 @@ LDFLAGS := -s -w \
 	-X PacketYeeter/pkg/buildinfo.Commit=$(COMMIT) \
 	-X PacketYeeter/pkg/buildinfo.BuildDate=$(BUILD_DATE)
 
-.PHONY: all proto proto-lint proto-breaking bpf collector analyzer yeetctl clean install-buf install-nfpm deps lint test portable-test e2e-test e2e-ebpf-test e2e-scrub-test bench-scrub-veth scrub-regress linux install-services run-collector run-analyzer dist-binaries packages
+.PHONY: all proto proto-lint proto-breaking bpf bpf-load-test collector analyzer yeetctl clean install-buf install-nfpm deps lint test portable-test e2e-test e2e-ebpf-test e2e-scrub-test bench-scrub-veth scrub-regress linux install-services run-collector run-analyzer dist-binaries packages
 
 # Default target
 all: proto collector analyzer
@@ -54,6 +67,7 @@ bpf: $(BPF_OBJ)
 
 $(BPF_OBJ): $(BPF_SRC)
 	@echo "Compiling eBPF object..."
+	@if [ "$(HAVE_SYNCOOKIE_HELPERS)" = 0 ]; then echo "WARNING: libbpf headers lack the Linux 6.6 SYN cookie helpers; compiling without -scrub-syn-cookies support (needs libbpf >= 1.3 to build it in)"; fi
 	$(CLANG) -O2 -g -target bpf -D__TARGET_ARCH_$(BPF_ARCH) $(BPF_CFLAGS) -c $< -o $@
 
 # Build collector daemon (eBPF, SPOE, HAProxy)
@@ -110,7 +124,14 @@ e2e-test: proto
 # because sudo's secure_path would otherwise pick the system go, not the
 # toolchain setup-go installed.
 e2e-ebpf-test: proto bpf
-	sudo -E env "PATH=$$PATH" $(GO) test -tags e2e_ebpf -run 'TestKernelBlockEnforcement|TestScrubSourceVerified|TestXDPVerdicts|Fragment|ScrubChecks|AllowlistRules|TestScrubConnections' -v ./pkg/collector/...
+	sudo -E env "PATH=$$PATH" $(GO) test -tags e2e_ebpf -run 'TestKernelBlockEnforcement|TestScrubSourceVerified|TestXDPVerdicts|Fragment|ScrubChecks|AllowlistRules|TestScrubConnections|TCPTime|TCVlanExtension|TestAllProgramsLoad|TestScrubChecksStackFitsOldKernels' -v ./pkg/collector/...
+
+# Load-test the compiled programs on this kernel (needs root + BPF).
+# CI runs this target on GitHub runner kernels (logged with `uname -r` in
+# the bpf-load-matrix job); hosted runners currently ship no 5.15 kernel,
+# so a genuine 5.15 check needs a self-hosted runner or a lab host.
+bpf-load-test: bpf
+	sudo -E env "PATH=$$PATH" $(GO) test -tags e2e_ebpf -count=1 -run 'TestAllProgramsLoad|TestScrubChecksStackFitsOldKernels' -v ./pkg/collector
 
 # Check against the real kernel maps that a collector whose -dry-run,
 # -allowlist or -policy cannot be applied does not attach. Same requirements as

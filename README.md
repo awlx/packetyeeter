@@ -251,7 +251,7 @@ sudo ./packetyeeter-collector -i eth0 -analyzer-addr 127.0.0.1:9090
 
 | Flag | Default | Description |
 | :--- | :--- | :--- |
-| `-listen-addr` | `0.0.0.0:9090` | gRPC listen address for collectors. |
+| `-listen-addr` | `0.0.0.0:9090` | gRPC listen address for collectors. Plaintext and unauthenticated; on Linux `[::]` binds IPv4 and IPv6 together, so the packaged default file's `[::]:9090` also accepts IPv4 connections. Firewall both address families (see docs/operations.md listener table). |
 | `-tls-cert` | `""` | PEM certificate for the gRPC listener. Enables TLS; requires `-tls-key`. Unset = plaintext. See [TLS and mTLS](docs/operations.md#tls-and-mtls). |
 | `-tls-key` | `""` | PEM private key for `-tls-cert`. |
 | `-tls-client-ca` | `""` | PEM CA bundle. When set, every gRPC client must present a certificate signed by it (mTLS). Requires `-tls-cert`. |

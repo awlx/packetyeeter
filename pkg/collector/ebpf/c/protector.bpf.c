@@ -336,12 +336,29 @@ struct {
 //   12 = do not check TCP flags (nonzero = off)
 //   13 = scrub mode: tables known to be empty (see SCRUB_EMPTY_*)
 //   14 = scrub mode: rules (see CONFIG_KEY_SCRUB_RULES)
+//   16 = ICMPv6 error rate limit (pps; see CONFIG_KEY_ICMP6_ERR_LIMIT)
 struct {
     __uint(type, BPF_MAP_TYPE_ARRAY);
-    __uint(max_entries, 16);
+    __uint(max_entries, 32);
     __type(key, __u32);
     __type(value, __u32);
 } config_map SEC(".maps");
+
+// Per-CPU scratch for parse_tcp_timestamp. Replaces the previous 40-byte stack
+// buffer: kernels 5.15/6.8 reject the option walk's variable-offset reads of a
+// stack buffer ("invalid variable-offset read from stack R1"), which broke
+// tc_ingress_syn_monitor on those kernels. The walk offsets are masked below
+// 64 in asm, so every read stays statically inside this 128-byte per-CPU
+// value; per-CPU also keeps concurrent TC invocations from clobbering each
+// other. Bytes past the copied options region keep the previous call's data,
+// but the gates below only read bytes inside the copied region (see the
+// per-read bounds comments), so stale bytes can never yield a timestamp.
+struct {
+    __uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+    __uint(max_entries, 1);
+    __type(key, __u32);
+    __type(value, __u8[128]);
+} ts_scratch_map SEC(".maps");
 
 // Perf Event Array for Fingerprinting
 struct {
@@ -761,6 +778,19 @@ static __always_inline void emit_incident_v6(struct xdp_md *ctx, struct in6_addr
 // comfortably within the verifier budget. Kept inlined (not a BPF-to-BPF
 // subprogram): passing PTR_TO_PACKET to a subprogram is only reliably
 // verifiable on Linux 5.10+, and this project targets Linux 5.4+.
+//
+// The option bytes are first copied into a per-CPU map scratch buffer with
+// per-byte bounds checks, and the walk runs over that buffer instead of over
+// packet pointers or a stack buffer. On the TC ingress path the TCP base
+// offset is no longer a single fixed value (up to three VLAN tags ahead of the
+// IPv4 header), and an unrolled variable-length option walk over a
+// variable-offset packet pointer made the verifier's pointer-id state explode
+// ("BPF program is too large"). Parsing map scalars keeps every iteration
+// bounded, no matter where the TCP header sits in the frame. A stack buffer
+// was tried first, but kernels 5.15/6.8 reject its variable-offset reads
+// ("invalid variable-offset read from stack"); map values are read at any
+// variable offset within their static size, so the walk masks its offset
+// below 64 (see the loop) and reads stay inside the 128-byte value.
 #define TCP_TS_MAX_OPTIONS 8
 static __always_inline int parse_tcp_timestamp(struct tcphdr *tcp, void *data_end, __u32 *ts_val, __u32 *ts_ecr) {
     // Initialize outputs
@@ -775,91 +805,116 @@ static __always_inline int parse_tcp_timestamp(struct tcphdr *tcp, void *data_en
 
     // TCP header length in bytes
     __u32 tcp_hdr_len = tcp->doff * 4;
-    
-    // Sanity check: minimum TCP header is 20 bytes
+
+    // Sanity check: minimum TCP header is 20 bytes, max is 60
     if (tcp_hdr_len < 20 || tcp_hdr_len > 60) {
         return 0;
     }
 
-    // Options start after fixed 20-byte header
-    // Use struct pointer arithmetic for verifier
-    __u8 *options = (__u8 *)(tcp + 1);
-    
-    // Calculate options length (header length - fixed 20 bytes)
+    // The declared header must fit in the packet. Accepting a truncated
+    // declared header would parse zero-filled stack bytes as options.
+    if ((void *)tcp + tcp_hdr_len > data_end) {
+        return 0;
+    }
+
+    // Copy the options region only. options_len = tcp_hdr_len - 20 bounds the
+    // region to the real TCP header: reading a fixed 40 bytes past tcp+20
+    // would let a doff==5 SYN treat its first payload bytes as options, so an
+    // attacker could forge 08 0A ... payload into a fake timestamp. Per-byte
+    // bounds checks prune each read; the walk below then sees only map-value
+    // scalars and converges.
     __u32 options_len = tcp_hdr_len - 20;
-    
-    // CRITICAL: Bounds check - if no options, return early
-    if (options_len == 0) {
+    __u32 scratch_key = 0;
+    __u8 *opt = bpf_map_lookup_elem(&ts_scratch_map, &scratch_key);
+    if (!opt) {
         return 0;
     }
-    
-    // Verify we can read at least 1 byte of options
-    if (options + 1 > (__u8 *)data_end) {
-        return 0;
-    }
-    
-    __u8 *options_end = options + options_len;
-
-    // Ensure options_end doesn't exceed packet bounds
-    if (options_end > (__u8 *)data_end) {
-        return 0;
-    }
-
-    // Parse options with bounded loop for verifier
-    // Manual unroll to avoid verifier issues
-    int found = 0;
-    
+    __u8 *src = (__u8 *)(tcp + 1);
+    // Loop-form copy: per-iteration packet bounds checks against a
+    // variable-offset TCP base multiply the verifier's pkt-range states when
+    // unrolled into straight-line code (the 1M-instruction budget blowup in
+    // tc_ingress_syn_monitor), so this loop must stay a loop; the verifier
+    // keeps one evolving pkt state across its iterations instead.
     #pragma unroll
-    for (int i = 0; i < TCP_TS_MAX_OPTIONS; i++) {
-        // Skip if already found
-        if (found) {
-            continue;
+    for (int i = 0; i < 40; i++) {
+        if (i >= (__s32)options_len) {
+            break;
         }
-        
-        // Bounds checks first
-        if (options >= options_end || options + 1 > (__u8 *)data_end) {
-            continue;
+        if ((void *)(src + i + 1) > data_end) {
+            break;
+        }
+        opt[i] = src[i];
+    }
+
+    // Parse options with a bounded LOOP over the map scratch buffer. The
+    // loop form is deliberate: an unrolled walk branches on unknown option
+    // bytes at every iteration, and on verifiers with weaker state pruning
+    // (e.g. 7.0.0-aws runners) those per-iteration branch states multiply
+    // past the 1M-instruction budget ("BPF program is too large"), while a
+    // loop keeps one evolving scalar state that pruning merges across
+    // iterations. Bounds stay the constant buffer size: bounding by the
+    // runtime options_len instead compares two unknown scalars per
+    // iteration and also explodes the state space. Bytes past the copied
+    // options region are stale, not zero: a malformed option crossing the
+    // declared header end can therefore only fail to advance or fall
+    // through - the kind and length gates below can never reach the
+    // timestamp branch with a stale byte, because the timestamp gate
+    // requires the whole 10-byte option to sit inside the copied region.
+    int found = 0;
+    int off = 0;
+
+    for (int i = 0; i < TCP_TS_MAX_OPTIONS; i++) {
+        // Mask keeps every read statically inside the 128-byte map value
+        // (off <= 63, widest read off+9).
+        asm volatile("%0 &= 0x3f" : "+r"(off));
+
+        if (found || off >= 40 || off + 1 > 40) {
+            break;
         }
 
-        __u8 kind = *options;
+        __u8 kind = opt[off];
 
         // End of options list
         if (kind == 0) {
-            continue;
+            break;
         }
 
         // NOP (1-byte option)
         if (kind == 1) {
-            options++;
+            off++;
             continue;
         }
 
         // All other options have length field
-        if (options + 2 > (__u8 *)data_end) {
-            continue;
+        if (off + 2 > 40) {
+            break;
         }
 
-        __u8 len = *(options + 1);
-        
+        __u8 len = opt[off + 1];
+
         // Validate length
         if (len < 2) {
-            continue;
+            break;
         }
 
-        // TCP Timestamp option (kind=8, len=10)
-        if (kind == 8 && len == 10 && options + 10 <= (__u8 *)data_end) {
+        // TCP Timestamp option (kind=8, len=10). The whole option must fit
+        // in the DECLARED options region: off + 10 <= options_len (was
+        // <= 40, which accepted a truncated timestamp and reported
+        // zero-filled bytes as its TSecr). options_len <= 40 statically,
+        // so the widest read stays off+9 <= 39 inside the map value.
+        if (kind == 8 && len == 10 && off + 10 <= (__s32)options_len) {
             // Read TSval (bytes 2-5)
-            *ts_val = bpf_ntohl(*(__u32 *)(options + 2));
-            
+            *ts_val = bpf_ntohl(*(__u32 *)&opt[off + 2]);
+
             // Read TSecr (bytes 6-9)
-            *ts_ecr = bpf_ntohl(*(__u32 *)(options + 6));
-            
+            *ts_ecr = bpf_ntohl(*(__u32 *)&opt[off + 6]);
+
             found = 1;
         }
 
         // Advance to next option (with bounds check)
-        if (len <= 40 && options + len <= options_end) {
-            options += len;
+        if (len <= 40 && off + len <= 40) {
+            off += len;
         } else {
             break;
         }
@@ -962,79 +1017,111 @@ struct ipv6_ext_hdr {
 //
 // Global, returning a plain number, so the verifier checks the walk once and
 // the code behind it once instead of once per possible chain length.
+// Layout: bits 0..14 the L4 offset (16 KiB covers 8 maximal option headers),
+// bits 16..23 the L4 protocol, bit 24 IPV6_L4_FRAG, bits 25..31 the number of
+// extension headers walked (at most MAX_IPV6_EXT_HEADERS + 1).
 #define IPV6_L4_OFF_MASK    0x7FFF
 #define IPV6_L4_PROTO_SHIFT 16
 #define IPV6_L4_FRAG        (1 << 24)
+#define IPV6_L4_COUNT_SHIFT 25
 
-__attribute__((noinline)) int ipv6_l4_walk(struct xdp_md *ctx, __u32 l3_off) {
-    if (!ctx)
-        return -1;
-    void *data = (void *)(long)ctx->data;
-    void *data_end = (void *)(long)ctx->data_end;
-    // In asm for the reason given in scrub_ipv6_entry.
-    __u64 off = l3_off;
-    asm volatile("%0 &= 0x1f" : "+r"(off));
-    struct ipv6hdr *ip6 = data + off;
-    if ((void *)(ip6 + 1) > data_end)
-        return -1;
-
-    __u8 next = ip6->nexthdr;
-    void *cur = (void *)(ip6 + 1);
-    __u32 l4_off = sizeof(*ip6);
-    int frag = 0;
-
-    // Iterate one extra time (<= MAX) so that a chain of exactly
-    // MAX_IPV6_EXT_HEADERS extension headers still gets its trailing L4
-    // protocol dispatched instead of being rejected.
-    #pragma unroll
-    for (int i = 0; i <= MAX_IPV6_EXT_HEADERS; i++) {
-        __u32 hdr_len = 8;
-        if (next == IP6_EXT_FRAGMENT) {
-            struct ip6_frag_hdr *fh = cur;
-            if (frag || (void *)(fh + 1) > data_end)
-                return -1;
-            frag = IPV6_L4_FRAG;
-            if (bpf_ntohs(fh->frag_off) & IP6_FRAG_OFFSET) {
-                if (fh->nexthdr == IP6_EXT_FRAGMENT)
-                    return -1;
-                return l4_off | (IP6_EXT_FRAGMENT << IPV6_L4_PROTO_SHIFT) | frag;
-            }
-        } else if (next == IP6_EXT_HOPOPTS || next == IP6_EXT_ROUTING || next == IP6_EXT_DSTOPTS) {
-            struct ipv6_ext_hdr *eh = cur;
-            if ((void *)(eh + 1) > data_end)
-                return -1;
-            hdr_len = ((__u32)eh->hdr_ext_len + 1) * 8;
-        } else {
-            // The upper layer. A first fragment is judged by its declared
-            // length, not the frame's, as in ipv4_tiny_tcp_frag.
-            __u32 need = next == IPPROTO_TCP ? sizeof(struct tcphdr)
-                       : next == IPPROTO_UDP ? sizeof(struct udphdr) : 0;
-            if (frag && l4_off + need > sizeof(*ip6) + bpf_ntohs(ip6->payload_len))
-                return -1;
-            return l4_off | ((__u32)next << IPV6_L4_PROTO_SHIFT) | frag;
-        }
-        if (i == MAX_IPV6_EXT_HEADERS)
-            return -1; // still an extension header past the limit: over-limit
-        next = ((struct ipv6_ext_hdr *)cur)->next_hdr;
-        cur += hdr_len;
-        l4_off += hdr_len;
-        if (cur > data_end)
-            return -1;
-    }
-    return -1; // unreachable, but keeps the verifier and compiler happy
+// The walk takes a packet context rather than data/data_end pointers: the
+// verifier does not accept packet pointers as arguments of global functions.
+// One body, instantiated per context type, so XDP and TC share the walk.
+#define DEFINE_IPV6_L4_WALK(name, ctx_type)                                          \
+__attribute__((noinline)) int name(ctx_type *ctx, __u32 l3_off) {                    \
+    if (!ctx)                                                                        \
+        return -1;                                                                   \
+    void *data = (void *)(long)ctx->data;                                            \
+    void *data_end = (void *)(long)ctx->data_end;                                    \
+    /* In asm for the reason given in scrub_ipv6_entry. Callers pass the offset */  \
+    /* parse_eth_vlan produced, at most eth + 3 parsed VLAN tags = 26 bytes. */      \
+    __u64 off = l3_off;                                                              \
+    asm volatile("%0 &= 0x3f" : "+r"(off));                                          \
+    struct ipv6hdr *ip6 = data + off;                                                \
+    if ((void *)(ip6 + 1) > data_end)                                                \
+        return -1;                                                                   \
+                                                                                     \
+    __u8 next = ip6->nexthdr;                                                        \
+    void *cur = (void *)(ip6 + 1);                                                   \
+    __u32 l4_off = sizeof(*ip6);                                                     \
+    __u32 n_ext = 0;                                                                 \
+    int frag = 0;                                                                    \
+                                                                                     \
+    /* Iterate one extra time (<= MAX) so that a chain of exactly                    \
+     * MAX_IPV6_EXT_HEADERS extension headers still gets its trailing L4             \
+     * protocol dispatched instead of being rejected. */                             \
+    _Pragma("unroll")                                                                \
+    for (int i = 0; i <= MAX_IPV6_EXT_HEADERS; i++) {                                \
+        __u32 hdr_len = 8;                                                           \
+        if (next == IP6_EXT_FRAGMENT) {                                              \
+            struct ip6_frag_hdr *fh = cur;                                           \
+            if (frag || (void *)(fh + 1) > data_end)                                 \
+                return -1;                                                           \
+            frag = IPV6_L4_FRAG;                                                     \
+            n_ext++;                                                                 \
+            if (bpf_ntohs(fh->frag_off) & IP6_FRAG_OFFSET) {                         \
+                if (fh->nexthdr == IP6_EXT_FRAGMENT)                                 \
+                    return -1;                                                       \
+                return l4_off | (IP6_EXT_FRAGMENT << IPV6_L4_PROTO_SHIFT) | frag |   \
+                       (n_ext << IPV6_L4_COUNT_SHIFT);                               \
+            }                                                                        \
+        } else if (next == IP6_EXT_HOPOPTS || next == IP6_EXT_ROUTING ||             \
+                   next == IP6_EXT_DSTOPTS) {                                        \
+            struct ipv6_ext_hdr *eh = cur;                                           \
+            if ((void *)(eh + 1) > data_end)                                         \
+                return -1;                                                           \
+            hdr_len = ((__u32)eh->hdr_ext_len + 1) * 8;                              \
+            n_ext++;                                                                 \
+        } else {                                                                     \
+            /* The upper layer. A first fragment is judged by its declared */        \
+            /* length, not the frame's, as in ipv4_tiny_tcp_frag. */                 \
+            __u32 need = next == IPPROTO_TCP ? sizeof(struct tcphdr)                 \
+                       : next == IPPROTO_UDP ? sizeof(struct udphdr) : 0;            \
+            if (frag && l4_off + need > sizeof(*ip6) + bpf_ntohs(ip6->payload_len))  \
+                return -1;                                                           \
+            return l4_off | ((__u32)next << IPV6_L4_PROTO_SHIFT) | frag |            \
+                   (n_ext << IPV6_L4_COUNT_SHIFT);                                   \
+        }                                                                            \
+        if (i == MAX_IPV6_EXT_HEADERS)                                               \
+            return -1; /* still an extension header past the limit: over-limit */    \
+        next = ((struct ipv6_ext_hdr *)cur)->next_hdr;                               \
+        cur += hdr_len;                                                              \
+        l4_off += hdr_len;                                                           \
+        if (cur > data_end)                                                          \
+            return -1;                                                               \
+    }                                                                                \
+    return -1; /* unreachable, but keeps the verifier and compiler happy */          \
 }
 
-// parse_ipv6_l4 unpacks ipv6_l4_walk; returns 0, or -1 if the chain cannot be
+DEFINE_IPV6_L4_WALK(ipv6_l4_walk_xdp, struct xdp_md)
+DEFINE_IPV6_L4_WALK(ipv6_l4_walk_skb, struct __sk_buff)
+
+// parse_ipv6_l4_* unpack the walks; return 0, or -1 if the chain cannot be
 // inspected. For a later fragment *l4_proto is IP6_EXT_FRAGMENT and *l4_hdr
-// its Fragment header; *is_frag is set for every fragment.
-static __always_inline int parse_ipv6_l4(struct xdp_md *ctx, struct ipv6hdr *ip6, __u32 l3_off,
-                                         __u8 *l4_proto, void **l4_hdr, __u8 *is_frag) {
-    int l4 = ipv6_l4_walk(ctx, l3_off);
+// its Fragment header; *is_frag is set for every fragment, and *n_ext is the
+// number of extension headers walked.
+static __always_inline int parse_ipv6_l4_xdp(struct xdp_md *ctx, struct ipv6hdr *ip6, __u32 l3_off,
+                                             __u8 *l4_proto, void **l4_hdr, __u8 *is_frag, __u8 *n_ext) {
+    int l4 = ipv6_l4_walk_xdp(ctx, l3_off);
     if (l4 < 0)
         return -1;
     *l4_proto = (l4 >> IPV6_L4_PROTO_SHIFT) & 0xFF;
     *l4_hdr = (void *)ip6 + (l4 & IPV6_L4_OFF_MASK);
     *is_frag = (l4 & IPV6_L4_FRAG) != 0;
+    *n_ext = (__u8)((l4 >> IPV6_L4_COUNT_SHIFT) & 0x7F);
+    return 0;
+}
+
+static __always_inline int parse_ipv6_l4_skb(struct __sk_buff *ctx, struct ipv6hdr *ip6, __u32 l3_off,
+                                             __u8 *l4_proto, void **l4_hdr, __u8 *is_frag, __u8 *n_ext) {
+    int l4 = ipv6_l4_walk_skb(ctx, l3_off);
+    if (l4 < 0)
+        return -1;
+    *l4_proto = (l4 >> IPV6_L4_PROTO_SHIFT) & 0xFF;
+    *l4_hdr = (void *)ip6 + (l4 & IPV6_L4_OFF_MASK);
+    *is_frag = (l4 & IPV6_L4_FRAG) != 0;
+    *n_ext = (__u8)((l4 >> IPV6_L4_COUNT_SHIFT) & 0x7F);
     return 0;
 }
 
@@ -1050,8 +1137,10 @@ static __always_inline int parse_ipv6_l4(struct xdp_md *ctx, struct ipv6hdr *ip6
 #define CONFIG_KEY_MONITOR_MODE 1
 #define CONFIG_KEY_UDP_LIMIT    2
 #define CONFIG_KEY_BAD_FLAGS_OFF 12
+#define CONFIG_KEY_ICMP6_ERR_LIMIT 16
 #define DEFAULT_ICMP_LIMIT 100
 #define DEFAULT_UDP_LIMIT  2500
+#define DEFAULT_ICMP6_ERR_LIMIT 1000
 
 static __always_inline int monitor_mode_enabled(void) {
     __u32 key = CONFIG_KEY_MONITOR_MODE;
@@ -1254,8 +1343,17 @@ static __always_inline int check_l4_v4(struct xdp_md *ctx, struct iphdr *ip, voi
 }
 
 // l4_proto, l4_hdr and is_frag come from parse_ipv6_l4.
+// ICMPv6 MLD (130-132, 143) must originate from a link-local address
+// (fe80::/10) or the unspecified address (::) to qualify for the exemption.
+// RFC 4291 reserves fc00::/7; fe80::/10 is fe80 through febf.
+static __always_inline int icmp6_mld_source_ok(struct in6_addr *saddr) {
+    __be32 w0 = saddr->in6_u.u6_addr32[0];
+    return w0 == 0 ||
+           (bpf_ntohl(w0) & 0xffc00000) == 0xfe800000;
+}
+
 static __always_inline int check_l4_v6(struct xdp_md *ctx, __u8 l4_proto, void *l4_hdr, int is_frag, void *data_end,
-                                       struct in6_addr *saddr, __u64 now, int is_monitor, const int scrub) {
+                                       struct in6_addr *saddr, __u64 now, __u8 hop_limit, int is_monitor, const int scrub) {
     // DROP mode hard-drops every IPv6 fragment. RATE mode checks fragments like
     // any other packet, so low-MTU paths are not unconditionally blackholed.
     if (is_frag && udp_frag_mode() == UDP_FRAG_MODE_DROP) {
@@ -1289,12 +1387,61 @@ static __always_inline int check_l4_v6(struct xdp_md *ctx, __u8 l4_proto, void *
         hash = hash_v6(hash_mix(scrub_hash_keys[0], 1, rate_proto == IPPROTO_ICMPV6 ? IPPROTO_ICMPV6 : IPPROTO_UDP),
                        2, saddr) >> 32;
     if (rate_proto == IPPROTO_ICMPV6) {
-        __u32 limit = config_limit(CONFIG_KEY_ICMP_LIMIT, DEFAULT_ICMP_LIMIT); // Shared threshold
-        __u8 first_trip = 0;
-        if (check_rate_limit(&icmp_rates_v6, saddr, limit, now, &first_trip, scrub, hash)) {
-            if (first_trip)
-                emit_incident_v6(ctx, saddr, INCIDENT_ICMP_RATE, now);
-            if (!is_monitor) return CHECK_DROP;
+        // Host-mode exemptions, all type- and field-gated (review feedback on
+        // PR #185): the previous type-only exemption let any source send
+        // unlimited, uncounted ND/MLD/error traffic by spoofing the type
+        // byte. Now:
+        //   - ND (133-137) is exempt only with hop limit 255 (RFC 4861 6.1.1);
+        //   - MLD (130-132, 143) is exempt only with hop limit 1 from a
+        //     link-local or unspecified source (RFC 3810 11 / RFC 4291);
+        //   - errors (1-4) are no longer exempt; they carry path/PMTU state,
+        //     so they get their own counted rate limit
+        //     (CONFIG_KEY_ICMP6_ERR_LIMIT, default 1000 pps) instead of
+        //     silently bypassing the shared ICMP limit;
+        //   - scrub mode keeps no exemption at all: forwarded traffic through
+        //     the scrubber must not bypass rate limiting.
+        // A fragment carries no readable ICMPv6 type (RFC 6980 forbids
+        // fragmenting ND anyway), so it stays rate limited.
+        int icmp_exempt = 0;
+        if (!is_frag && !scrub && l4_proto == IPPROTO_ICMPV6) {
+            // Require the full minimal ICMPv6 header (type, code, checksum)
+            // before exempting; a one-byte truncated type must not bypass
+            // the rate limiter.
+            __u8 *icmp_hdr = l4_hdr;
+            if ((void *)(icmp_hdr + 4) <= data_end) {
+                __u8 type = icmp_hdr[0];
+                if (type >= 133 && type <= 137) {
+                    icmp_exempt = hop_limit == 255;
+                } else if ((type >= 130 && type <= 132) || type == 143) {
+                    icmp_exempt = hop_limit == 1 && icmp6_mld_source_ok(saddr);
+                }
+            }
+        }
+        if (!icmp_exempt) {
+            if (l4_proto == IPPROTO_ICMPV6 && !is_frag && !scrub) {
+                // Errors (1-4) and the remaining informational types keep the
+                // shared threshold only when they matched the old blanket
+                // exemption above; everything else stays rate limited on it.
+                __u8 *icmp_hdr = l4_hdr;
+                if ((void *)(icmp_hdr + 4) <= data_end && icmp_hdr[0] >= 1 && icmp_hdr[0] <= 4) {
+                    __u32 err_limit = config_limit(CONFIG_KEY_ICMP6_ERR_LIMIT, DEFAULT_ICMP6_ERR_LIMIT);
+                    __u8 first_trip = 0;
+                    if (check_rate_limit(&icmp_rates_v6, saddr, err_limit, now, &first_trip, scrub, hash)) {
+                        if (first_trip)
+                            emit_incident_v6(ctx, saddr, INCIDENT_ICMP_RATE, now);
+                        if (!is_monitor) return CHECK_DROP;
+                    }
+                    // Counted under the error limit; skip the shared limit.
+                    return CHECK_CONTINUE;
+                }
+            }
+            __u32 limit = config_limit(CONFIG_KEY_ICMP_LIMIT, DEFAULT_ICMP_LIMIT); // Shared threshold
+            __u8 first_trip = 0;
+            if (check_rate_limit(&icmp_rates_v6, saddr, limit, now, &first_trip, scrub, hash)) {
+                if (first_trip)
+                    emit_incident_v6(ctx, saddr, INCIDENT_ICMP_RATE, now);
+                if (!is_monitor) return CHECK_DROP;
+            }
         }
     }
 
@@ -1408,7 +1555,8 @@ int xdp_filter(struct xdp_md *ctx) {
         __u8 l4_proto = 0;
         void *l4_hdr = (void *)(ip6 + 1);
         __u8 is_frag = 0;
-        if (parse_ipv6_l4(ctx, ip6, cursor - data, &l4_proto, &l4_hdr, &is_frag) < 0) {
+        __u8 n_ext = 0;
+        if (parse_ipv6_l4_xdp(ctx, ip6, cursor - data, &l4_proto, &l4_hdr, &is_frag, &n_ext) < 0) {
             // Extension-header chain truncated or longer than we walk: we
             // cannot locate L4 to enforce on it. Fail closed in enforcement
             // (drop) rather than fail open, mirroring the deep-VLAN policy
@@ -1418,7 +1566,7 @@ int xdp_filter(struct xdp_md *ctx) {
             return XDP_PASS;
         }
 
-        if (check_l4_v6(ctx, l4_proto, l4_hdr, is_frag, data_end, &saddr, now, is_monitor, 0) == CHECK_DROP)
+        if (check_l4_v6(ctx, l4_proto, l4_hdr, is_frag, data_end, &saddr, now, ip6->hop_limit, is_monitor, 0) == CHECK_DROP)
             return XDP_DROP;
     }
 
@@ -3163,6 +3311,16 @@ static __always_inline int scrub_eval_rules(struct xdp_md *ctx, struct rule_pkt 
 // client's next SYN is forwarded as usual. Layouts are mirrored in
 // pkg/collector/ebpf/syncookie.go.
 
+// Compiled in only when the build's libbpf headers declare the Linux 6.6
+// SYN cookie helpers (uapi ids 204-207). The loader refuses to enable
+// cookies for objects compiled without them, instead of loading challenges
+// that can never succeed; see pkg/collector/ebpf/loader.go.
+#ifdef YEET_NO_SYNCOOKIE
+volatile const __u8 scrub_syncookie_helpers = 0;
+#else
+volatile const __u8 scrub_syncookie_helpers = 1;
+#endif
+
 // Set by the loader. While 0 the verifier prunes every SYN cookie helper call,
 // so kernels without them (< 6.0) still load xdp_scrub.
 volatile const __u32 scrub_syncookies = 0;
@@ -3495,6 +3653,12 @@ static __always_inline void sc_reply_v6(struct ethhdr *eth, struct ipv6hdr *ip6,
 // number. Options are left out, so the cookie always encodes the default MSS;
 // no connection ever uses it.
 static __always_inline __s64 sc_gen_cookie(void *ip, struct tcphdr *tcp, const int v6, __u32 style) {
+#ifdef YEET_NO_SYNCOOKIE
+    // The build's libbpf headers do not declare the Linux 6.6 helpers; the
+    // loader never enables cookies for such objects (scrub_syncookie_helpers).
+    (void)ip; (void)tcp; (void)v6; (void)style;
+    return -1;
+#else
     struct tcphdr th;
     __builtin_memcpy(&th, tcp, sizeof(th));
     th.doff = 5;
@@ -3508,9 +3672,15 @@ static __always_inline __s64 sc_gen_cookie(void *ip, struct tcphdr *tcp, const i
     struct iphdr iph;
     __builtin_memcpy(&iph, ip, sizeof(iph));
     return bpf_tcp_raw_gen_syncookie_ipv4(&iph, &th, sizeof(th));
+#endif
 }
 
 static __always_inline int sc_check_cookie(void *ip, struct tcphdr *tcp, const int v6, __u32 style) {
+#ifdef YEET_NO_SYNCOOKIE
+    // See sc_gen_cookie: no helpers compiled in, no cookie can validate.
+    (void)ip; (void)tcp; (void)v6; (void)style;
+    return 0;
+#else
     struct tcphdr th;
     __builtin_memcpy(&th, tcp, sizeof(th));
     // The check takes seq - 1 as the ISN and ack_seq - 1 as the cookie.
@@ -3526,6 +3696,7 @@ static __always_inline int sc_check_cookie(void *ip, struct tcphdr *tcp, const i
     struct iphdr iph;
     __builtin_memcpy(&iph, ip, sizeof(iph));
     return bpf_tcp_raw_check_syncookie_ipv4(&iph, &th) == 0;
+#endif
 }
 
 static __always_inline void sc_reply(struct ethhdr *eth, void *ip, struct tcphdr *tcp, const int v6,
@@ -3626,7 +3797,7 @@ __attribute__((noinline)) int scrub_syncookie(struct xdp_md *ctx, struct rule_pk
     if ((void *)(eth + 1) > data_end)
         return SC_CONTINUE;
     __u64 off = l3_off;
-    asm volatile("%0 &= 0x1f" : "+r"(off));
+    asm volatile("%0 &= 0x3f" : "+r"(off));
     if (p->v6) {
         struct ipv6hdr *ip6 = data + off;
         struct tcphdr *tcp = (void *)(ip6 + 1);
@@ -3805,7 +3976,8 @@ static __always_inline int scrub_ipv6(struct xdp_md *ctx, struct ethhdr *eth, vo
     __u8 l4_proto = 0;
     void *l4_hdr = (void *)(ip6 + 1);
     __u8 is_frag = 0;
-    int l4_ok = parse_ipv6_l4(ctx, ip6, l3_off, &l4_proto, &l4_hdr, &is_frag) == 0;
+    __u8 n_ext = 0;
+    int l4_ok = parse_ipv6_l4_xdp(ctx, ip6, l3_off, &l4_proto, &l4_hdr, &is_frag, &n_ext) == 0;
     // Allowlisted sources are not tracked; userspace would never report them.
     int track = 0;
     __u16 hs_gate = 0;
@@ -3855,7 +4027,7 @@ static __always_inline int scrub_ipv6(struct xdp_md *ctx, struct ethhdr *eth, vo
                     emit_incident_v6(ctx, saddr, INCIDENT_MALFORMED, now);
                     return scrub_malformed(ctx, SCRUB_FAMILY_V6, is_monitor);
                 }
-                if (check_l4_v6(ctx, l4_proto, l4_hdr, is_frag, data_end, saddr, now, is_monitor, 1) == CHECK_DROP)
+                if (check_l4_v6(ctx, l4_proto, l4_hdr, is_frag, data_end, saddr, now, ip6->hop_limit, is_monitor, 1) == CHECK_DROP)
                     return scrub_drop(ctx, &rp, SCRUB_FAMILY_V6, 1);
             }
             if (scrub_syncookies && rv != RULE_VERDICT_PASS && rp.has_tcp) {
@@ -3893,9 +4065,11 @@ __attribute__((noinline)) int scrub_ipv4_entry(struct xdp_md *ctx, __u32 l3_off,
     if ((void *)(eth + 1) > data_end)
         return XDP_ABORTED;
     // Bound the offset in asm: clang drops a C-level mask or check it can
-    // prove redundant, leaving the verifier an unbounded packet offset.
+    // prove redundant, leaving the verifier an unbounded packet offset. Callers
+    // pass the offset parse_eth_vlan produced, at most eth + 2 parsed VLAN tags
+    // = 26 bytes, so masking to 6 bits keeps every legal value.
     __u64 off = l3_off;
-    asm volatile("%0 &= 0x1f" : "+r"(off));
+    asm volatile("%0 &= 0x3f" : "+r"(off));
     return scrub_ipv4(ctx, eth, data + off, data_end, off, tagged, is_monitor);
 }
 
@@ -3908,9 +4082,11 @@ __attribute__((noinline)) int scrub_ipv6_entry(struct xdp_md *ctx, __u32 l3_off,
     if ((void *)(eth + 1) > data_end)
         return XDP_ABORTED;
     // Bound the offset in asm: clang drops a C-level mask or check it can
-    // prove redundant, leaving the verifier an unbounded packet offset.
+    // prove redundant, leaving the verifier an unbounded packet offset. Callers
+    // pass the offset parse_eth_vlan produced, at most eth + 2 parsed VLAN tags
+    // = 26 bytes, so masking to 6 bits keeps every legal value.
     __u64 off = l3_off;
-    asm volatile("%0 &= 0x1f" : "+r"(off));
+    asm volatile("%0 &= 0x3f" : "+r"(off));
     return scrub_ipv6(ctx, eth, data + off, data_end, off, tagged, is_monitor);
 }
 
@@ -3950,11 +4126,16 @@ int tc_ingress_syn_monitor(struct __sk_buff *skb) {
     void *data = (void *)(long)skb->data;
     void *data_end = (void *)(long)skb->data_end;
 
-    struct ethhdr *eth = data;
-    if ((void *)(eth + 1) > data_end) return TC_ACT_OK;
+    // Same shared VLAN cursor as XDP, so VLAN-tagged (802.1Q/802.1AD) IPv4
+    // and IPv6 TCP is visible to handshake/JA4T/JA4L monitoring. Frames
+    // stacked with more tags than parse_eth_vlan walks keep h_proto a VLAN
+    // ethertype and fall through to TC_ACT_OK uninspected.
+    __u16 h_proto = 0;
+    void *cursor = data;
+    if (parse_eth_vlan(data, data_end, &h_proto, &cursor) < 0) return TC_ACT_OK;
 
-    if (eth->h_proto == bpf_htons(ETH_P_IP)) {
-        struct iphdr *ip = (void *)(eth + 1);
+    if (h_proto == bpf_htons(ETH_P_IP)) {
+        struct iphdr *ip = cursor;
         if ((void *)(ip + 1) > data_end) return TC_ACT_OK;
 
         if (ip->protocol != IPPROTO_TCP) return TC_ACT_OK;
@@ -4061,13 +4242,33 @@ int tc_ingress_syn_monitor(struct __sk_buff *skb) {
                 bpf_map_delete_elem(&pending_handshakes, &key);
             }
         }
-    } else if (eth->h_proto == bpf_htons(ETH_P_IPV6)) {
-        struct ipv6hdr *ip6 = (void *)(eth + 1);
+    } else if (h_proto == bpf_htons(ETH_P_IPV6)) {
+        struct ipv6hdr *ip6 = cursor;
         if ((void *)(ip6 + 1) > data_end) return TC_ACT_OK;
-        // Skipping ext header check for brevity, similar to before
-        if (ip6->nexthdr != IPPROTO_TCP) return TC_ACT_OK; 
 
-        struct tcphdr *tcp = (void *)(ip6 + 1);
+        // Locate the TCP header behind any extension headers with the same
+        // walker XDP uses; dispatching on ip6->nexthdr alone lets one Hop-by-
+        // Hop/Routing/Destination-Options header hide the TCP segment from
+        // JA4T/JA4L and handshake tracking. The direct case keeps the fixed-
+        // offset TCP pointer so the option walk for the timestamp stays
+        // verifiable (a walker-produced variable-offset TCP pointer entering
+        // the per-byte option copy loop is rejected); the timestamp is parsed
+        // on both paths either way, so flags, window, seq, JA4T, JA4L and
+        // handshake tracking all work behind extension headers too.
+        struct tcphdr *tcp;
+        int tcp_fixed = ip6->nexthdr == IPPROTO_TCP;
+        __u8 n_ext = 0;
+        if (tcp_fixed) {
+            tcp = (void *)(ip6 + 1);
+        } else {
+            __u8 l4_proto = 0;
+            void *l4_hdr = (void *)(ip6 + 1);
+            __u8 is_frag = 0;
+            if (parse_ipv6_l4_skb(skb, ip6, cursor - data, &l4_proto, &l4_hdr, &is_frag, &n_ext) < 0)
+                return TC_ACT_OK;
+            if (l4_proto != IPPROTO_TCP) return TC_ACT_OK;
+            tcp = l4_hdr;
+        }
         if ((void *)(tcp + 1) > data_end) return TC_ACT_OK;
 
         if (tcp->syn && !tcp->ack) {
@@ -4121,8 +4322,8 @@ int tc_ingress_syn_monitor(struct __sk_buff *skb) {
                     meta.ts_ecr = 0;
                 }
 
-                // IPv6 extension header counting disabled (eBPF verifier complexity)
-                meta.ipv6_ext_headers = 0;
+                // Count of IPv6 extension headers the walker consumed
+                meta.ipv6_ext_headers = n_ext;
 
                 bpf_perf_event_output(skb, &events, flags, &meta, sizeof(meta));
             }
@@ -4176,16 +4377,18 @@ int tc_egress_synack_monitor(struct __sk_buff *skb) {
     void *data = (void *)(long)skb->data;
     void *data_end = (void *)(long)skb->data_end;
 
-    struct ethhdr *eth = data;
-    if ((void *)(eth + 1) > data_end) return TC_ACT_OK;
+    // Same shared VLAN cursor as TC ingress.
+    __u16 h_proto = 0;
+    void *cursor = data;
+    if (parse_eth_vlan(data, data_end, &h_proto, &cursor) < 0) return TC_ACT_OK;
 
     // Looked up once per packet rather than once per address family so the
     // config_map lookup is not duplicated on both branches.
     int account = egress_accounting_enabled();
     __u64 pkt_len = skb->len;
 
-    if (eth->h_proto == bpf_htons(ETH_P_IP)) {
-        struct iphdr *ip = (void *)(eth + 1);
+    if (h_proto == bpf_htons(ETH_P_IP)) {
+        struct iphdr *ip = cursor;
         if ((void *)(ip + 1) > data_end) return TC_ACT_OK;
 
         if (ip->protocol != IPPROTO_TCP) return TC_ACT_OK;
@@ -4212,14 +4415,24 @@ int tc_egress_synack_monitor(struct __sk_buff *skb) {
                 existing->synack_time = bpf_ktime_get_ns();
             }
         }
-    } else if (eth->h_proto == bpf_htons(ETH_P_IPV6)) {
-        struct ipv6hdr *ip6 = (void *)(eth + 1);
+    } else if (h_proto == bpf_htons(ETH_P_IPV6)) {
+        struct ipv6hdr *ip6 = cursor;
         if ((void *)(ip6 + 1) > data_end) return TC_ACT_OK;
-        if (ip6->nexthdr != IPPROTO_TCP) return TC_ACT_OK; 
+
+        // Locate the TCP header behind any extension headers with the same
+        // walker TC ingress uses, so SYN-ACK handshake completion of
+        // ext-header-wrapped connections is tracked.
+        __u8 l4_proto = 0;
+        void *l4_hdr = (void *)(ip6 + 1);
+        __u8 is_frag = 0;
+        __u8 n_ext = 0;
+        if (parse_ipv6_l4_skb(skb, ip6, cursor - data, &l4_proto, &l4_hdr, &is_frag, &n_ext) < 0)
+            return TC_ACT_OK;
+        if (l4_proto != IPPROTO_TCP) return TC_ACT_OK;
 
         if (account) account_egress_v6(&ip6->daddr, pkt_len);
 
-        struct tcphdr *tcp = (void *)(ip6 + 1);
+        struct tcphdr *tcp = l4_hdr;
         if ((void *)(tcp + 1) > data_end) return TC_ACT_OK;
 
         if (tcp->syn && tcp->ack) {

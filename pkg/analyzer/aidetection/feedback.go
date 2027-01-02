@@ -9,6 +9,8 @@ import (
 	"time"
 
 	"github.com/sirupsen/logrus"
+
+	"PacketYeeter/pkg/iputil"
 )
 
 // OutcomeType represents the outcome of a detection
@@ -223,6 +225,12 @@ func (f *FeedbackLoop) RecordOutcome(outcome DetectionOutcome) {
 		outcome.Timestamp = time.Now()
 	}
 
+	// Canonicalize the key so "2001:DB8::1" and "2001:db8::1" (and mapped
+	// ::ffff:x forms) land on the same allowlist/learning entries.
+	if canonical, ok := iputil.CanonicalIPString(outcome.IP); ok {
+		outcome.IP = canonical
+	}
+
 	// Add to outcomes history
 	f.outcomes = append(f.outcomes, outcome)
 	if len(f.outcomes) > f.maxOutcomes {
@@ -349,6 +357,9 @@ func (f *FeedbackLoop) RecordTruePositive(ip, asn string, confidence float64, ca
 
 // IsAllowlisted checks if an IP is temporarily allowlisted due to false positive
 func (f *FeedbackLoop) IsAllowlisted(ip string) bool {
+	if canonical, ok := iputil.CanonicalIPString(ip); ok {
+		ip = canonical
+	}
 	f.mu.RLock()
 	defer f.mu.RUnlock()
 
@@ -364,6 +375,9 @@ func (f *FeedbackLoop) IsAllowlisted(ip string) bool {
 // GetLearningLabel checks if an IP is in the learning window and returns its label
 // Returns (label, inWindow, trainCount) where label is "legitimate" or "malicious"
 func (f *FeedbackLoop) GetLearningLabel(ip string) (string, bool, int) {
+	if canonical, ok := iputil.CanonicalIPString(ip); ok {
+		ip = canonical
+	}
 	f.mu.RLock()
 	defer f.mu.RUnlock()
 
@@ -378,6 +392,9 @@ func (f *FeedbackLoop) GetLearningLabel(ip string) (string, bool, int) {
 
 // IncrementLearningTrainCount increments the training count for an IP in the learning window
 func (f *FeedbackLoop) IncrementLearningTrainCount(ip string) {
+	if canonical, ok := iputil.CanonicalIPString(ip); ok {
+		ip = canonical
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
@@ -395,6 +412,9 @@ func (f *FeedbackLoop) IncrementLearningTrainCount(ip string) {
 const maxLearningUniquePaths = 1000
 
 func (f *FeedbackLoop) AccumulateLearningData(ip string, data LearningData) {
+	if canonical, ok := iputil.CanonicalIPString(ip); ok {
+		ip = canonical
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
@@ -822,6 +842,9 @@ func (f *FeedbackLoop) GetAllowlist() []AllowlistEntry {
 
 // RemoveFromAllowlist removes an IP from the allowlist
 func (f *FeedbackLoop) RemoveFromAllowlist(ip string) {
+	if canonical, ok := iputil.CanonicalIPString(ip); ok {
+		ip = canonical
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
@@ -853,6 +876,11 @@ func (f *FeedbackLoop) loadAllowlist() {
 	now := time.Now()
 	loaded := 0
 	for _, entry := range entries {
+		// Canonicalize legacy entries so lookups converge regardless of how
+		// the address was spelled when it was added.
+		if canonical, ok := iputil.CanonicalIPString(entry.IP); ok {
+			entry.IP = canonical
+		}
 		// Only load entries that haven't expired
 		if entry.ExpiresAt.After(now) {
 			f.allowlist[entry.IP] = entry.ExpiresAt
@@ -1301,6 +1329,16 @@ func (f *FeedbackLoop) BulkRemoveFromLearningWindow(ips []string) int {
 		return 0
 	}
 
+	// Canonicalize up front so lookups converge regardless of input spelling.
+	canonical := make([]string, 0, len(ips))
+	for _, ip := range ips {
+		if c, ok := iputil.CanonicalIPString(ip); ok {
+			ip = c
+		}
+		canonical = append(canonical, ip)
+	}
+	ips = canonical
+
 	// Fast lock-minimizing approach
 	f.mu.Lock()
 	count := 0
@@ -1337,6 +1375,9 @@ func (f *FeedbackLoop) GetLearningWindowIPs() []string {
 
 // IsInLearningWindow checks if an IP is in the learning window (lock-free check for hot path)
 func (f *FeedbackLoop) IsInLearningWindow(ip string) bool {
+	if canonical, ok := iputil.CanonicalIPString(ip); ok {
+		ip = canonical
+	}
 	f.mu.RLock()
 	_, exists := f.learningIPs[ip]
 	f.mu.RUnlock()

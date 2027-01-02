@@ -20,6 +20,7 @@ import (
 	"PacketYeeter/pkg/analyzer/reputation"
 	"PacketYeeter/pkg/analyzer/threatintel"
 	"PacketYeeter/pkg/geoip"
+	"PacketYeeter/pkg/iputil"
 	"PacketYeeter/pkg/metrics"
 	"PacketYeeter/pkg/utils/ewma"
 )
@@ -436,7 +437,7 @@ func (e *Engine) RecordFalsePositive(ip net.IP, asn string, confidence float64, 
 	// Retrain ML model with this false positive (it's actually human traffic)
 	if e.mlModel != nil {
 		// Get the detection to extract its features
-		det := e.GetLatestDetection("ip:" + ip.String())
+		det := e.GetLatestDetection("ip:" + iputil.CanonicalIP(ip).String())
 		if det != nil {
 			mlFeatures := e.feedbackFeatures(det)
 			// Train model: this pattern is NOT a bot (label = false)
@@ -461,7 +462,7 @@ func (e *Engine) RecordTruePositive(ip net.IP, asn string, confidence float64, c
 	// Retrain ML model with this true positive (confirmed bot)
 	if e.mlModel != nil {
 		// Get the detection to extract its features
-		det := e.GetLatestDetection("ip:" + ip.String())
+		det := e.GetLatestDetection("ip:" + iputil.CanonicalIP(ip).String())
 		if det != nil {
 			mlFeatures := e.feedbackFeatures(det)
 			// Train model: this pattern IS a bot (label = true)
@@ -728,7 +729,9 @@ func signalRouteKey(signal Signal) string {
 		return "ja4h:" + signal.JA4H
 	}
 	if signal.IP != nil {
-		return "ip:" + signal.IP.String()
+		// Canonical form so mapped (::ffff:x) and plain representations of the
+		// same address share one route key and window state.
+		return "ip:" + iputil.CanonicalIP(signal.IP).String()
 	}
 	return ""
 }
@@ -3386,6 +3389,10 @@ func (e *Engine) startSessionRecording(ip string, detection *DetectionEvent) {
 
 // StartRecordingForIP starts recording immediately for a labeled IP (called from feedback)
 func (e *Engine) StartRecordingForIP(ip string, label string) {
+	// Canonicalize so "2001:DB8::1" and "2001:db8::1" resolve to the same key.
+	if canonical, ok := iputil.CanonicalIPString(ip); ok {
+		ip = canonical
+	}
 	// Get the latest detection for this IP to use as context
 	detection := e.GetLatestDetection("ip:" + ip)
 	if detection == nil {

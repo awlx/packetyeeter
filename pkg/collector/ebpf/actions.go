@@ -11,9 +11,16 @@ import (
 	"github.com/cilium/ebpf"
 	"github.com/sirupsen/logrus"
 	"golang.org/x/sys/unix"
+
+	"PacketYeeter/pkg/iputil"
 )
 
 func (m *Maps) BlockIP(ip net.IP, reason string, meta logrus.Fields) error {
+	// Canonicalize first: IPv4-mapped IPv6 input (::ffff:a.b.c.d) must land on
+	// the same key as its plain IPv4 form, and the loopback/private/link-local
+	// guards must see one representation.
+	ip = iputil.CanonicalIP(ip)
+
 	// AllowList: Never block loopback, private networks (RFC1918), or link-local
 	if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() {
 		return nil
@@ -60,15 +67,12 @@ func (m *Maps) BlockIP(ip net.IP, reason string, meta logrus.Fields) error {
 		return fmt.Errorf("block %s: %w", ip, err)
 	}
 
-	if ip4 := ip.To4(); ip4 != nil {
-		key := binary.LittleEndian.Uint32(ip4)
+	if key, v6Key := blockedKeyForIP(ip); v6Key == nil {
 		if err := m.insertInto(emptyBlockedV4, func() error { return m.BlockedIPs.Put(key, now) }); err != nil {
 			return fmt.Errorf("failed to block IPv4: %w", err)
 		}
 	} else {
-		var key [16]byte
-		copy(key[:], ip.To16())
-		if err := m.insertInto(emptyBlockedV6, func() error { return m.BlockedIPsV6.Put(key, now) }); err != nil {
+		if err := m.insertInto(emptyBlockedV6, func() error { return m.BlockedIPsV6.Put(*v6Key, now) }); err != nil {
 			return fmt.Errorf("failed to block IPv6: %w", err)
 		}
 	}
@@ -79,18 +83,33 @@ func (m *Maps) BlockIP(ip net.IP, reason string, meta logrus.Fields) error {
 }
 
 func (m *Maps) UnblockIP(ip net.IP) error {
+	key, v6Key := blockedKeyForIP(ip)
 	var err error
-	if ip4 := ip.To4(); ip4 != nil {
-		err = m.BlockedIPs.Delete(binary.LittleEndian.Uint32(ip4))
+	if v6Key == nil {
+		err = m.BlockedIPs.Delete(key)
 	} else {
-		var key [16]byte
-		copy(key[:], ip.To16())
-		err = m.BlockedIPsV6.Delete(key)
+		err = m.BlockedIPsV6.Delete(*v6Key)
 	}
 	if errors.Is(err, ebpf.ErrKeyNotExist) {
 		return nil
 	}
 	return err
+}
+
+// blockedKeyForIP derives the block-map key for ip. Canonicalization (see
+// CanonicalIP) makes IPv4-mapped IPv6 input (::ffff:a.b.c.d) produce the same
+// key as its plain IPv4 form. For IPv4 the key is the network-order address
+// bytes encoded little-endian, matching how the kernel compares raw saddr;
+// for IPv6 it is the 16 network-order bytes. Returns (v4Key, nil) or
+// (0, &v6Key).
+func blockedKeyForIP(ip net.IP) (uint32, *[16]byte) {
+	ip = iputil.CanonicalIP(ip)
+	if ip4 := ip.To4(); ip4 != nil {
+		return binary.LittleEndian.Uint32(ip4), nil
+	}
+	var key [16]byte
+	copy(key[:], ip.To16())
+	return 0, &key
 }
 
 type MonotonicClock func() (uint64, error)

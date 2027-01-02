@@ -59,7 +59,7 @@ func (s *stubAnalyzer) StreamSignals(stream apiv1.AnalyzerService_StreamSignalsS
 	if err := stream.Send(&apiv1.Command{
 		Id:     "e2e-ebpf-block",
 		Type:   apiv1.CommandType_COMMAND_BLOCK_IP,
-		Ip:     s.blockIP.To4(),
+		Ip:     s.blockIP, // proto bytes: 4 bytes for v4, 16 for v6; To4() would return nil for a native v6 IP.
 		Reason: "e2e_ebpf test",
 		Source: "e2e_ebpf_test",
 	}); err != nil {
@@ -163,4 +163,84 @@ func TestKernelBlockEnforcement(t *testing.T) {
 	}
 
 	t.Fatalf("timed out waiting for analyzer BLOCK command to be reflected in the kernel BlockedIPs map for %s", blockIP)
+}
+
+// IPv6 counterpart of TestKernelBlockEnforcement: a BLOCK command for a
+// native IPv6 address must land in the kernel BlockedIPsV6 map, and a mapped
+// ::ffff:a.b.c.d command must converge on the plain IPv4 key.
+func TestKernelBlockEnforcementIPv6(t *testing.T) {
+	requireRoot(t)
+	requireIPCommand(t)
+	setupDummyInterface(t)
+
+	blockIP := net.ParseIP("2001:db8::42")
+	mappedIP := net.ParseIP("::ffff:203.0.113.42")
+	plainIP := net.ParseIP("203.0.113.42")
+	analyzerAddr := startStubAnalyzer(t, blockIP)
+
+	logger := logrus.New()
+	logger.SetLevel(logrus.DebugLevel)
+
+	cfg := Config{
+		Interface:       testDummyIface,
+		AnalyzerAddr:    analyzerAddr,
+		MetricsAddr:     "127.0.0.1:0",
+		SPOEAddr:        "127.0.0.1:0",
+		SocketPath:      t.TempDir() + "/collector.sock",
+		BlockDuration:   5 * time.Minute,
+		PollInterval:    200 * time.Millisecond,
+		SignalQueueSize: 100,
+	}
+
+	coll, err := New(cfg, logger)
+	if err != nil {
+		t.Fatalf("collector.New: %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	if err := coll.Start(ctx); err != nil {
+		t.Fatalf("collector.Start (requires a loaded eBPF program on a Linux kernel): %v", err)
+	}
+	defer coll.Stop()
+
+	deadline := time.Now().Add(10 * time.Second)
+	found6 := false
+	for time.Now().Before(deadline) {
+		_, v6, err := coll.Maps.ListBlockedIPs(ebpf.MonotonicNowNs, cfg.BlockDuration)
+		if err != nil {
+			t.Fatalf("ListBlockedIPs: %v", err)
+		}
+		for _, entry := range v6 {
+			if entry.IP == blockIP.String() {
+				found6 = true
+			}
+		}
+		if found6 {
+			break
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	if !found6 {
+		t.Fatalf("timed out waiting for the IPv6 block of %s in the kernel BlockedIPsV6 map", blockIP)
+	}
+
+	// A mapped block command must converge on the plain IPv4 key.
+	if err := coll.Maps.BlockIP(mappedIP, "e2e test", nil); err != nil {
+		t.Fatalf("BlockIP(mapped): %v", err)
+	}
+	v4, _, err := coll.Maps.ListBlockedIPs(ebpf.MonotonicNowNs, cfg.BlockDuration)
+	if err != nil {
+		t.Fatalf("ListBlockedIPs: %v", err)
+	}
+	found4 := false
+	for _, entry := range v4 {
+		if entry.IP == plainIP.String() {
+			found4 = true
+		}
+	}
+	if !found4 {
+		t.Fatalf("mapped block did not land on the plain IPv4 key %s in BlockedIPs", plainIP)
+	}
 }
