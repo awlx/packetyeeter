@@ -263,10 +263,80 @@ func TestStuckFilters(t *testing.T) {
 		t.Error("Close hides that a filter is left")
 	}
 	b.card.failRemove, b.card.failRead, b.rules = nil, nil, nil
+	b.advance(retryAfter)
 	b.tick()
 	b.want(t, 0, "removed at the next try")
 	if s := b.Status(); !s.Up || s.Stuck != 0 {
 		t.Fatalf("back: %+v", s)
+	}
+}
+
+func TestLeftoversAreRetriedEverMoreRarely(t *testing.T) {
+	b := newBench(t, 0, drop("a", "192.0.2.1/32"))
+	b.card.failRemove, b.card.failRead = errors.New("busy"), errors.New("no")
+	for range maxBadReads {
+		b.tick()
+	}
+	b.card.opened = 0
+	for range 10 {
+		b.tick()
+	}
+	if b.card.opened != 4 { // after 1, 2, 4 and 8 s
+		t.Errorf("opened %d times in 10 s", b.card.opened)
+	}
+	for range 300 {
+		b.tick()
+	}
+	if b.card.opened < 12 || b.card.opened > 16 {
+		t.Errorf("opened %d times in 310 s", b.card.opened)
+	}
+}
+
+func TestSlowCardIsNotOpenedAtOnceAgain(t *testing.T) {
+	b := newBench(t, 0, drop("a", "192.0.2.1/32"))
+	b.card.failRemove, b.card.failRead = errors.New("busy"), errors.New("no")
+	open := b.cfg.Open
+	b.cfg.Open = func() (Card, error) {
+		b.advance(time.Minute)
+		return open()
+	}
+	for range maxBadReads + 5 { // one of these opens it, a later one again
+		b.tick()
+	}
+	b.card.opened = 0
+	for range 8 {
+		b.tick()
+	}
+	if b.card.opened > 2 {
+		t.Errorf("opened %d times in 8 ticks", b.card.opened)
+	}
+}
+
+func TestCloseTriesLeftoversOnceMore(t *testing.T) {
+	b := newBench(t, 0, drop("a", "192.0.2.1/32"))
+	b.card.failRemove, b.card.failRead = errors.New("busy"), errors.New("no")
+	for range 40 {
+		b.tick()
+	}
+	b.card.failRemove, b.card.failRead = nil, nil
+	if err := b.Close(); err != nil || len(b.card.filters) != 0 {
+		t.Errorf("error %v, filters %v", err, b.card.filters)
+	}
+}
+
+func TestCheckLeavesAFilter(t *testing.T) {
+	b := newBench(t, 0)
+	b.card.failCheck = &LeftoverError{Filters: 1, Err: errors.New("busy")}
+	b.advance(retryAfter)
+	b.tick()
+	b.tick()
+	if s := b.Status(); s.Up || s.Stuck != 1 {
+		t.Errorf("status %+v", s)
+	}
+	b.card.failCheck = nil
+	b.tick()
+	if s := b.Status(); !s.Up || s.Stuck != 0 {
+		t.Errorf("not tried again at once: %+v", s)
 	}
 }
 

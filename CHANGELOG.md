@@ -32,6 +32,8 @@
   packets.
 - If the collector is killed, the filters stay in the card and go on dropping until
   the next start, or until they are removed by hand.
+- If the card does not let go of a filter that would overrule the new rules, the
+  rule change is refused for up to 30 seconds.
 - See [docs/operations.md](docs/operations.md#drops-in-the-network-card).
 
 ## 2026-12-31 - Exact scrub totals in floods from random sources

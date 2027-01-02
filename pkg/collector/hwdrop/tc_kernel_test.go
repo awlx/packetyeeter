@@ -95,7 +95,9 @@ func frame(p packet, dst net.HardwareAddr) []byte {
 type wire struct {
 	card *tcCard
 	send func(t *testing.T, p packet)
-	hw   bool
+	// sendTagged puts VLAN 5 in front, with this EtherType.
+	sendTagged func(t *testing.T, p packet, tpid uint16)
+	hw         bool
 }
 
 func newWire(t *testing.T) *wire {
@@ -150,10 +152,17 @@ func newWire(t *testing.T) *wire {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { unix.Close(fd) })
-	return &wire{card: card, hw: hw, send: func(t *testing.T, p packet) {
-		if err := unix.Sendto(fd, frame(p, out.HardwareAddr), 0, &unix.SockaddrLinklayer{Ifindex: in.Index}); err != nil {
+	send := func(t *testing.T, b []byte) {
+		if err := unix.Sendto(fd, b, 0, &unix.SockaddrLinklayer{Ifindex: in.Index}); err != nil {
 			t.Fatal(err)
 		}
+	}
+	return &wire{card: card, hw: hw, send: func(t *testing.T, p packet) {
+		send(t, frame(p, out.HardwareAddr))
+	}, sendTagged: func(t *testing.T, p packet, tpid uint16) {
+		b := frame(p, out.HardwareAddr)
+		tag := binary.BigEndian.AppendUint16(nil, tpid)
+		send(t, append(append(append([]byte{}, b[:12]...), append(tag, 0, 5)...), b[12:]...))
 	}}
 }
 
@@ -237,6 +246,53 @@ func TestKernelFiltersMatchExactly(t *testing.T) {
 	}
 	if taken < 100 {
 		t.Fatalf("only %d packets hit a filter", taken)
+	}
+}
+
+// The card leaves frames with a VLAN tag to XDP. tc in software looks behind the
+// tag, so this says nothing there.
+func TestKernelVLAN(t *testing.T) {
+	w := newWire(t)
+	if !w.hw {
+		t.Skip("needs HWDROP_TX and HWDROP_RX")
+	}
+	p := packet{src: netip.MustParseAddr("198.51.100.1"), dst: netip.MustParseAddr("192.0.2.1"), proto: protoUDP, sport: 1, dport: 2}
+	for i, m := range []Match{
+		{Dst: netip.MustParsePrefix("192.0.2.1/32"), AnyProto: true},
+		{Dst: netip.MustParsePrefix("192.0.2.1/32"), Proto: protoUDP, DstPort: Masked{Value: 2, Mask: 0xffff}, Frag: FragNone},
+	} {
+		handle := uint32(i + 1)
+		if err := w.card.Install(handle, m); err != nil {
+			t.Fatal(err)
+		}
+		count := func(what string, send func()) uint64 {
+			before, err := w.card.Read()
+			if err != nil {
+				t.Fatal(err)
+			}
+			for range 20 {
+				send()
+			}
+			w.settle()
+			after, err := w.card.Read()
+			if err != nil {
+				t.Fatal(err)
+			}
+			n := after[handle].Packets - before[handle].Packets
+			t.Logf("%+v: %d of 20 dropped, %s", m, n, what)
+			return n
+		}
+		if n := count("untagged", func() { w.send(t, p) }); n != 20 {
+			t.Errorf("dropped %d of 20 without a tag", n)
+		}
+		if n := count("802.1Q", func() { w.sendTagged(t, p, unix.ETH_P_8021Q) }); n != 0 {
+			t.Errorf("dropped %d with a tag", n)
+		}
+		// Only for the log: XDP has the same rules behind a tag, so either is right.
+		count("802.1ad", func() { w.sendTagged(t, p, unix.ETH_P_8021AD) })
+		if err := w.card.Remove(handle); err != nil {
+			t.Fatal(err)
+		}
 	}
 }
 

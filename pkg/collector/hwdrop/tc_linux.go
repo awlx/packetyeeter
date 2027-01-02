@@ -50,7 +50,11 @@ type tcCard struct {
 func OpenTC(iface string) (Card, error) {
 	driver, err := os.Readlink(filepath.Join("/sys/class/net", iface, "device/driver"))
 	if err != nil {
-		return nil, fmt.Errorf("%s has no hardware driver: %w", iface, err)
+		err = fmt.Errorf("%s has no hardware driver: %w", iface, err)
+		if _, ierr := os.Lstat(filepath.Join("/sys/class/net", iface)); errors.Is(ierr, os.ErrNotExist) {
+			return nil, &CleanError{err} // its filters went with it
+		}
+		return nil, err
 	}
 	if name := filepath.Base(driver); !drivers[name] {
 		return nil, fmt.Errorf("driver %s of %s is not supported (needs mlx5_core)", name, iface)
@@ -95,6 +99,10 @@ func (c *tcCard) prepare() error {
 		return &CleanError{ErrForeignFilter}
 	}
 	if err := c.Check(); err != nil {
+		var left *LeftoverError
+		if errors.As(err, &left) {
+			return err
+		}
 		return &CleanError{err}
 	}
 	return nil
@@ -124,11 +132,15 @@ func (c *tcCard) Check() error {
 	defer c.mu.Unlock()
 	m := Match{Dst: netip.MustParsePrefix("100::/128"), Proto: 253}
 	if err := c.install(checkHandle, m); err != nil {
+		// The kernel may have it, and only the answer got lost.
+		if rerr := c.remove(checkHandle); rerr != nil {
+			return &LeftoverError{Filters: 1, Err: errors.Join(err, rerr)}
+		}
 		return fmt.Errorf("the card takes no filters (needs ethtool -K <interface> hw-tc-offload on, and a kernel with CONFIG_MLX5_CLS_ACT): %w", err)
 	}
 	counted, err := c.read()
-	if err := c.remove(checkHandle); err != nil {
-		return fmt.Errorf("remove a filter: %w", err)
+	if rerr := c.remove(checkHandle); rerr != nil {
+		return &LeftoverError{Filters: 1, Err: errors.Join(err, rerr)}
 	}
 	if err != nil {
 		return fmt.Errorf("list tc filters: %w", err)

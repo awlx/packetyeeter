@@ -4,6 +4,7 @@ package hwdrop
 
 import (
 	"encoding/binary"
+	"errors"
 	"testing"
 
 	"github.com/vishvananda/netlink/nl"
@@ -25,6 +26,14 @@ func filterMessage(cookie []byte, flags uint32, used []byte, stats func(*nl.RtAt
 	}
 	stats(act.AddRtAttr(nl.TCA_ACT_STATS, nil))
 	return append(b, o.Serialize()...)
+}
+
+func TestOpenWithoutTheInterface(t *testing.T) {
+	_, err := OpenTC("no-such-port")
+	var clean *CleanError
+	if !errors.As(err, &clean) {
+		t.Errorf("filters of an interface that is gone may still be there: %v", err)
+	}
 }
 
 func TestParseFilter(t *testing.T) {

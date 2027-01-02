@@ -1623,8 +1623,8 @@ half of that. Set it too if your rules need more than 1024 filters, so that the 
 ones get the room.
 
 Not every rule fits: `pkt_len`, an earlier rule that can match the same packets, or a
-destination that contains the node's own addresses keep it in XDP. The card never
-drops frames with a VLAN tag, so the flag is of no use on a tagged port. See
+destination that contains the node's own addresses keep it in XDP. The card
+leaves frames with a VLAN tag to XDP, so the flag is of no use for tagged traffic. See
 [the design](scrub-hardware.md#which-rules) for the full list.
 
 What changes for a rule in the card:
@@ -1657,6 +1657,13 @@ because the second command also removes filters of others with priority 1:
 tc filter show dev <outside> ingress
 tc filter del dev <outside> ingress pref 1
 ```
+
+If the card does not let go of a filter, `packetyeeter_scrub_hw_stuck_filters` is above 0
+and a rule change that the filter would overrule is refused with "does not let go of",
+with everything else in that change. 30 seconds after the first refusal, changes go
+through again (an analyzer sends its rules every minute), but **the filter goes on dropping, also what a new rule lets pass**. If
+it stays like this, restart the collector without the flag, which tries again to remove
+all filters, and look whether any is left: `tc filter show dev <outside> ingress`.
 
 To turn the feature off, restart the collector without the flag before
 `ethtool -K <outside> hw-tc-offload off`, which is refused while filters are installed.

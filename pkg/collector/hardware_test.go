@@ -25,6 +25,27 @@ type fakeCard struct {
 	stats   map[uint32]hwdrop.Counts
 	log     *[]string
 	closed  bool
+	// fail is asked before filters are removed or read.
+	fail func(op string) error
+	// overrules has the filters with which the manager let a change through.
+	overrules map[uint32]bool
+}
+
+func (c *fakeCard) failed(op string) error {
+	if c.fail == nil {
+		return nil
+	}
+	return c.fail(op)
+}
+
+// open removes what is left, as OpenTC does.
+func (c *fakeCard) open() (hwdrop.Card, error) {
+	for h := range c.filters {
+		if err := c.Remove(h); err != nil {
+			return nil, &hwdrop.LeftoverError{Filters: len(c.filters), Err: err}
+		}
+	}
+	return c, nil
 }
 
 func (c *fakeCard) Install(h uint32, m hwdrop.Match) error {
@@ -34,12 +55,18 @@ func (c *fakeCard) Install(h uint32, m hwdrop.Match) error {
 }
 
 func (c *fakeCard) Remove(h uint32) error {
+	if err := c.failed("remove"); err != nil {
+		return err
+	}
 	*c.log = append(*c.log, "remove "+c.filters[h].Dst.String())
 	delete(c.filters, h)
 	return nil
 }
 
 func (c *fakeCard) Read() (map[uint32]hwdrop.Sample, error) {
+	if err := c.failed("read"); err != nil {
+		return nil, err
+	}
 	out := map[uint32]hwdrop.Sample{}
 	for h := range c.filters {
 		out[h] = hwdrop.Sample{Counts: c.stats[h]}
@@ -50,6 +77,18 @@ func (c *fakeCard) Read() (map[uint32]hwdrop.Sample, error) {
 func (c *fakeCard) Check() error { return nil }
 
 func (c *fakeCard) Close() error { c.closed = true; return nil }
+
+// Levels and Fire make it a hook for what the manager logs.
+func (c *fakeCard) Levels() []logrus.Level { return []logrus.Level{logrus.WarnLevel} }
+
+func (c *fakeCard) Fire(e *logrus.Entry) error {
+	if strings.Contains(e.Message, "overrules the new rules") {
+		for h := range c.filters {
+			c.overrules[h] = true
+		}
+	}
+	return nil
+}
 
 type hwBench struct {
 	*Collector
@@ -71,7 +110,9 @@ func newHWBench(t *testing.T) *hwBench {
 	logger := logrus.New()
 	logger.SetOutput(io.Discard)
 	b := &hwBench{xdp: newFakeRuleMaps(), now: ruleT0}
-	b.card = &fakeCard{filters: map[uint32]hwdrop.Match{}, stats: map[uint32]hwdrop.Counts{}, log: &b.log}
+	now := func() time.Time { return b.now }
+	b.card = &fakeCard{overrules: map[uint32]bool{}, filters: map[uint32]hwdrop.Match{}, stats: map[uint32]hwdrop.Counts{}, log: &b.log}
+	logger.AddHook(b.card)
 	b.xdp.swapFail = func(fam, _ int) error {
 		if fam == 0 {
 			b.log = append(b.log, "swap")
@@ -79,13 +120,13 @@ func newHWBench(t *testing.T) *hwBench {
 		return nil
 	}
 	m := hwdrop.NewManager(hwdrop.Config{
-		Destinations: true, Logger: logger, Open: func() (hwdrop.Card, error) { return b.card, nil },
+		Destinations: true, Logger: logger, Open: b.card.open, Now: now,
 	}, ruleT0)
 	e := newRuleEngine(b.xdp)
 	e.hw = &hardwareDrops{
 		manager: m, logger: logger,
 		dropped:    func() (uint64, error) { return b.total, nil },
-		now:        func() time.Time { return b.now },
+		now:        now,
 		localAddrs: func() ([]netip.Addr, error) { return nil, nil },
 	}
 	b.Collector = &Collector{Logger: logger, rules: e, hw: m}
@@ -376,10 +417,14 @@ func (b *hwBench) liveDrops(t *testing.T, dst netip.Addr, proto uint8) bool {
 	return false
 }
 
-// checkCard fails if the card drops anything that XDP would let through.
+// checkCard fails if the card drops anything that XDP would let through, except
+// where the manager has given up waiting.
 func (b *hwBench) checkCard(t *testing.T, when string) {
 	t.Helper()
-	for _, m := range b.card.filters {
+	for h, m := range b.card.filters {
+		if b.card.overrules[h] {
+			continue
+		}
 		for _, dst := range []string{"192.0.2.1", "192.0.2.2", "192.0.2.200", "2001:db8::1", "2001:db8::2", "2001:db8::f00"} {
 			for _, proto := range []uint8{6, 17} {
 				a := netip.MustParseAddr(dst)
@@ -437,6 +482,114 @@ func TestHardwareAfterAFailedRemovalOfAPassRule(t *testing.T) {
 					t.Error("the rule does not move in after the removal")
 				}
 			})
+		}
+	}
+}
+
+// XDP must not get a PASS rule while the card still drops what it lets through.
+func TestHardwareThatKeepsAFilter(t *testing.T) {
+	for _, givenUp := range []bool{false, true} {
+		t.Run(fmt.Sprint("given up ", givenUp), func(t *testing.T) {
+			b := newHWBench(t)
+			mustApply(t, b.rules, upsert(testRule("a", "192.0.2.1/32", 5)), b.now)
+			b.tick()
+			busy := errors.New("busy")
+			b.card.fail = func(op string) error {
+				if op == "remove" || givenUp {
+					return busy
+				}
+				return nil
+			}
+			if givenUp {
+				for range 3 {
+					b.tick()
+				}
+			}
+			pass := func(r *apiv1.Rule) { r.Action = apiv1.RuleAction_RULE_ACTION_PASS }
+			p := upsert(testRule("p", "192.0.2.0/24", 1, pass))
+			b.log = nil
+			free := len(b.rules.free)
+			for range 3 {
+				if _, err := b.rules.Apply(p, b.now); err == nil || !strings.Contains(err.Error(), "does not let go of 1 filters") {
+					t.Fatalf("error %v", err)
+				}
+				if _, err := b.rules.Apply(&apiv1.RuleSetDelta{Remove: []string{"a"}}, b.now); err == nil {
+					t.Fatal("a removed rule goes on in the card, and nobody is told")
+				}
+				b.tick()
+				b.checkCard(t, "while the card keeps the filter")
+			}
+			if b.took(t); len(b.rules.free) != free {
+				t.Errorf("%d free slots, had %d", len(b.rules.free), free)
+			}
+			// Nothing more goes into such a card, but XDP takes other rules.
+			mustApply(t, b.rules, upsert(testRule("b", "192.0.2.2/32", 5)), b.now)
+			b.tick()
+			b.took(t, "swap")
+
+			// A card that stays like this does not keep new rules out for good.
+			for range 30 {
+				b.tick()
+			}
+			mustApply(t, b.rules, p, b.now)
+			b.took(t, "swap")
+
+			b.card.fail = nil
+			for range 40 {
+				b.tick()
+			}
+			b.checkCard(t, "with the card back")
+			if len(b.card.filters) != 0 {
+				t.Errorf("filters %v", b.card.filters)
+			}
+		})
+	}
+
+	// Rules expire all the same.
+	b := newHWBench(t)
+	mustApply(t, b.rules, upsert(testRule("a", "192.0.2.1/32", 5)), b.now)
+	b.tick()
+	b.card.fail = func(string) error { return errors.New("busy") }
+	if ids, err := b.rules.Expire(ruleT0.Add(100 * time.Hour)); err != nil || len(ids) != 1 {
+		t.Fatal(ids, err)
+	}
+	mustApply(t, b.rules, upsert(testRule("b", "192.0.2.2/32", 5)), b.now)
+}
+
+// A controller sends all its rules every minute, and each time the card refuses to
+// let go of another filter. Renewals and new rules must get through.
+func TestFaultyCardDoesNotKeepRulesOut(t *testing.T) {
+	for _, tries := range []int{1, 1000} { // how often each removal fails
+		b := newHWBench(t)
+		set := func(from int) *apiv1.RuleSetDelta {
+			d := &apiv1.RuleSetDelta{Replace: true}
+			for i := from; i < from+10; i++ {
+				d.Upsert = append(d.Upsert, testRule(fmt.Sprint("r", i), fmt.Sprintf("192.0.2.%d/32", i), 5))
+			}
+			return d
+		}
+		mustApply(t, b.rules, set(0), b.now)
+		b.tick()
+		failed, refused := 0, 0
+		b.card.fail = func(op string) error {
+			if op == "remove" {
+				if failed++; failed <= tries {
+					return errors.New("busy")
+				}
+			}
+			return nil
+		}
+		for minute := 1; minute <= 20; minute++ {
+			failed = 0
+			if _, err := b.rules.Apply(set(minute), b.now); err != nil {
+				refused++
+			}
+			for range 60 {
+				b.tick()
+			}
+		}
+		if refused != 1 {
+			t.Errorf("each removal fails %d times: %d of 20 changes refused", tries, refused)
 		}
 	}
 }
@@ -531,6 +684,14 @@ func TestHardwareNeverDropsMoreThanXDP(t *testing.T) {
 				return errors.New("no memory")
 			}
 			return nil
+		}
+		if seed%2 == 1 {
+			b.card.fail = func(op string) error {
+				if r.Intn(3) == 0 {
+					return errors.New("busy")
+				}
+				return nil
+			}
 		}
 		dsts := []string{"192.0.2.0/24", "192.0.2.1/32", "192.0.2.2/32", "2001:db8::/32", "2001:db8::1/128", "2001:db8::2/128"}
 		for step := range 60 {

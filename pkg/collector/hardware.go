@@ -49,11 +49,18 @@ func (h *hardwareDrops) report(err error, msg string) {
 	h.lastError = text
 }
 
-func (h *hardwareDrops) retain(next map[string]*scrubrules.Rule) {
+// retain takes out what does not fit next. Unless rules just expire, it returns an
+// error if the card still drops packets that next lets through and old does not.
+func (h *hardwareDrops) retain(old, next map[string]*scrubrules.Rule, expiry bool) error {
 	if local, err := h.localAddrs(); err == nil {
 		h.local = local
 	}
-	h.manager.Retain(slices.Collect(maps.Values(next)), h.local)
+	active := slices.Collect(maps.Values(next))
+	h.manager.Retain(active, h.local)
+	if expiry {
+		return nil
+	}
+	return h.manager.Overruled(slices.Collect(maps.Values(old)), active)
 }
 
 func (h *hardwareDrops) counts() map[string]hwdrop.Counts {

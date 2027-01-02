@@ -32,6 +32,10 @@ const (
 	// retryAfter spaces attempts after the card or a rule was refused, checks of
 	// an idle card, and log lines about the same kind of failure.
 	retryAfter = 30 * time.Second
+	// MaxHold is how long filters that cannot be removed hold up rule changes. A
+	// controller sends all its rules at once, so a faulty card must not keep them
+	// out for good: others would expire, and no new ones come in.
+	MaxHold = 30 * time.Second
 	// maxBadReads is how often in a row the counters may be unreadable.
 	maxBadReads = 3
 	// ethHeader is what a card counts per packet on top of the IP length.
@@ -81,15 +85,15 @@ type Card interface {
 	Close() error
 }
 
-// LeftoverError is returned by Config.Open if filters of an earlier run could
-// not be removed. They still drop.
+// LeftoverError is returned by Config.Open and Card.Check if filters of an
+// earlier run, or the one of Check, could not be removed. They still drop.
 type LeftoverError struct {
 	Filters int
 	Err     error
 }
 
 func (e *LeftoverError) Error() string {
-	return fmt.Sprintf("%d filters of an earlier run still drop in the network card: %v", e.Filters, e.Err)
+	return fmt.Sprintf("%d filters that no rule needs are still in the network card: %v", e.Filters, e.Err)
 }
 
 func (e *LeftoverError) Unwrap() error { return e.Err }
@@ -140,11 +144,14 @@ type Manager struct {
 	card     Card // nil while it cannot be used
 	now      time.Time
 	nextOpen time.Time
+	refused  time.Time     // since when Overruled refuses changes; zero: it does not
+	openWait time.Duration // before the next try while there are leftovers
 	checked  time.Time
 	entries  map[string]*entry
 	matches  map[Match]bool     // in the card, stuck ones included
 	stuck    map[uint32]*filter // could not be removed yet and still drop
 	leftover int                // the same, while the card cannot be used
+	left     []Match            // of leftover, those that this run put in
 	handle   uint32             // the last one used
 	changes  uint64             // of filters and counts; outdates a Reading
 	badReads int                // in a row
@@ -226,38 +233,51 @@ func NewManager(cfg Config, now time.Time) *Manager {
 }
 
 func (m *Manager) open() {
-	// Leftovers drop for rules that may have ended, so they do not wait.
-	if m.card != nil || m.leftover == 0 && m.now.Before(m.nextOpen) {
+	if m.card != nil || m.now.Before(m.nextOpen) {
 		return
 	}
-	m.nextOpen = m.now.Add(retryAfter)
 	card, err := m.cfg.Open()
 	if err != nil {
+		now := m.cfg.Now() // it may have taken long
 		var left *LeftoverError
 		var clean *CleanError
 		if errors.As(err, &left) {
 			m.leftover = left.Filters
 		} else if errors.As(err, &clean) {
-			m.leftover = 0
+			m.leftover, m.left = 0, nil
+		}
+		m.nextOpen = now.Add(retryAfter)
+		if m.leftover > 0 {
+			// They drop for rules that may have ended, so the first tries come soon.
+			m.openWait = min(max(2*m.openWait, time.Second), retryAfter)
+			m.nextOpen = now.Add(m.openWait)
 		}
 		m.fail("open", err, "Cannot drop in the network card; XDP drops for all rules")
 		return
 	}
-	m.card, m.leftover, m.badReads, m.checked = card, 0, 0, m.now
+	m.card, m.leftover, m.left, m.badReads, m.checked = card, 0, nil, 0, m.now
 	m.cfg.Logger.WithField("min_pps", m.cfg.MinPPS).Info("The network card takes DROP rules")
 }
 
 // closeCard gives up on a card that no longer works. open starts over later.
 func (m *Manager) closeCard() {
 	m.remove(slices.Collect(maps.Keys(m.entries)), "the card cannot be used")
-	m.leftover = len(m.stuck)
+	m.leftover, m.left = len(m.stuck), nil
+	for _, f := range m.stuck {
+		if f.match.Dst.IsValid() {
+			m.left = append(m.left, f.match)
+		}
+	}
 	clear(m.stuck)
 	clear(m.matches)
 	if err := m.card.Close(); err != nil {
 		m.cfg.Logger.WithError(err).Warn("Failed to close the network card")
 	}
-	m.card = nil
+	m.card, m.openWait = nil, 0
 	m.nextOpen = m.now.Add(retryAfter)
+	if m.leftover > 0 {
+		m.nextOpen = m.now
+	}
 }
 
 // fail counts every failure, and logs one of each kind per retryAfter.
@@ -290,6 +310,53 @@ func (m *Manager) Retain(active []*scrubrules.Rule, local []netip.Addr) {
 		}
 	}
 	m.release(gone, "the rules or the node's addresses changed")
+}
+
+// Overruled returns an error if the card still drops for a rule of old, and would
+// go on with that under next, although Retain tried to take the filter out. MaxHold
+// after the first such change it only logs that, until a change finds no filter stuck.
+// This relies on controllers sending all their rules each time, as the analyzer does.
+// Filters that fit no rule of old do not count, as
+// it does not help to keep old: those of rules that have expired, of an earlier run,
+// or for what has become an address of the node.
+func (m *Manager) Overruled(old, next []*scrubrules.Rule) error {
+	n := 0
+	count := func(f Match) {
+		if f.Dst.IsValid() && dropsFor(old, f, m.local) && !dropsFor(next, f, m.local) {
+			n++
+		}
+	}
+	for _, f := range m.left {
+		count(f)
+	}
+	for _, f := range m.stuck {
+		count(f.match)
+	}
+	now := m.cfg.Now()
+	switch {
+	case n == 0:
+		if len(m.stuck)+len(m.left) == 0 {
+			m.refused = time.Time{}
+		}
+		return nil
+	case m.refused.IsZero():
+		m.refused = now
+	case now.Sub(m.refused) >= MaxHold:
+		m.cfg.Logger.WithField("filters", n).Warn("The network card does not let go of filters and overrules the new rules")
+		return nil
+	}
+	return fmt.Errorf("the network card does not let go of %d filters, which would overrule the new rules; retry once it has, or %v after the first refusal", n, MaxHold)
+}
+
+// dropsFor reports whether f belongs into the card with these rules.
+func dropsFor(rules []*scrubrules.Rule, f Match, local []netip.Addr) bool {
+	return slices.ContainsFunc(rules, func(r *scrubrules.Rule) bool {
+		if r.Dst != f.Dst {
+			return false
+		}
+		matches, err := Translate(r)
+		return err == nil && slices.Contains(matches, f) && Eligible(r, rules, local) == nil
+	})
 }
 
 // Forget drops the counts of a rule that ended or was replaced.
@@ -349,10 +416,10 @@ func (m *Manager) Tick(now time.Time, r Reading, active []*scrubrules.Rule, loca
 	}
 	tries := 0
 	for handle, f := range m.stuck {
-		if tries++; tries > maxStuckPerTick {
+		// The order is random, so one that stays does not hold up the others.
+		if tries++; tries > maxStuckPerTick || !m.removeFilter(handle, f) {
 			break
 		}
-		m.removeFilter(handle, f)
 	}
 	if !slices.Equal(local, m.local) {
 		m.Retain(active, local)
@@ -376,7 +443,7 @@ func (m *Manager) Tick(now time.Time, r Reading, active []*scrubrules.Rule, loca
 
 	m.releaseQuiet(rates)
 	var skipped map[string]int
-	if m.card != nil && !m.Hold {
+	if m.card != nil && !m.Hold && len(m.stuck) == 0 {
 		skipped = m.moveIn(active, rates)
 	}
 	m.publish(skipped)
@@ -388,6 +455,11 @@ func (m *Manager) takeCheck(err error) {
 	if err != nil {
 		m.fail("open", err, "The network card takes no filters; XDP drops for all rules")
 		m.closeCard()
+		var left *LeftoverError
+		if errors.As(err, &left) {
+			m.leftover += left.Filters
+			m.nextOpen = m.now
+		}
 	}
 }
 
@@ -665,15 +737,17 @@ func (m *Manager) removeFilters(e *entry) {
 	}
 }
 
-func (m *Manager) removeFilter(handle uint32, f *filter) {
+// removeFilter reports whether the filter is gone.
+func (m *Manager) removeFilter(handle uint32, f *filter) bool {
 	m.changes++
 	if err := m.card.Remove(handle); err != nil {
 		m.stuck[handle] = f
 		m.fail("remove", err, "Cannot remove a filter from the network card: it still drops. Trying again every second")
-		return
+		return false
 	}
 	delete(m.stuck, handle)
 	delete(m.matches, f.match)
+	return true
 }
 
 func (m *Manager) publish(skipped map[string]int) {
@@ -751,6 +825,10 @@ func (m *Manager) Status() Status {
 
 // Close takes everything out of the card.
 func (m *Manager) Close() error {
+	if m.card == nil && m.leftover > 0 {
+		m.nextOpen = time.Time{} // a last try to remove them
+		m.open()
+	}
 	if m.card == nil {
 		if m.leftover > 0 {
 			return fmt.Errorf("%d filters are still in the network card", m.leftover)

@@ -155,7 +155,7 @@ func (e *ruleEngine) apply(delta *apiv1.RuleSetDelta, now time.Time, adjust func
 			}
 		}
 	}
-	if err := e.install(next, now); err != nil {
+	if err := e.install(next, now, false); err != nil {
 		return ruleApplyResult{}, err
 	}
 	res := ruleApplyResult{Upserted: len(seen), Removed: removed}
@@ -182,7 +182,7 @@ func (e *ruleEngine) Expire(now time.Time) ([]string, error) {
 	for _, id := range expired {
 		delete(next, id)
 	}
-	if err := e.install(next, now); err != nil {
+	if err := e.install(next, now, true); err != nil {
 		return nil, err
 	}
 	slices.Sort(expired)
@@ -194,8 +194,9 @@ func (e *ruleEngine) Counts() (v4, v6 int) {
 }
 
 // install makes next the active rule set. On error the kernel keeps the
-// previous tries and e.rules is unchanged.
-func (e *ruleEngine) install(next map[string]*scrubrules.Rule, now time.Time) error {
+// previous tries and e.rules is unchanged. Rules also expire if the network card
+// does not let go of their filters: keeping them would only drop more.
+func (e *ruleEngine) install(next map[string]*scrubrules.Rule, now time.Time, expiry bool) error {
 	// Before new rules take slots: a large set may need those that are in use
 	// since a failed restore. If it fails again, the swap below may still work.
 	var ferr error
@@ -262,7 +263,10 @@ func (e *ruleEngine) install(next map[string]*scrubrules.Rule, now time.Time) er
 	// swap fails, XDP drops for the rules that left the card, and the next tick
 	// goes by e.rules, or adds nothing while it is unsure.
 	if e.hw != nil {
-		e.hw.retain(next)
+		if err := e.hw.retain(e.rules, next, expiry); err != nil {
+			rollback()
+			return err
+		}
 	}
 
 	// Each family's trie is swapped in one map update; a packet is only ever

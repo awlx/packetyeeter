@@ -510,8 +510,12 @@ A rule can go into the card if all of this holds:
 - Its destination contains no address of the node and no multicast or link-local
   address, which XDP exempts from rules.
 
-Filters with ports or TCP flags never match fragments, and no filter matches frames
-with a VLAN tag. XDP drops those.
+Filters with ports or TCP flags never match fragments; XDP drops those.
+
+`mlx5_core` makes every filter match only frames without a VLAN tag, so XDP has to drop
+tagged ones. That is from the driver's source, and for 802.1Q also seen on the emulated
+card, but not yet tried on a real one. A card that looked behind the tag would do no
+harm, because XDP applies the same rules there.
 
 The card gets at most 1024 filters, and at most 64 a second, since rule changes wait
 meanwhile. By default every rule that fits goes in at once, by `priority`, so that the
@@ -536,10 +540,24 @@ card covers:
 ### Rule changes
 
 A rule change removes filters that no longer fit **before** XDP gets the new rules,
-so a new `PASS` rule is never overruled by the card. If the change then fails, XDP
+so a new `PASS` rule is not overruled by the card. If the change then fails, XDP
 drops for these rules. If XDP's previous rules cannot be restored either, no rule
 goes into the card until a change succeeds. Filters are only added once a second,
 after XDP has the rule.
+
+If the card does not let go of a filter that would drop what the new rules let
+through, the whole change is refused and XDP keeps the previous rules. So XDP and the
+card agree, and whoever sent the change is told. The removal is tried again every
+second, and no further rule goes into the card until it works. A change is not refused:
+
+- From **30 seconds after the first refusal** on, until a change finds no filter stuck.
+  An analyzer sends all its rules in one change, every minute, so a faulty card would
+  otherwise keep every new rule out, and rules would expire because their renewal is
+  refused. The filter then overrules XDP until it is gone, which is logged.
+- If the filter's rule stays and no other rule comes in front that can match its packets.
+- When rules expire. Keeping them would only drop more.
+- If the filter was wrong before: its rule has expired, an earlier run left it, or its
+  prefix now contains an address of the node.
 
 All filters share one priority (1) and one chain (0): cards that cannot chain flow
 tables accept no other. A priority holds filters of one protocol, so IPv4 and IPv6
@@ -573,7 +591,7 @@ also reported on its own; see
 | The card refuses a rule, or has no room | XDP drops; tried again after 30 seconds |
 | Device reset, filters gone or no longer counted | noticed at the next read; the rule can move in again after 30 seconds |
 | Counters unreadable three times in a row | all rules leave the card for 30 seconds |
-| Filter cannot be removed | it goes on dropping; logged, `packetyeeter_scrub_hw_stuck_filters` is above 0, tried again every second |
+| Filter cannot be removed | it goes on dropping; logged, `packetyeeter_scrub_hw_stuck_filters` is above 0, tried again every second, and if the card was given up, after 1, 2, 4 seconds and so on up to 30. Changes that it would overrule are refused at first, and no further rule goes into the card |
 | Card or driver hangs | a rule change that takes a filter out waits for it, and so does a stop; other changes only wait while the collector moves filters or opens the card again |
 | Collector stops | filters are removed first |
 | Collector is killed, or a stop takes over 5 seconds | **filters stay and go on dropping**, unlike XDP; the next start removes them before anything else, in every mode and with or without the flag |
